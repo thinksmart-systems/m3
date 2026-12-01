@@ -2592,6 +2592,8 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "nsh-platform-macos",
+ "nsh-ui-agent",
+ "nsh-ui-nsh",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -2915,6 +2917,32 @@ dependencies = [
  "rustc-hash",
  "serde_json",
  "unicode-bidi",
+]
+
+[[package]]
+name = "nsh-ui-agent"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nsh-ui-behaviors"
+version = "0.2.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "nsh-ui-nsh"
+version = "0.2.0"
+dependencies = [
+ "nsh-core",
+ "nsh-ui-agent",
+ "nsh-ui-behaviors",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

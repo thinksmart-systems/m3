@@ -1,8 +1,9 @@
 //! Local Unix domain socket IPC server for inspecting and controlling the running M3 desktop app.
 //!
 //! Binds `m3_core::app_control::control_socket_path()` with `0600` permissions on a background
-//! OS thread and dispatches line-delimited [`AppControlRequest`] payloads onto the NSH engine
-//! thread via [`crate::stores::async_bridge::spawn_detached`].
+//! OS thread and dispatches both legacy line-delimited [`AppControlRequest`] payloads and standard
+//! `nsh-agent/0.2` [`nsh_ui_agent::IpcRequest`] payloads onto the NSH engine thread via
+//! [`crate::stores::async_bridge::spawn_detached`].
 
 use std::path::Path;
 
@@ -11,6 +12,7 @@ use crate::stores::{
     AlanCanvasTab, AlanScope, AlanStageMode, AppStore, CompanyViewTab, WorkspaceTab,
 };
 use m3_core::app_control::{AppControlRequest, AppControlResponse, AppControlState};
+use nsh_ui_agent::AgentRegistry;
 
 #[cfg(unix)]
 use std::sync::OnceLock;
@@ -20,16 +22,29 @@ use std::sync::OnceLock;
 const MAX_REQUEST_LINE_BYTES: usize = 1024 * 1024;
 
 #[cfg(unix)]
-struct ControlEnvelope {
-    request: AppControlRequest,
-    reply_tx: std::sync::mpsc::SyncSender<AppControlResponse>,
+pub(crate) enum ControlEnvelope {
+    Legacy {
+        request: AppControlRequest,
+        reply_tx: std::sync::mpsc::SyncSender<AppControlResponse>,
+    },
+    Agent {
+        request: nsh_ui_agent::IpcRequest,
+        reply_tx: std::sync::mpsc::SyncSender<nsh_ui_agent::IpcResponse>,
+    },
 }
 
-/// Starts the desktop app control IPC server once per process on Unix platforms.
+/// Starts the desktop app control IPC server once per process on Unix platforms,
+/// automatically attaching the ambient [`AgentRegistry`] if provided on the current owner.
 ///
 /// Must be called from the NSH engine thread (for example inside `app::render_app_root`).
-#[cfg(unix)]
 pub fn start_control_server(store: AppStore) {
+    start_control_server_with_agent(store, nsh_ui_nsh::use_agent_registry());
+}
+
+/// Starts the desktop app control IPC server with an explicit optional [`AgentRegistry`]
+/// for coexisting `nsh-agent/0.2` NDJSON IPC traffic.
+#[cfg(unix)]
+pub fn start_control_server_with_agent(store: AppStore, registry: Option<AgentRegistry>) {
     use tokio::sync::mpsc;
 
     static CONTROL_SERVER_STARTED: OnceLock<()> = OnceLock::new();
@@ -46,16 +61,16 @@ pub fn start_control_server(store: AppStore) {
     };
 
     let (tx, mut rx) = mpsc::unbounded_channel::<ControlEnvelope>();
+    let engine_registry = registry.clone();
     crate::stores::async_bridge::spawn_detached(async move {
         while let Some(env) = rx.recv().await {
-            let response = dispatch_app_control_request(store, env.request);
-            let _ = env.reply_tx.send(response);
+            dispatch_control_envelope(store, engine_registry.as_ref(), env);
         }
     });
 
     if let Err(err) = std::thread::Builder::new()
         .name("m3-control-ipc".into())
-        .spawn(move || run_control_listener_thread(&socket_path, tx))
+        .spawn(move || run_control_listener_thread(&socket_path, tx, registry))
     {
         log::warn!("m3-nsh failed to spawn app control IPC thread: {err}");
     }
@@ -63,12 +78,39 @@ pub fn start_control_server(store: AppStore) {
 
 /// Non-Unix no-op stub.
 #[cfg(not(unix))]
-pub fn start_control_server(_store: AppStore) {}
+pub fn start_control_server_with_agent(_store: AppStore, _registry: Option<AgentRegistry>) {}
+
+/// Dispatches a marshaled [`ControlEnvelope`] on the NSH engine thread.
+#[cfg(unix)]
+pub(crate) fn dispatch_control_envelope(
+    store: AppStore,
+    registry: Option<&AgentRegistry>,
+    env: ControlEnvelope,
+) {
+    match env {
+        ControlEnvelope::Legacy { request, reply_tx } => {
+            let response = dispatch_app_control_request(store, request);
+            let _ = reply_tx.send(response);
+        }
+        ControlEnvelope::Agent { request, reply_tx } => {
+            let response = match registry {
+                Some(reg) => crate::agent_bridge::dispatch_agent_ipc_request(reg, &request),
+                None => nsh_ui_agent::IpcResponse::err(
+                    request.id,
+                    "unavailable",
+                    "AgentRegistry is not initialized",
+                ),
+            };
+            let _ = reply_tx.send(response);
+        }
+    }
+}
 
 #[cfg(unix)]
 fn run_control_listener_thread(
     socket_path: &Path,
     tx: tokio::sync::mpsc::UnboundedSender<ControlEnvelope>,
+    registry: Option<AgentRegistry>,
 ) {
     let listener = match bind_control_listener(socket_path) {
         Ok(l) => l,
@@ -83,7 +125,18 @@ fn run_control_listener_thread(
 
     for stream_res in listener.incoming() {
         match stream_res {
-            Ok(stream) => handle_control_connection(stream, &tx),
+            Ok(stream) => {
+                let conn_tx = tx.clone();
+                let conn_registry = registry.clone();
+                if let Err(err) = std::thread::Builder::new()
+                    .name("m3-control-conn".into())
+                    .spawn(move || {
+                        handle_control_connection(stream, &conn_tx, conn_registry.as_ref());
+                    })
+                {
+                    log::warn!("m3-nsh failed to spawn control IPC connection thread: {err}");
+                }
+            }
             Err(err) => {
                 log::warn!("m3-nsh app control accept error: {err}");
             }
@@ -165,41 +218,207 @@ pub(crate) fn bind_control_listener(
 }
 
 #[cfg(unix)]
-fn handle_control_connection(
+fn write_ndjson_line(
+    writer: &std::sync::Arc<std::sync::Mutex<std::os::unix::net::UnixStream>>,
+    payload: &impl serde::Serialize,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut out = serde_json::to_vec(payload)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    out.push(b'\n');
+    let mut stream = writer.lock().unwrap_or_else(|e| e.into_inner());
+    stream.write_all(&out)?;
+    stream.flush()
+}
+
+#[cfg(unix)]
+fn read_bounded_control_line<R: std::io::BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    use std::io::{BufRead as _, Read as _};
+
+    let mut buf = Vec::new();
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let n = limited.read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("request line exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+}
+
+#[cfg(unix)]
+pub(crate) fn handle_control_connection(
     stream: std::os::unix::net::UnixStream,
     tx: &tokio::sync::mpsc::UnboundedSender<ControlEnvelope>,
+    registry: Option<&AgentRegistry>,
 ) {
-    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use nsh_ui_agent::{
+        IpcEvent, IpcId, IpcRequest, IpcResponse, ObserveGuard, ObserveOptions, UnobserveParams,
+    };
+    use std::collections::HashMap;
+    use std::io::BufReader;
     use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
-    let Ok(mut write_stream) = stream.try_clone() else {
+    let Ok(write_stream) = stream.try_clone() else {
         return;
     };
-    let mut reader = BufReader::new(stream.take(MAX_REQUEST_LINE_BYTES as u64));
-    let mut line = String::new();
+    let writer = Arc::new(Mutex::new(write_stream));
+    let mut reader = BufReader::new(stream);
+    let mut subscriptions: HashMap<String, ObserveGuard> = HashMap::new();
+    let mut next_sub_num: u64 = 1;
 
     loop {
-        line.clear();
-        let bytes_read = match reader.read_line(&mut line) {
-            Ok(n) => n,
+        let line = match read_bounded_control_line(&mut reader, MAX_REQUEST_LINE_BYTES) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::Interrupted
+                    || (matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) && !subscriptions.is_empty()) =>
+            {
+                continue;
+            }
             Err(_) => break,
         };
-        if bytes_read == 0 {
-            break;
-        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+
+        // Auto-detect standard `nsh-agent/0.2` JSON requests (`{"id": ..., "method": "...", ...}`)
+        // while keeping legacy `AppControlRequest` (`"ping"`, `"get_state"`, `{"navigate": ...}`)
+        // 100% backward-compatible on the same 0600 Unix domain socket.
+        if let Ok(raw_val) = serde_json::from_str::<serde_json::Value>(trimmed)
+            && raw_val
+                .as_object()
+                .is_some_and(|obj| obj.contains_key("method"))
+        {
+            let req_id = raw_val
+                .get("id")
+                .and_then(|v| serde_json::from_value::<IpcId>(v.clone()).ok())
+                .unwrap_or(IpcId::Null);
+
+            let response = match serde_json::from_value::<IpcRequest>(raw_val) {
+                Ok(req) => match (req.method.as_str(), registry) {
+                    ("observe", Some(reg)) => {
+                        match serde_json::from_value::<ObserveOptions>(req.params.clone()) {
+                            Ok(opts) => {
+                                let sub_id = format!("sub-{next_sub_num}");
+                                next_sub_num += 1;
+                                let writer_clone = Arc::clone(&writer);
+                                let event_sub_id = sub_id.clone();
+                                let guard = reg.observe(
+                                    move |change| {
+                                        let frame = IpcEvent::change(&event_sub_id, change.clone());
+                                        let _ = write_ndjson_line(&writer_clone, &frame);
+                                    },
+                                    opts,
+                                );
+                                subscriptions.insert(sub_id.clone(), guard);
+                                IpcResponse::ok(
+                                    req.id,
+                                    serde_json::json!({ "subscriptionId": sub_id }),
+                                )
+                            }
+                            Err(err) => IpcResponse::err(
+                                req.id,
+                                "invalid-request",
+                                format!("Invalid observe params: {err}"),
+                            ),
+                        }
+                    }
+                    ("unobserve", Some(_)) => {
+                        match serde_json::from_value::<UnobserveParams>(req.params.clone()) {
+                            Ok(params) => {
+                                if subscriptions.remove(&params.subscription_id).is_some() {
+                                    IpcResponse::ok(
+                                        req.id,
+                                        serde_json::json!({ "unsubscribed": true }),
+                                    )
+                                } else {
+                                    IpcResponse::err(
+                                        req.id,
+                                        "unknown-subscription",
+                                        format!("Unknown subscription: {}", params.subscription_id),
+                                    )
+                                }
+                            }
+                            Err(err) => IpcResponse::err(
+                                req.id,
+                                "invalid-request",
+                                format!("Invalid unobserve params: {err}"),
+                            ),
+                        }
+                    }
+                    _ => {
+                        let (reply_tx, reply_rx) = sync_channel(1);
+                        let req_id_fallback = req.id.clone();
+                        if tx
+                            .send(ControlEnvelope::Agent {
+                                request: req,
+                                reply_tx,
+                            })
+                            .is_err()
+                        {
+                            IpcResponse::err(
+                                req_id_fallback,
+                                "unavailable",
+                                "NSH engine thread is unavailable",
+                            )
+                        } else {
+                            match reply_rx.recv_timeout(Duration::from_secs(15)) {
+                                Ok(resp) => resp,
+                                Err(RecvTimeoutError::Timeout) => IpcResponse::err(
+                                    req_id_fallback,
+                                    "timeout",
+                                    "timed out waiting for NSH engine thread",
+                                ),
+                                Err(RecvTimeoutError::Disconnected) => IpcResponse::err(
+                                    req_id_fallback,
+                                    "unavailable",
+                                    "NSH engine thread dropped agent IPC request",
+                                ),
+                            }
+                        }
+                    }
+                },
+                Err(err) => IpcResponse::err(
+                    req_id,
+                    "invalid-request",
+                    format!("Invalid nsh-agent/0.2 request envelope: {err}"),
+                ),
+            };
+
+            if write_ndjson_line(&writer, &response).is_err() {
+                break;
+            }
             continue;
         }
 
         let response = match serde_json::from_str::<AppControlRequest>(trimmed) {
             Ok(request) => {
                 let (reply_tx, reply_rx) = sync_channel(1);
-                if tx.send(ControlEnvelope { request, reply_tx }).is_err() {
+                if tx
+                    .send(ControlEnvelope::Legacy { request, reply_tx })
+                    .is_err()
+                {
                     error_response(None, "NSH engine thread is unavailable")
                 } else {
                     match reply_rx.recv_timeout(Duration::from_secs(15)) {
@@ -216,11 +435,7 @@ fn handle_control_connection(
             Err(err) => error_response(None, format!("invalid AppControlRequest JSON: {err}")),
         };
 
-        let Ok(mut out) = serde_json::to_string(&response) else {
-            break;
-        };
-        out.push('\n');
-        if write_stream.write_all(out.as_bytes()).is_err() || write_stream.flush().is_err() {
+        if write_ndjson_line(&writer, &response).is_err() {
             break;
         }
     }
@@ -485,7 +700,7 @@ fn handle_set_alan(
     }
 }
 
-fn set_alan_scope_preserving_closed(store: AppStore, next_scope: &AlanScope) {
+pub(crate) fn set_alan_scope_preserving_closed(store: AppStore, next_scope: &AlanScope) {
     let norm = next_scope.normalized();
     if store.alan_scope.get_untracked() == norm {
         return;
@@ -787,7 +1002,7 @@ fn canonical_ticker(store: AppStore, raw: &str) -> String {
     })
 }
 
-fn workspace_tab_str(tab: WorkspaceTab) -> &'static str {
+pub(crate) fn workspace_tab_str(tab: WorkspaceTab) -> &'static str {
     match tab {
         WorkspaceTab::Inbox => "inbox",
         WorkspaceTab::Universe => "universe",
@@ -798,7 +1013,7 @@ fn workspace_tab_str(tab: WorkspaceTab) -> &'static str {
     }
 }
 
-fn parse_workspace_tab(raw: &str) -> Result<WorkspaceTab, String> {
+pub(crate) fn parse_workspace_tab(raw: &str) -> Result<WorkspaceTab, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "inbox" => Ok(WorkspaceTab::Inbox),
         "universe" => Ok(WorkspaceTab::Universe),
@@ -812,7 +1027,7 @@ fn parse_workspace_tab(raw: &str) -> Result<WorkspaceTab, String> {
     }
 }
 
-fn parse_alan_stage_mode(raw: &str) -> Result<AlanStageMode, String> {
+pub(crate) fn parse_alan_stage_mode(raw: &str) -> Result<AlanStageMode, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "closed" => Ok(AlanStageMode::Closed),
         "split" => Ok(AlanStageMode::Split),
@@ -823,7 +1038,7 @@ fn parse_alan_stage_mode(raw: &str) -> Result<AlanStageMode, String> {
     }
 }
 
-fn parse_alan_canvas_tab(raw: &str) -> Result<AlanCanvasTab, String> {
+pub(crate) fn parse_alan_canvas_tab(raw: &str) -> Result<AlanCanvasTab, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "interrogate" => Ok(AlanCanvasTab::Interrogate),
         "feynman" => Ok(AlanCanvasTab::Feynman),
@@ -833,7 +1048,7 @@ fn parse_alan_canvas_tab(raw: &str) -> Result<AlanCanvasTab, String> {
     }
 }
 
-fn parse_alan_scope(raw: &str) -> Result<AlanScope, String> {
+pub(crate) fn parse_alan_scope(raw: &str) -> Result<AlanScope, String> {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
     if lower == "portfolio" {
@@ -863,7 +1078,7 @@ fn parse_alan_scope(raw: &str) -> Result<AlanScope, String> {
     ))
 }
 
-fn format_alan_scope(scope: &AlanScope) -> String {
+pub(crate) fn format_alan_scope(scope: &AlanScope) -> String {
     match scope {
         AlanScope::Company(t) => format!("company:{}", t.trim().to_ascii_uppercase()),
         AlanScope::Industry(s) => format!("industry:{}", s.trim()),
