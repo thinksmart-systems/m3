@@ -529,12 +529,20 @@ pub fn apply_feynman_sign_off(
 }
 
 pub fn load_cached_price(paths: &WorkspacePaths, symbol: &str) -> Option<PriceSnapshot> {
+    load_cached_price_at(paths, symbol, now_ms())
+}
+
+pub fn load_cached_price_at(
+    paths: &WorkspacePaths,
+    symbol: &str,
+    as_of_ms: u64,
+) -> Option<PriceSnapshot> {
     let path = paths.price_path(symbol);
     let snap: PriceSnapshot = path.exists().then(|| read_json(&path).ok()).flatten()?;
     if !snap.symbol.eq_ignore_ascii_case(symbol.trim()) {
         return None;
     }
-    market::validate_quote_session(&snap, now_ms())
+    market::validate_quote_session(&snap, as_of_ms)
         .is_ok()
         .then_some(snap)
 }

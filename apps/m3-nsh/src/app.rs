@@ -165,9 +165,10 @@ pub fn render_app_root() -> impl IntoElement {
     set_color_scheme(Appearance::Dark);
     let store = AppStore::start();
     provide_context(store);
+    let agent_registry = crate::agent_bridge::install_agent_bridge(store);
     bind_live_application_menu(store);
     register_keyboard_shortcuts(store);
-    crate::control_ipc::start_control_server(store);
+    crate::control_ipc::start_control_server_with_agent(store, Some(agent_registry));
 
     let main_open = signal(true);
     bind_live_system_tray(store, main_open);

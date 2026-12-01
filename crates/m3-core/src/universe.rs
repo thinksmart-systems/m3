@@ -4164,8 +4164,7 @@ fn resolve_price_snapshot_with_cache(
     report: &mut UniverseSyncReport,
 ) -> Option<(PriceSnapshot, bool)> {
     report.prices_attempted += 1;
-    let cached_opt = store::load_cached_price(paths, ticker)
-        .filter(|c| market::validate_quote_session(c, now_ms).is_ok());
+    let cached_opt = store::load_cached_price_at(paths, ticker, now_ms);
     let cache_is_fresh = !force_refresh
         && cached_opt
             .as_ref()

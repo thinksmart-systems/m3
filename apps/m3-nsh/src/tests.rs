@@ -3890,3 +3890,651 @@ fn universe_split_auto_collapses_sidebar_and_promote_ticker_adds_to_watch() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn agent_bridge_snapshot_and_query_expose_sections_items_and_guardrails() {
+    use crate::agent_bridge::{ids, install_agent_bridge};
+    use nsh_ui_nsh::{
+        AgentQueryOptions, AgentSnapshotOptions, ObserveOptions, REDACTED, use_agent_registry,
+    };
+    use std::sync::{Arc, Mutex};
+
+    let root = temp_workspace("agent_bridge_snapshot_query");
+    let paths = WorkspacePaths::from_root(root.clone());
+    m3_core::app_config::ensure_initialized_workspace(&root).expect("init workspace");
+
+    run_with_reactive_runtime(
+        move || {
+            let store = AppStore::new(paths);
+            let registry = install_agent_bridge(store);
+            (store, registry)
+        },
+        move |(store, registry)| {
+            assert!(
+                use_agent_registry().is_some(),
+                "install_agent_bridge must provide ambient AgentRegistry"
+            );
+
+            // Seed a sensitive API key draft and subscribe to verify redaction on both snapshot and observe.
+            let secret_events = Arc::new(Mutex::new(Vec::new()));
+            let secret_events_cb = Arc::clone(&secret_events);
+            let _obs = registry.observe(
+                move |ch| {
+                    secret_events_cb
+                        .lock()
+                        .expect("secret_events")
+                        .push(ch.clone());
+                },
+                ObserveOptions {
+                    section: Some("Preferences".to_owned()),
+                    ..Default::default()
+                },
+            );
+            store
+                .alan_conn_api_key_draft
+                .set("sk-live-super-secret-token".to_owned());
+
+            let snap = registry.snapshot(&AgentSnapshotOptions::default());
+            assert!(
+                snap.len() >= 15,
+                "expected full M3 control surface in snapshot"
+            );
+
+            // All five sections are present.
+            for expected_section in ["Workspace", "Company", "Alan", "Preferences", "Governance"] {
+                assert!(
+                    snap.iter()
+                        .any(|c| c.section.as_deref() == Some(expected_section)),
+                    "missing section `{expected_section}` in snapshot"
+                );
+            }
+
+            // Workspace Tabs metadata & items.
+            let ws_tabs = snap
+                .iter()
+                .find(|c| c.label.as_deref() == Some("Workspace Tabs"))
+                .expect("Workspace Tabs control");
+            assert_eq!(ws_tabs.component, "tabs");
+            assert_eq!(ws_tabs.section.as_deref(), Some("Workspace"));
+            assert_eq!(ws_tabs.reveals, Some(true));
+            assert_eq!(
+                ws_tabs.state.get("value"),
+                Some(&serde_json::json!("inbox"))
+            );
+            let ws_items = ws_tabs.items.as_ref().expect("workspace tab items");
+            assert_eq!(ws_items.len(), 6);
+            assert!(ws_items.iter().any(|i| i.value == "universe"));
+
+            // Company View Tabs metadata & items.
+            let co_tabs = snap
+                .iter()
+                .find(|c| c.label.as_deref() == Some("Company View Tabs"))
+                .expect("Company View Tabs control");
+            assert_eq!(co_tabs.reveals, Some(true));
+            assert_eq!(co_tabs.section.as_deref(), Some("Company"));
+            assert_eq!(co_tabs.items.as_ref().map(Vec::len), Some(3));
+
+            // Alan Stage Mode exposes both `setValue` and `setOpen` for synonyms.
+            let alan_mode = snap
+                .iter()
+                .find(|c| c.label.as_deref() == Some("Alan Stage Mode"))
+                .expect("Alan Stage Mode control");
+            assert_eq!(alan_mode.reveals, Some(true));
+            assert!(alan_mode.actions.iter().any(|a| a == "setValue"));
+            assert!(alan_mode.actions.iter().any(|a| a == "setOpen"));
+
+            // Secret redaction on Alan Provider API Key in snapshot and observe.
+            let api_key = snap
+                .iter()
+                .find(|c| c.label.as_deref() == Some("Alan Provider API Key"))
+                .expect("Alan Provider API Key control");
+            assert_eq!(api_key.section.as_deref(), Some("Preferences"));
+            assert_eq!(
+                api_key.state.get("value"),
+                Some(&serde_json::json!(REDACTED))
+            );
+            let act_secret = registry.act(
+                &[
+                    nsh_ui_nsh::AgentStep::new("Alan Provider API Key", "setValue")
+                        .with_arg("sk-agent-injected-secret"),
+                ],
+                None,
+            );
+            assert!(act_secret[0].ok);
+            assert_eq!(
+                store.alan_conn_api_key_draft.get_untracked(),
+                "sk-agent-injected-secret"
+            );
+            let recorded_secret = secret_events.lock().expect("secret_events");
+            let key_change = recorded_secret
+                .iter()
+                .find(|c| c.id == ids::PREFS_ALAN_API_KEY)
+                .expect("observed secret change");
+            assert_eq!(key_change.value, serde_json::json!(REDACTED));
+            assert_eq!(key_change.previous, serde_json::json!(REDACTED));
+
+            // Governance controls all carry explicit Human Sovereignty `confirm` guardrails.
+            let gov_controls: Vec<_> = snap
+                .iter()
+                .filter(|c| c.section.as_deref() == Some("Governance"))
+                .collect();
+            assert!(gov_controls.len() >= 3);
+            for c in gov_controls {
+                assert!(
+                    c.confirm
+                        .as_deref()
+                        .is_some_and(|p| p.contains("Human Sovereignty")),
+                    "Governance control {:?} must require Human Sovereignty confirmation",
+                    c.label
+                );
+            }
+
+            // `query()` filters by section, component, and `within` item text.
+            let alan_q = registry.query(&AgentQueryOptions {
+                section: Some("Alan".to_owned()),
+                ..Default::default()
+            });
+            assert!(alan_q.components.len() >= 5);
+            assert!(
+                alan_q
+                    .components
+                    .iter()
+                    .all(|c| c.section.as_deref() == Some("Alan"))
+            );
+
+            let tabs_q = registry.query(&AgentQueryOptions {
+                component: Some("tabs".to_owned()),
+                ..Default::default()
+            });
+            assert!(tabs_q.components.len() >= 5);
+            assert!(tabs_q.components.iter().all(|c| c.component == "tabs"));
+
+            let radar_items = registry.query(&AgentQueryOptions {
+                within: Some("Workspace Tabs".to_owned()),
+                text: Some("radar".to_owned()),
+                ..Default::default()
+            });
+            let items = radar_items.items.expect("within item search result");
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].value, "universe");
+            assert_eq!(items[0].label, "Universe Radar");
+
+            // Verify Owner disposal tears down registered controls cleanly.
+            let (temp_owner, temp_reg) = create_root(move || install_agent_bridge(store));
+            assert!(
+                !temp_reg
+                    .snapshot(&AgentSnapshotOptions::default())
+                    .is_empty()
+            );
+            temp_owner.dispose();
+            assert!(
+                temp_reg
+                    .snapshot(&AgentSnapshotOptions::default())
+                    .is_empty()
+            );
+        },
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn agent_bridge_act_drives_tabs_and_alan_with_synonyms_and_emits_agent_changes() {
+    use crate::agent_bridge::{ids, install_agent_bridge};
+    use nsh_ui_nsh::{AgentChangeSource, AgentErrorCode, AgentStep, ObserveOptions};
+    use std::sync::{Arc, Mutex};
+
+    let root = temp_workspace("agent_bridge_act_synonyms");
+    let paths = WorkspacePaths::from_root(root.clone());
+    m3_core::app_config::ensure_initialized_workspace(&root).expect("init workspace");
+
+    run_with_reactive_runtime(
+        move || {
+            let store = AppStore::new(paths);
+            let registry = install_agent_bridge(store);
+            (store, registry)
+        },
+        move |(store, registry)| {
+            let changes = Arc::new(Mutex::new(Vec::new()));
+            let changes_cb = Arc::clone(&changes);
+            let _obs = registry.observe(
+                move |ch| {
+                    changes_cb.lock().expect("changes").push(ch.clone());
+                },
+                ObserveOptions::default(),
+            );
+
+            // 1. WorkspaceTab via `select` synonym + closed-item rejection.
+            let res = registry.act(
+                &[
+                    AgentStep::new("Workspace Tabs", "select").with_arg("universe"),
+                    AgentStep::new("Workspace Tabs", "select").with_arg("nonexistent_tab"),
+                ],
+                None,
+            );
+            assert!(res[0].ok, "select universe should succeed: {:?}", res[0]);
+            assert_eq!(store.active_tab.get_untracked(), WorkspaceTab::Universe);
+            assert!(!res[1].ok);
+            assert_eq!(
+                res[1].error,
+                Some(AgentErrorCode::InvalidOption("nonexistent_tab".to_owned()))
+            );
+
+            // 2. CompanyViewTab via `open`, `select`, and `close` synonyms.
+            let res_co = registry.act(
+                &[
+                    AgentStep::new("Company View Tabs", "open"),
+                    AgentStep::new("Company View Tabs", "select").with_arg("xbrl_inspector"),
+                    AgentStep::new("Company View Tabs", "close"),
+                ],
+                None,
+            );
+            assert!(res_co.iter().all(|r| r.ok), "company steps: {res_co:?}");
+            assert_eq!(
+                store.company_view_tab.get_untracked(),
+                CompanyViewTab::XbrlInspector
+            );
+            assert!(!store.company_open.get_untracked());
+
+            // 3. AlanStageMode via `open` (Closed -> Split), `select` ("immersive"), and `close`.
+            let res_alan_open = registry.act(&[AgentStep::new("Alan Stage Mode", "open")], None);
+            assert!(res_alan_open[0].ok);
+            assert_eq!(store.alan_stage_mode.get_untracked(), AlanStageMode::Split);
+
+            let res_alan_imm = registry.act(
+                &[
+                    AgentStep::new("Alan Stage Mode", "select").with_arg("immersive"),
+                    AgentStep::new("Alan Canvas Tab", "select").with_arg("feynman"),
+                    AgentStep::new("Pin Alan Context", "toggle"),
+                    AgentStep::new("Alan Prompt Draft", "setValue")
+                        .with_arg("Verify ROIC durability"),
+                ],
+                None,
+            );
+            assert!(
+                res_alan_imm.iter().all(|r| r.ok),
+                "alan immersive steps: {res_alan_imm:?}"
+            );
+            assert_eq!(
+                store.alan_stage_mode.get_untracked(),
+                AlanStageMode::Immersive
+            );
+            assert_eq!(
+                store.alan_canvas_tab.get_untracked(),
+                AlanCanvasTab::Feynman
+            );
+            assert!(store.alan_context_pinned.get_untracked());
+            assert_eq!(
+                store.agent_input_draft.get_untracked(),
+                "Verify ROIC durability"
+            );
+
+            let res_alan_close = registry.act(&[AgentStep::new("Alan Stage Mode", "close")], None);
+            assert!(res_alan_close[0].ok);
+            assert_eq!(store.alan_stage_mode.get_untracked(), AlanStageMode::Closed);
+
+            // 4. Verify ObservedChange records carry `source == AgentChangeSource::Agent`.
+            let recorded = changes.lock().expect("changes");
+            assert!(recorded.iter().any(|c| {
+                c.id == ids::WORKSPACE_TABS
+                    && c.key == "value"
+                    && c.previous == serde_json::json!("inbox")
+                    && c.value == serde_json::json!("universe")
+                    && c.source == AgentChangeSource::Agent
+            }));
+            assert!(recorded.iter().any(|c| {
+                c.id == ids::COMPANY_TABS
+                    && c.key == "value"
+                    && c.value == serde_json::json!("xbrl_inspector")
+                    && c.source == AgentChangeSource::Agent
+            }));
+            assert!(recorded.iter().any(|c| {
+                c.id == ids::ALAN_STAGE_MODE
+                    && c.key == "value"
+                    && c.value == serde_json::json!("split")
+                    && c.source == AgentChangeSource::Agent
+            }));
+            assert!(recorded.iter().any(|c| {
+                c.id == ids::ALAN_STAGE_MODE
+                    && c.key == "value"
+                    && c.value == serde_json::json!("immersive")
+                    && c.source == AgentChangeSource::Agent
+            }));
+            assert!(recorded.iter().any(|c| {
+                c.id == ids::ALAN_STAGE_MODE
+                    && c.key == "value"
+                    && c.value == serde_json::json!("closed")
+                    && c.source == AgentChangeSource::Agent
+            }));
+            assert!(recorded.iter().any(|c| {
+                c.id == ids::ALAN_PIN
+                    && c.key == "checked"
+                    && c.value == serde_json::json!(true)
+                    && c.source == AgentChangeSource::Agent
+            }));
+        },
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn agent_bridge_confirm_gated_governance_fails_closed_and_succeeds_when_approved() {
+    use crate::agent_bridge::{ids, install_agent_bridge};
+    use nsh_ui_nsh::{
+        AgentActionRequest, AgentChangeSource, AgentErrorCode, AgentStep, ObserveOptions,
+    };
+    use std::sync::{Arc, Mutex};
+
+    let root = temp_workspace("agent_bridge_confirm_gate");
+    let paths = WorkspacePaths::from_root(root.clone());
+    m3_core::app_config::ensure_initialized_workspace(&root).expect("init workspace");
+
+    run_with_reactive_runtime(
+        move || {
+            let store = AppStore::new(paths);
+            store.promote_ticker_to_watch(
+                "COST",
+                Some("Costco Wholesale Corp."),
+                Some("0000909832"),
+                Some("Retail"),
+            );
+            store.open_company("COST", CompanyViewTab::FinancialsMemo);
+            store.pending_graduation_ticker.set(Some("COST".to_owned()));
+            let registry = install_agent_bridge(store);
+            (store, registry)
+        },
+        move |(store, registry)| {
+            let changes = Arc::new(Mutex::new(Vec::new()));
+            let changes_cb = Arc::clone(&changes);
+            let _obs = registry.observe(
+                move |ch| {
+                    changes_cb.lock().expect("changes").push(ch.clone());
+                },
+                ObserveOptions {
+                    section: Some("Governance".to_owned()),
+                    ..Default::default()
+                },
+            );
+
+            // 1. Fail closed when `allow` is `None`.
+            let step_move = AgentStep::new("Move Company Circle Tier", "setValue").with_arg("core");
+            let denied_none = registry.act(std::slice::from_ref(&step_move), None);
+            assert!(!denied_none[0].ok);
+            assert_eq!(
+                denied_none[0].error,
+                Some(AgentErrorCode::ConfirmationDenied)
+            );
+            assert_eq!(
+                store.reports.with_untracked(|r| {
+                    r.iter().find(|x| x.ticker == "COST").map(|x| x.bucket)
+                }),
+                Some(Bucket::Watch)
+            );
+
+            // 2. Fail closed when `allow` returns `false`.
+            let reject_all = |_req: &AgentActionRequest| false;
+            let denied_false = registry.act(std::slice::from_ref(&step_move), Some(&reject_all));
+            assert!(!denied_false[0].ok);
+            assert_eq!(
+                denied_false[0].error,
+                Some(AgentErrorCode::ConfirmationDenied)
+            );
+
+            // 3. Direct graduation also fails closed without approval.
+            let step_grad = AgentStep::new("Confirm Direct WATCH -> IN Graduation", "press");
+            let grad_denied = registry.act(std::slice::from_ref(&step_grad), None);
+            assert!(!grad_denied[0].ok);
+            assert_eq!(
+                grad_denied[0].error,
+                Some(AgentErrorCode::ConfirmationDenied)
+            );
+            assert_eq!(
+                store.pending_graduation_ticker.get_untracked().as_deref(),
+                Some("COST")
+            );
+
+            // 4. Succeeds when host approval policy confirms the action.
+            let approve_human_sovereignty = |req: &AgentActionRequest| {
+                req.confirm
+                    .as_deref()
+                    .is_some_and(|p| p.contains("Human Sovereignty"))
+            };
+            let approved_move = registry.act(&[step_move], Some(&approve_human_sovereignty));
+            assert!(approved_move[0].ok, "approved move: {:?}", approved_move[0]);
+            assert_eq!(
+                store.reports.with_untracked(|r| {
+                    r.iter().find(|x| x.ticker == "COST").map(|x| x.bucket)
+                }),
+                Some(Bucket::Core)
+            );
+            let wl = m3_core::store::load_watchlist(&store.paths.get_untracked())
+                .expect("load watchlist");
+            assert!(
+                wl.companies
+                    .iter()
+                    .any(|c| c.ticker == "COST" && c.bucket == Bucket::Core)
+            );
+
+            let approved_grad = registry.act(&[step_grad], Some(&approve_human_sovereignty));
+            assert!(approved_grad[0].ok, "approved grad: {:?}", approved_grad[0]);
+            assert!(store.pending_graduation_ticker.get_untracked().is_none());
+
+            let recorded = changes.lock().expect("changes");
+            assert!(recorded.iter().any(|c| {
+                c.id == ids::GOV_CIRCLE_TIER
+                    && c.key == "value"
+                    && c.previous == serde_json::json!("watch")
+                    && c.value == serde_json::json!("core")
+                    && c.source == AgentChangeSource::Agent
+            }));
+        },
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn control_ipc_end_to_end_unix_socket_coexists_nsh_agent_and_legacy_requests() {
+    use crate::agent_bridge::install_agent_bridge;
+    use crate::control_ipc::{
+        ControlEnvelope, bind_control_listener, dispatch_control_envelope,
+        handle_control_connection,
+    };
+    use m3_core::app_control::{AppControlRequest, send_app_control_request_at};
+    use nsh_ui_agent::ipc::IpcClient;
+    use nsh_ui_agent::{ActResult, AgentQueryResult, IpcRequest, PingResult, SnapshotResult};
+    use std::time::Duration;
+
+    let root = temp_workspace("control_ipc_coexist_agent");
+    let sock_path = root.join("control.sock");
+    let paths = WorkspacePaths::from_root(root.clone());
+    m3_core::app_config::ensure_initialized_workspace(&root).expect("init workspace");
+
+    let sock_for_test = sock_path.clone();
+    run_with_reactive_runtime(
+        move || {
+            let store = AppStore::new(paths);
+            let registry = install_agent_bridge(store);
+            (store, registry)
+        },
+        move |(store, registry)| {
+            let listener = bind_control_listener(&sock_for_test).expect("bind 0600 socket");
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ControlEnvelope>();
+
+            let server_reg = registry.clone();
+            let server_thread = std::thread::spawn(move || {
+                // Exactly 4 client connections below:
+                // 1) legacy Ping, 2) legacy GetState, 3) persistent nsh-agent/0.2 IpcClient,
+                // 4) legacy GetState verifying mutations applied over nsh-agent/0.2.
+                for stream_res in listener.incoming().take(4) {
+                    let stream = stream_res.expect("accept connection");
+                    handle_control_connection(stream, &tx, Some(&server_reg));
+                }
+            });
+
+            let client_sock = sock_for_test.clone();
+            let client_thread = std::thread::spawn(move || {
+                let timeout = Duration::from_secs(5);
+
+                // 1. Legacy AppControlRequest::Ping
+                let ping =
+                    send_app_control_request_at(&client_sock, &AppControlRequest::Ping, timeout)
+                        .expect("legacy ping");
+                assert!(ping.ok);
+                assert_eq!(ping.message.as_deref(), Some("pong"));
+                assert_eq!(
+                    ping.state.as_ref().map(|s| s.active_tab.as_str()),
+                    Some("inbox")
+                );
+
+                // 2. Legacy AppControlRequest::GetState
+                let state_before = send_app_control_request_at(
+                    &client_sock,
+                    &AppControlRequest::GetState,
+                    timeout,
+                )
+                .expect("legacy get_state");
+                assert!(state_before.ok);
+                assert_eq!(
+                    state_before
+                        .state
+                        .as_ref()
+                        .map(|s| s.alan_stage_mode.as_str()),
+                    Some("closed")
+                );
+
+                // 3. Standard nsh-agent/0.2 NDJSON round-trip (`ping`, `snapshot`, `query`, `act`)
+                {
+                    let mut agent =
+                        IpcClient::connect(&client_sock, timeout).expect("connect nsh-agent");
+
+                    let ping_resp = agent
+                        .send(&IpcRequest::new(1, "ping", serde_json::json!({})))
+                        .expect("agent ping");
+                    assert!(ping_resp.ok);
+                    let ping_res: PingResult =
+                        serde_json::from_value(ping_resp.result.expect("ping result"))
+                            .expect("decode PingResult");
+                    assert_eq!(ping_res.protocol, nsh_ui_agent::PROTOCOL_VERSION);
+                    assert_eq!(ping_res.runtime, "rust");
+
+                    let snap_resp = agent
+                        .send(&IpcRequest::new(2, "snapshot", serde_json::json!({})))
+                        .expect("agent snapshot");
+                    assert!(snap_resp.ok);
+                    let snap: SnapshotResult =
+                        serde_json::from_value(snap_resp.result.expect("snapshot result"))
+                            .expect("decode SnapshotResult");
+                    assert!(
+                        snap.components
+                            .iter()
+                            .any(|c| c.label.as_deref() == Some("Workspace Tabs"))
+                    );
+
+                    let query_resp = agent
+                        .send(&IpcRequest::new(
+                            3,
+                            "query",
+                            serde_json::json!({
+                                "within": "Workspace Tabs",
+                                "text": "radar"
+                            }),
+                        ))
+                        .expect("agent query");
+                    assert!(query_resp.ok);
+                    let query: AgentQueryResult =
+                        serde_json::from_value(query_resp.result.expect("query result"))
+                            .expect("decode AgentQueryResult");
+                    assert_eq!(
+                        query
+                            .items
+                            .as_ref()
+                            .and_then(|v| v.first())
+                            .map(|i| i.value.as_str()),
+                        Some("universe")
+                    );
+
+                    let obs_resp = agent
+                        .send(&IpcRequest::new(
+                            4,
+                            "observe",
+                            serde_json::json!({ "section": "Workspace" }),
+                        ))
+                        .expect("agent observe");
+                    assert!(obs_resp.ok);
+                    let obs_res: nsh_ui_agent::ObserveResult =
+                        serde_json::from_value(obs_resp.result.expect("observe result"))
+                            .expect("decode ObserveResult");
+
+                    let act_resp = agent
+                        .send(&IpcRequest::new(
+                            5,
+                            "act",
+                            serde_json::json!({
+                                "steps": [
+                                    { "ref": "Workspace Tabs", "action": "select", "args": ["universe"] },
+                                    { "ref": "Alan Stage Mode", "action": "open" },
+                                    { "ref": "Move Company Circle Tier", "action": "setValue", "args": ["core"] }
+                                ]
+                            }),
+                        ))
+                        .expect("agent act");
+                    assert!(act_resp.ok);
+                    let act_res: ActResult =
+                        serde_json::from_value(act_resp.result.expect("act result"))
+                            .expect("decode ActResult");
+                    assert_eq!(act_res.results.len(), 3);
+                    assert!(act_res.results[0].ok);
+                    assert!(act_res.results[1].ok);
+                    assert!(!act_res.results[2].ok);
+                    assert_eq!(
+                        act_res.results[2].error,
+                        Some(nsh_ui_agent::AgentErrorCode::ConfirmationDenied)
+                    );
+
+                    let ev = agent.read_event().expect("observed change event");
+                    assert_eq!(ev.event, "change");
+                    assert_eq!(ev.subscription_id, obs_res.subscription_id);
+                    assert_eq!(ev.data.value, serde_json::json!("universe"));
+                    assert_eq!(ev.data.source, nsh_ui_agent::ChangeSource::Agent);
+
+                    let unobs_resp = agent
+                        .send(&IpcRequest::new(
+                            6,
+                            "unobserve",
+                            serde_json::json!({ "subscriptionId": obs_res.subscription_id }),
+                        ))
+                        .expect("agent unobserve");
+                    assert!(unobs_resp.ok);
+                }
+
+                // 4. Legacy GetState sees mutations applied over nsh-agent/0.2 IPC!
+                let state_after = send_app_control_request_at(
+                    &client_sock,
+                    &AppControlRequest::GetState,
+                    timeout,
+                )
+                .expect("legacy get_state after agent act");
+                assert!(state_after.ok);
+                let st = state_after.state.expect("post-act state");
+                assert_eq!(st.active_tab, "universe");
+                assert_eq!(st.alan_stage_mode, "split");
+            });
+
+            // Pump all engine-thread control envelopes until the server thread drops `tx`.
+            while let Some(env) = rx.blocking_recv() {
+                dispatch_control_envelope(store, Some(&registry), env);
+            }
+
+            client_thread.join().expect("client thread");
+            server_thread.join().expect("server thread");
+
+            assert_eq!(store.active_tab.get_untracked(), WorkspaceTab::Universe);
+            assert_eq!(store.alan_stage_mode.get_untracked(), AlanStageMode::Split);
+        },
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
