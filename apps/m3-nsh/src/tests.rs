@@ -4497,6 +4497,34 @@ fn control_ipc_end_to_end_unix_socket_coexists_nsh_agent_and_legacy_requests() {
                     assert!(!act_res.results[2].ok);
                     assert_eq!(
                         act_res.results[2].error,
+                        Some(nsh_ui_agent::AgentErrorCode::ConfirmationRequired)
+                    );
+                    assert!(
+                        act_res.results[2].confirm_token.is_some(),
+                        "confirm-gated IPC step should mint a two-phase confirmToken"
+                    );
+
+                    // Tampered confirmToken over IPC must fail closed with ConfirmationDenied.
+                    let bad_token_resp = agent
+                        .send(&IpcRequest::new(
+                            6,
+                            "act",
+                            serde_json::json!({
+                                "steps": [{
+                                    "ref": "Move Company Circle Tier",
+                                    "action": "setValue",
+                                    "args": ["core"],
+                                    "confirmToken": "tampered-invalid-token"
+                                }]
+                            }),
+                        ))
+                        .expect("tampered confirmToken ipc");
+                    assert!(bad_token_resp.ok);
+                    let bad_res: ActResult =
+                        serde_json::from_value(bad_token_resp.result.expect("tampered act result"))
+                            .expect("decode tampered ActResult");
+                    assert_eq!(
+                        bad_res.results[0].error,
                         Some(nsh_ui_agent::AgentErrorCode::ConfirmationDenied)
                     );
 
@@ -4508,7 +4536,7 @@ fn control_ipc_end_to_end_unix_socket_coexists_nsh_agent_and_legacy_requests() {
 
                     let unobs_resp = agent
                         .send(&IpcRequest::new(
-                            6,
+                            7,
                             "unobserve",
                             serde_json::json!({ "subscriptionId": obs_res.subscription_id }),
                         ))
@@ -4549,7 +4577,10 @@ fn control_ipc_end_to_end_unix_socket_coexists_nsh_agent_and_legacy_requests() {
 fn agent_bridge_v03_pilot_decentralized_offpage_and_two_phase_confirm() {
     use crate::agent_bridge::install_agent_bridge;
     use nsh_core::element::create_root;
-    use nsh_ui_nsh::{ActOptions, AgentErrorCode, AgentSnapshotOptions, AgentStep, AllowDecision};
+    use nsh_ui_nsh::{
+        ActOptions, AgentErrorCode, AgentSnapshotOptions, AgentStep, AllowDecision,
+        nsh_ui_behaviors::LayerDismissReason, provide_layer_stack,
+    };
 
     let root = temp_workspace("agent_bridge_v03_pilot");
     let paths = WorkspacePaths::from_root(root.clone());
@@ -4564,10 +4595,57 @@ fn agent_bridge_v03_pilot_decentralized_offpage_and_two_phase_confirm() {
                 Some("0000909832"),
                 Some("Retail"),
             );
+            let layers = provide_layer_stack();
+            layers.register_layer("m3.layer.settings", store.settings_open, move |_| {
+                store.close_settings();
+            });
+            layers.register_layer("m3.layer.palette", store.palette_open, move |_| {
+                store.close_palette();
+            });
             let registry = install_agent_bridge(store);
-            (store, registry)
+            (store, registry, layers)
         },
-        move |(store, registry)| {
+        move |(store, registry, layers)| {
+            // 0. Cold-start BEFORE Settings/Inbox mount: declared `offPage: true` stubs are visible immediately!
+            let cold_snap = registry.snapshot(&AgentSnapshotOptions::default());
+            let cold_api = cold_snap
+                .iter()
+                .find(|c| c.label.as_deref() == Some("Alan Provider API Key"))
+                .expect(
+                    "cold-start Alan Provider API Key stub visible before Preferences ever opens",
+                );
+            assert!(cold_api.is_off_page());
+            let cold_api_ref = cold_api.r#ref.clone();
+            assert_eq!(
+                cold_api.state.get("value"),
+                Some(&serde_json::Value::String(nsh_ui_nsh::REDACTED.to_owned()))
+            );
+            assert!(
+                cold_snap
+                    .iter()
+                    .any(|c| c.label.as_deref() == Some("Inbox Signal Filter") && c.is_off_page()),
+                "cold-start Inbox Signal Filter stub must be visible before inbox_view mounts"
+            );
+
+            // AgentLayerStack LIFO Escape dismissal: opening settings then palette dismisses palette first.
+            store.open_settings();
+            store.open_palette();
+            assert_eq!(
+                layers
+                    .dismiss_top(LayerDismissReason::EscapeKey)
+                    .map(|l| l.id),
+                Some("m3.layer.palette".to_owned())
+            );
+            assert!(!store.palette_open.get_untracked());
+            assert!(store.settings_open.get_untracked());
+            assert_eq!(
+                layers
+                    .dismiss_top(LayerDismissReason::EscapeKey)
+                    .map(|l| l.id),
+                Some("m3.layer.settings".to_owned())
+            );
+            assert!(!store.settings_open.get_untracked());
+
             // 1. Mount Preferences controls inside a scoped view Owner (simulating open Settings modal).
             let (prefs_owner, _) = create_root(move || {
                 crate::views::settings::register_preferences_controls(store);
@@ -4577,6 +4655,7 @@ fn agent_bridge_v03_pilot_decentralized_offpage_and_two_phase_confirm() {
                 .iter()
                 .find(|c| c.label.as_deref() == Some("Alan Provider API Key"))
                 .expect("Alan Provider API Key mounted while Preferences view open");
+            assert_eq!(api_key_live.r#ref, cold_api_ref);
             let original_api_ref = api_key_live.r#ref.clone();
 
             // 2. Unmount Preferences Owner (Settings closed) -> retained as offPage: true under PREFS_SETTINGS_OPEN!

@@ -16,8 +16,8 @@ m3-cli = { path = "../../crates/m3-cli" }
 m3-core = { path = "../../crates/m3-core" }
 nsh-base = "0.7.2"
 nsh-core = { version = "0.7.2", features = ["svg"] }
-nsh-ui-agent = { git = "https://github.com/realmorrisliu/nsh-ui-sdk.git", tag = "v0.3.0" }
-nsh-ui-nsh = { git = "https://github.com/realmorrisliu/nsh-ui-sdk.git", tag = "v0.3.0" }
+nsh-ui-agent = { git = "https://github.com/realmorrisliu/nsh-ui-sdk.git", tag = "v0.4.0" }
+nsh-ui-nsh = { git = "https://github.com/realmorrisliu/nsh-ui-sdk.git", tag = "v0.4.0" }
 rust_decimal = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
