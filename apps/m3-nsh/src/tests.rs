@@ -4596,9 +4596,6 @@ fn agent_bridge_v03_pilot_decentralized_offpage_and_two_phase_confirm() {
                 Some("Retail"),
             );
             let layers = provide_layer_stack();
-            layers.register_layer("m3.layer.settings", store.settings_open, move |_| {
-                store.close_settings();
-            });
             layers.register_layer("m3.layer.palette", store.palette_open, move |_| {
                 store.close_palette();
             });
@@ -4642,7 +4639,7 @@ fn agent_bridge_v03_pilot_decentralized_offpage_and_two_phase_confirm() {
                 layers
                     .dismiss_top(LayerDismissReason::EscapeKey)
                     .map(|l| l.id),
-                Some("m3.layer.settings".to_owned())
+                Some(crate::agent_bridge::ids::PREFS_SETTINGS_OPEN.to_owned())
             );
             assert!(!store.settings_open.get_untracked());
 
