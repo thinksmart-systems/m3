@@ -844,3 +844,54 @@ pub const INDUSTRY_VALUATION_PRESETS: [IndustryValuationPreset; 4] = [
         high: 28,
     },
 ];
+
+nsh_ui_agent::agent_choice! {
+    SettingsTab {
+        General => ("general", "General"),
+        Ai => ("ai", "AI"),
+        Data => ("data", "Data"),
+    }
+}
+
+nsh_ui_agent::agent_choice! {
+    InboxFilter {
+        Unread => ("unread", "Unread"),
+        All => ("all", "All"),
+        Discovery => ("discovery", "Quant Screen"),
+        Ripple => ("ripple", "Ripple"),
+        StrikeAndRedFlag => ("strike_red", "Strike & Red"),
+        Archived => ("archived", "Archived"),
+    }
+}
+
+nsh_ui_agent::agent_choice! {
+    UniversePreset {
+        AllQuality => ("all-quality", "All Quality"),
+        HighRoicCompounders => ("high-roic", "High ROIC (>=20%)"),
+        LowSbcCashCows => ("low-sbc", "Low-SBC Cash Cows"),
+        StrikeZone => ("strike-zone", "Strike Zone Discount"),
+    }
+}
+
+nsh_ui_agent::agent_choice! {
+    CompanyViewTab {
+        FinancialsMemo => ("financials_memo", "Financials & Memo"),
+        DeepResearchAlan => ("deep_research_alan", "Deep Research & Alan"),
+        XbrlInspector => ("xbrl_inspector", "XBRL Ledger"),
+    }
+}
+
+nsh_ui_agent::agent_choice! {
+    AlanStageMode {
+        Closed => ("closed", "Closed"),
+        Split => ("split", "Split"),
+        Immersive => ("immersive", "Immersive"),
+    }
+}
+
+nsh_ui_agent::agent_choice! {
+    AlanCanvasTab {
+        Interrogate => ("interrogate", "Interrogate"),
+        Feynman => ("feynman", "Feynman"),
+    }
+}
