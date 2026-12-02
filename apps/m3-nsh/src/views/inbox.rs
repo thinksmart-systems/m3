@@ -25,8 +25,67 @@ use nsh_core::prelude::*;
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 
+/// Registers the Inbox view's filter control on the active `Owner`, linked to
+/// `Workspace Tabs` (`inbox`) for automatic `offPage` retention and expansion.
+pub fn register_inbox_controls(store: AppStore) {
+    use nsh_ui_nsh::{
+        ActionOutcome, AgentChangeSource, AgentChoice, AgentScope, ComponentDescriptor,
+        current_change_source, register_control, use_agent_registry, with_agent_scope,
+    };
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+
+    with_agent_scope(
+        AgentScope::section("Workspace")
+            .reveal_by(crate::agent_bridge::ids::WORKSPACE_TABS, "inbox"),
+        move || {
+            let registry = use_agent_registry();
+            let _ = register_control(
+                ComponentDescriptor::new("tabs")
+                    .id(crate::agent_bridge::ids::WORKSPACE_INBOX_FILTER)
+                    .label("Inbox Signal Filter")
+                    .closed(true)
+                    .items(InboxFilter::agent_items())
+                    .state_fn(move || {
+                        let val = untracked(|| store.inbox_state.try_get())
+                            .map(|s| s.filter.to_wire())
+                            .unwrap_or("unread");
+                        BTreeMap::from([("value".to_owned(), Value::String(val.to_owned()))])
+                    })
+                    .action("setValue", move |args: &[Value]| {
+                        let Some(raw) = args.first().and_then(Value::as_str) else {
+                            return ActionOutcome::Error("expected inbox filter string".to_owned());
+                        };
+                        let Some(filter) = InboxFilter::from_wire(raw) else {
+                            return ActionOutcome::Error(format!("unknown inbox filter `{raw}`"));
+                        };
+                        let prev = untracked(|| store.inbox_state.try_get())
+                            .map(|s| s.filter.to_wire().to_owned())
+                            .unwrap_or_else(|| "unread".to_owned());
+                        store.set_inbox_filter(filter);
+                        let next = filter.to_wire().to_owned();
+                        if prev != next
+                            && let Some(reg) = &registry
+                        {
+                            reg.emit_change(
+                                crate::agent_bridge::ids::WORKSPACE_INBOX_FILTER,
+                                "value",
+                                Value::String(next),
+                                Value::String(prev),
+                                "agent-action",
+                                current_change_source().unwrap_or(AgentChangeSource::Agent),
+                            );
+                        }
+                        ActionOutcome::Ok
+                    }),
+            );
+        },
+    );
+}
+
 /// Renders the Event-Driven L1 Briefing Inbox (`⌘1`).
 pub fn inbox_view(store: AppStore) -> impl IntoElement {
+    register_inbox_controls(store);
     view()
         .flex_1()
         .min_h(px(0.0))

@@ -1,16 +1,17 @@
-//! Semantic `nsh-agent/0.2` bridge for Project M3 (`apps/m3-nsh`).
+//! Semantic `nsh-agent/0.3` bridge for Project M3 (`apps/m3-nsh`).
 //!
 //! Provides an ambient [`AgentRegistry`] at the NSH app root via
-//! [`nsh_ui_nsh::provide_agent_registry`] and registers M3's interactive workspace,
-//! company, Alan, preference, and human-sovereignty governance controls bound to
-//! `nsh-core`'s `Owner` lifecycle.
+//! [`nsh_ui_nsh::provide_agent_registry`] and registers M3's root workspace,
+//! company, Alan, preference-modal, and human-sovereignty governance controls
+//! bound to `nsh-core`'s `Owner` lifecycle (while domain subviews such as
+//! `views::inbox` and `views::settings` register their own subtree controls locally).
 
 use std::collections::BTreeMap;
 
 use crate::components::animate_shell_spring;
 use crate::control_ipc::{
-    format_alan_scope, parse_alan_canvas_tab, parse_alan_scope, parse_alan_stage_mode,
-    parse_workspace_tab, set_alan_scope_preserving_closed, workspace_tab_str,
+    format_alan_scope, parse_alan_scope, parse_workspace_tab, set_alan_scope_preserving_closed,
+    workspace_tab_str,
 };
 use crate::stores::{
     AlanCanvasTab, AlanScope, AlanStageMode, AppStore, CompanyViewTab, InboxFilter, SettingsTab,
@@ -21,11 +22,63 @@ use nsh_core::prelude::untracked;
 use nsh_ui_agent::ipc::dispatch_request;
 use nsh_ui_agent::{IpcRequest, IpcResponse};
 use nsh_ui_nsh::{
-    ActionOutcome, AgentChangeSource, AgentItem, AgentRegistry, AgentScope, ComponentDescriptor,
-    SignalControl, current_change_source, provide_agent_registry, register_control,
+    ActionOutcome, AgentChangeSource, AgentChoice, AgentItem, AgentRegistry, AgentScope,
+    ComponentDescriptor, MappedSignalControl, SignalControl, agent_choice, current_change_source,
+    provide_agent_registry, register_control, register_mapped_signal_control,
     register_signal_control, with_agent_scope,
 };
 use serde_json::{Value, json};
+
+agent_choice! {
+    SettingsTab {
+        General => ("general", "General"),
+        Ai => ("ai", "AI"),
+        Data => ("data", "Data"),
+    }
+}
+
+agent_choice! {
+    InboxFilter {
+        Unread => ("unread", "Unread"),
+        All => ("all", "All"),
+        Discovery => ("discovery", "Quant Screen"),
+        Ripple => ("ripple", "Ripple"),
+        StrikeAndRedFlag => ("strike_red", "Strike & Red"),
+        Archived => ("archived", "Archived"),
+    }
+}
+
+agent_choice! {
+    UniversePreset {
+        AllQuality => ("all-quality", "All Quality"),
+        HighRoicCompounders => ("high-roic", "High ROIC (>=20%)"),
+        LowSbcCashCows => ("low-sbc", "Low-SBC Cash Cows"),
+        StrikeZone => ("strike-zone", "Strike Zone Discount"),
+    }
+}
+
+agent_choice! {
+    CompanyViewTab {
+        FinancialsMemo => ("financials_memo", "Financials & Memo"),
+        DeepResearchAlan => ("deep_research_alan", "Deep Research & Alan"),
+        XbrlInspector => ("xbrl_inspector", "XBRL Ledger"),
+    }
+}
+
+agent_choice! {
+    AlanStageMode {
+        Closed => ("closed", "Closed"),
+        Split => ("split", "Split"),
+        Immersive => ("immersive", "Immersive"),
+    }
+}
+
+agent_choice! {
+    AlanCanvasTab {
+        Interrogate => ("interrogate", "Interrogate"),
+        Feynman => ("feynman", "Feynman"),
+    }
+}
 
 /// Stable semantic control identifiers registered by [`install_agent_bridge`].
 pub mod ids {
@@ -77,7 +130,7 @@ pub fn install_agent_bridge(store: AppStore) -> AgentRegistry {
     registry
 }
 
-/// Dispatches an `nsh-agent/0.2` IPC request on the NSH engine thread with M3's
+/// Dispatches an `nsh-agent/0.3` IPC request on the NSH engine thread with M3's
 /// fail-closed `confirm` policy (`allow = None`).
 pub fn dispatch_agent_ipc_request(registry: &AgentRegistry, req: &IpcRequest) -> IpcResponse {
     dispatch_request(registry, req, None)
@@ -102,92 +155,6 @@ fn current_workspace_tab_value(store: AppStore) -> &'static str {
         "settings"
     } else {
         workspace_tab_str(untracked(|| store.active_tab.try_get()).unwrap_or_default())
-    }
-}
-
-fn company_view_tab_str(tab: CompanyViewTab) -> &'static str {
-    match tab {
-        CompanyViewTab::FinancialsMemo => "financials_memo",
-        CompanyViewTab::DeepResearchAlan => "deep_research_alan",
-        CompanyViewTab::XbrlInspector => "xbrl_inspector",
-    }
-}
-
-fn parse_company_view_tab(raw: &str) -> Result<CompanyViewTab, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "financials_memo" | "financials" | "memo" => Ok(CompanyViewTab::FinancialsMemo),
-        "deep_research_alan" | "deep_research" | "alan" => Ok(CompanyViewTab::DeepResearchAlan),
-        "xbrl_inspector" | "xbrl" | "ledger" => Ok(CompanyViewTab::XbrlInspector),
-        _ => Err(format!(
-            "unknown company view tab `{raw}` (expected financials_memo|deep_research_alan|xbrl_inspector)"
-        )),
-    }
-}
-
-fn alan_stage_mode_str(mode: AlanStageMode) -> &'static str {
-    match mode {
-        AlanStageMode::Closed => "closed",
-        AlanStageMode::Split => "split",
-        AlanStageMode::Immersive => "immersive",
-    }
-}
-
-fn alan_canvas_tab_str(tab: AlanCanvasTab) -> &'static str {
-    match tab {
-        AlanCanvasTab::Interrogate => "interrogate",
-        AlanCanvasTab::Feynman => "feynman",
-    }
-}
-
-fn settings_tab_str(tab: SettingsTab) -> &'static str {
-    match tab {
-        SettingsTab::General => "general",
-        SettingsTab::Ai => "ai",
-        SettingsTab::Data => "data",
-    }
-}
-
-fn parse_settings_tab(raw: &str) -> Result<SettingsTab, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "general" => Ok(SettingsTab::General),
-        "ai" => Ok(SettingsTab::Ai),
-        "data" => Ok(SettingsTab::Data),
-        _ => Err(format!(
-            "unknown settings tab `{raw}` (expected general|ai|data)"
-        )),
-    }
-}
-
-fn inbox_filter_str(filter: InboxFilter) -> &'static str {
-    match filter {
-        InboxFilter::Unread => "unread",
-        InboxFilter::All => "all",
-        InboxFilter::Discovery => "discovery",
-        InboxFilter::Ripple => "ripple",
-        InboxFilter::StrikeAndRedFlag => "strike_red",
-        InboxFilter::Archived => "archived",
-    }
-}
-
-fn parse_inbox_filter(raw: &str) -> Result<InboxFilter, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "unread" => Ok(InboxFilter::Unread),
-        "all" => Ok(InboxFilter::All),
-        "discovery" => Ok(InboxFilter::Discovery),
-        "ripple" => Ok(InboxFilter::Ripple),
-        "strike_red" | "strike_and_red_flag" => Ok(InboxFilter::StrikeAndRedFlag),
-        "archived" => Ok(InboxFilter::Archived),
-        _ => Err(format!("unknown inbox filter `{raw}`")),
-    }
-}
-
-fn parse_universe_preset(raw: &str) -> Result<UniversePreset, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "all-quality" | "all_quality" => Ok(UniversePreset::AllQuality),
-        "high-roic" | "high_roic" => Ok(UniversePreset::HighRoicCompounders),
-        "low-sbc" | "low_sbc" => Ok(UniversePreset::LowSbcCashCows),
-        "strike-zone" | "strike_zone" => Ok(UniversePreset::StrikeZone),
-        _ => Err(format!("unknown universe preset `{raw}`")),
     }
 }
 
@@ -347,15 +314,10 @@ fn register_workspace_section(store: AppStore, registry: &AgentRegistry) {
                 .id(ids::WORKSPACE_UNIVERSE_PRESET)
                 .label("Universe Screening Preset")
                 .closed(true)
-                .items(vec![
-                    AgentItem::new("all-quality", "All Quality"),
-                    AgentItem::new("high-roic", "High ROIC (>=20%)"),
-                    AgentItem::new("low-sbc", "Low-SBC Cash Cows"),
-                    AgentItem::new("strike-zone", "Strike Zone Discount"),
-                ])
+                .items(UniversePreset::agent_items())
                 .state_fn(move || {
                     let slug = untracked(|| store.universe_state.try_get())
-                        .map(|s| s.preset.id_slug())
+                        .map(|s| s.preset.to_wire())
                         .unwrap_or("all-quality");
                     BTreeMap::from([("value".to_owned(), Value::String(slug.to_owned()))])
                 })
@@ -363,15 +325,14 @@ fn register_workspace_section(store: AppStore, registry: &AgentRegistry) {
                     let Some(raw) = args.first().and_then(Value::as_str) else {
                         return ActionOutcome::Error("expected universe preset string".to_owned());
                     };
-                    let preset = match parse_universe_preset(raw) {
-                        Ok(p) => p,
-                        Err(err) => return ActionOutcome::Error(err),
+                    let Some(preset) = UniversePreset::from_wire(raw) else {
+                        return ActionOutcome::Error(format!("unknown universe preset `{raw}`"));
                     };
                     let prev = untracked(|| store.universe_state.try_get())
-                        .map(|s| s.preset.id_slug().to_owned())
+                        .map(|s| s.preset.to_wire().to_owned())
                         .unwrap_or_else(|| "all-quality".to_owned());
                     store.apply_universe_preset(preset);
-                    let next = preset.id_slug().to_owned();
+                    let next = preset.to_wire().to_owned();
                     emit_if_changed(
                         &reg_preset,
                         ids::WORKSPACE_UNIVERSE_PRESET,
@@ -384,53 +345,7 @@ fn register_workspace_section(store: AppStore, registry: &AgentRegistry) {
                 }),
         );
 
-        // 6. Inbox Signal Filter
-        let reg_inbox = reg.clone();
-        let _ = register_control(
-            ComponentDescriptor::new("tabs")
-                .id(ids::WORKSPACE_INBOX_FILTER)
-                .label("Inbox Signal Filter")
-                .closed(true)
-                .items(vec![
-                    AgentItem::new("unread", "Unread"),
-                    AgentItem::new("all", "All"),
-                    AgentItem::new("discovery", "Quant Screen"),
-                    AgentItem::new("ripple", "Ripple"),
-                    AgentItem::new("strike_red", "Strike & Red"),
-                    AgentItem::new("archived", "Archived"),
-                ])
-                .state_fn(move || {
-                    let val = untracked(|| store.inbox_state.try_get())
-                        .map(|s| inbox_filter_str(s.filter))
-                        .unwrap_or("unread");
-                    BTreeMap::from([("value".to_owned(), Value::String(val.to_owned()))])
-                })
-                .action("setValue", move |args: &[Value]| {
-                    let Some(raw) = args.first().and_then(Value::as_str) else {
-                        return ActionOutcome::Error("expected inbox filter string".to_owned());
-                    };
-                    let filter = match parse_inbox_filter(raw) {
-                        Ok(f) => f,
-                        Err(err) => return ActionOutcome::Error(err),
-                    };
-                    let prev = untracked(|| store.inbox_state.try_get())
-                        .map(|s| inbox_filter_str(s.filter).to_owned())
-                        .unwrap_or_else(|| "unread".to_owned());
-                    store.set_inbox_filter(filter);
-                    let next = inbox_filter_str(filter).to_owned();
-                    emit_if_changed(
-                        &reg_inbox,
-                        ids::WORKSPACE_INBOX_FILTER,
-                        "value",
-                        Value::String(prev),
-                        Value::String(next),
-                        "agent-action",
-                    );
-                    ActionOutcome::Ok
-                }),
-        );
-
-        // 7. Circle Basket Filter
+        // 6. Circle Basket Filter (Inbox Signal Filter migrated locally to `views::inbox`)
         let reg_bkt = reg;
         let _ = register_control(
             ComponentDescriptor::new("select")
@@ -487,58 +402,24 @@ fn register_workspace_section(store: AppStore, registry: &AgentRegistry) {
 fn register_company_section(store: AppStore, registry: &AgentRegistry) {
     let reg = registry.clone();
     with_agent_scope(AgentScope::section("Company"), move || {
-        // 1. Company View Tabs (closed + reveals + setOpen for overlay open/close synonyms)
-        let reg_tabs = reg.clone();
+        // 1. Company View Tabs (AgentChoice + MappedSignalControl + setOpen for overlay synonyms)
         let reg_tabs_open = reg.clone();
-        let _ = register_control(
-            ComponentDescriptor::new("tabs")
+        let _ = register_mapped_signal_control(
+            MappedSignalControl::from_choice("tabs", "value", store.company_view_tab)
                 .id(ids::COMPANY_TABS)
                 .label("Company View Tabs")
-                .closed(true)
                 .reveals(true)
-                .items(vec![
-                    AgentItem::new("financials_memo", "Financials & Memo"),
-                    AgentItem::new("deep_research_alan", "Deep Research & Alan"),
-                    AgentItem::new("xbrl_inspector", "XBRL Ledger"),
-                ])
-                .state_fn(move || {
-                    let tab = untracked(|| store.company_view_tab.try_get()).unwrap_or_default();
+                .extra_state_fn(move || {
                     let open = untracked(|| store.company_open.try_get()).unwrap_or(false);
                     let ticker = untracked(|| store.selected_ticker.try_get()).unwrap_or_default();
                     BTreeMap::from([
-                        (
-                            "value".to_owned(),
-                            Value::String(company_view_tab_str(tab).to_owned()),
-                        ),
                         ("open".to_owned(), Value::Bool(open)),
                         ("ticker".to_owned(), Value::String(ticker)),
                     ])
                 })
-                .action("setValue", move |args: &[Value]| {
-                    let Some(raw) = args.first().and_then(Value::as_str) else {
-                        return ActionOutcome::Error("expected company view tab string".to_owned());
-                    };
-                    let tab = match parse_company_view_tab(raw) {
-                        Ok(t) => t,
-                        Err(err) => return ActionOutcome::Error(err),
-                    };
-                    let prev = Value::String(
-                        company_view_tab_str(
-                            untracked(|| store.company_view_tab.try_get()).unwrap_or_default(),
-                        )
-                        .to_owned(),
-                    );
+                .on_set(move |tab| {
                     store.company_view_tab.set(tab);
                     animate_shell_spring();
-                    let next = Value::String(company_view_tab_str(tab).to_owned());
-                    emit_if_changed(
-                        &reg_tabs,
-                        ids::COMPANY_TABS,
-                        "value",
-                        prev,
-                        next,
-                        "agent-action",
-                    );
                     ActionOutcome::Ok
                 })
                 .action("setOpen", move |args: &[Value]| {
@@ -665,60 +546,20 @@ fn register_company_section(store: AppStore, registry: &AgentRegistry) {
 fn register_alan_section(store: AppStore, registry: &AgentRegistry) {
     let reg = registry.clone();
     with_agent_scope(AgentScope::section("Alan"), move || {
-        // 1. Alan Stage Mode (closed + reveals + setValue + setOpen for select/open/close/toggle synonyms)
-        let reg_stage_val = reg.clone();
+        // 1. Alan Stage Mode (AgentChoice + MappedSignalControl + setOpen for synonyms)
         let reg_stage_open = reg.clone();
-        let _ = register_control(
-            ComponentDescriptor::new("tabs")
+        let _ = register_mapped_signal_control(
+            MappedSignalControl::from_choice("tabs", "value", store.alan_stage_mode)
                 .id(ids::ALAN_STAGE_MODE)
                 .label("Alan Stage Mode")
-                .closed(true)
                 .reveals(true)
-                .items(vec![
-                    AgentItem::new("closed", "Closed"),
-                    AgentItem::new("split", "Split"),
-                    AgentItem::new("immersive", "Immersive"),
-                ])
-                .state_fn(move || {
+                .extra_state_fn(move || {
                     let mode = untracked(|| store.alan_stage_mode.try_get()).unwrap_or_default();
-                    BTreeMap::from([
-                        (
-                            "value".to_owned(),
-                            Value::String(alan_stage_mode_str(mode).to_owned()),
-                        ),
-                        ("open".to_owned(), Value::Bool(mode.is_open())),
-                    ])
+                    BTreeMap::from([("open".to_owned(), Value::Bool(mode.is_open()))])
                 })
-                .action("setValue", move |args: &[Value]| {
-                    let Some(raw) = args.first().and_then(Value::as_str) else {
-                        return ActionOutcome::Error("expected Alan stage mode string".to_owned());
-                    };
-                    let mode = match parse_alan_stage_mode(raw) {
-                        Ok(m) => m,
-                        Err(err) => return ActionOutcome::Error(err),
-                    };
-                    let prev_mode =
-                        untracked(|| store.alan_stage_mode.try_get()).unwrap_or_default();
+                .on_set(move |mode| {
                     store.set_alan_stage_mode(mode);
                     animate_shell_spring();
-                    let next_mode =
-                        untracked(|| store.alan_stage_mode.try_get()).unwrap_or_default();
-                    emit_if_changed(
-                        &reg_stage_val,
-                        ids::ALAN_STAGE_MODE,
-                        "value",
-                        Value::String(alan_stage_mode_str(prev_mode).to_owned()),
-                        Value::String(alan_stage_mode_str(next_mode).to_owned()),
-                        "agent-action",
-                    );
-                    emit_if_changed(
-                        &reg_stage_val,
-                        ids::ALAN_STAGE_MODE,
-                        "open",
-                        Value::Bool(prev_mode.is_open()),
-                        Value::Bool(next_mode.is_open()),
-                        "agent-action",
-                    );
                     ActionOutcome::Ok
                 })
                 .action("setOpen", move |args: &[Value]| {
@@ -745,57 +586,19 @@ fn register_alan_section(store: AppStore, registry: &AgentRegistry) {
                         Value::Bool(next_mode.is_open()),
                         "agent-action",
                     );
-                    emit_if_changed(
-                        &reg_stage_open,
-                        ids::ALAN_STAGE_MODE,
-                        "value",
-                        Value::String(alan_stage_mode_str(prev_mode).to_owned()),
-                        Value::String(alan_stage_mode_str(next_mode).to_owned()),
-                        "agent-action",
-                    );
                     ActionOutcome::Ok
                 }),
         );
 
-        // 2. Alan Canvas Tab (`interrogate` | `feynman`)
-        let reg_canvas = reg.clone();
-        let _ = register_control(
-            ComponentDescriptor::new("tabs")
+        // 2. Alan Canvas Tab (`interrogate` | `feynman`) via AgentChoice
+        let _ = register_mapped_signal_control(
+            MappedSignalControl::from_choice("tabs", "value", store.alan_canvas_tab)
                 .id(ids::ALAN_CANVAS_TAB)
                 .label("Alan Canvas Tab")
-                .closed(true)
                 .reveals(true)
-                .items(vec![
-                    AgentItem::new("interrogate", "Interrogate"),
-                    AgentItem::new("feynman", "Feynman"),
-                ])
-                .state_fn(move || {
-                    let tab = untracked(|| store.alan_canvas_tab.try_get()).unwrap_or_default();
-                    BTreeMap::from([(
-                        "value".to_owned(),
-                        Value::String(alan_canvas_tab_str(tab).to_owned()),
-                    )])
-                })
-                .action("setValue", move |args: &[Value]| {
-                    let Some(raw) = args.first().and_then(Value::as_str) else {
-                        return ActionOutcome::Error("expected Alan canvas tab string".to_owned());
-                    };
-                    let tab = match parse_alan_canvas_tab(raw) {
-                        Ok(t) => t,
-                        Err(err) => return ActionOutcome::Error(err),
-                    };
-                    let prev = untracked(|| store.alan_canvas_tab.try_get()).unwrap_or_default();
+                .on_set(move |tab| {
                     store.set_alan_canvas_tab(tab);
                     animate_shell_spring();
-                    let next = untracked(|| store.alan_canvas_tab.try_get()).unwrap_or_default();
-                    emit_if_changed(
-                        &reg_canvas,
-                        ids::ALAN_CANVAS_TAB,
-                        "value",
-                        Value::String(alan_canvas_tab_str(prev).to_owned()),
-                        Value::String(alan_canvas_tab_str(next).to_owned()),
-                        "agent-action",
-                    );
                     ActionOutcome::Ok
                 }),
         );
@@ -890,10 +693,9 @@ fn register_alan_section(store: AppStore, registry: &AgentRegistry) {
 }
 
 fn register_preferences_section(store: AppStore, registry: &AgentRegistry) {
-    let reg = registry.clone();
+    let reg_open = registry.clone();
     with_agent_scope(AgentScope::section("Preferences"), move || {
-        // 1. Settings Modal open/close dialog
-        let reg_open = reg.clone();
+        // Settings Modal open/close dialog (inner Settings Tab, Language, API Key moved locally to `views::settings`)
         let _ = register_control(
             ComponentDescriptor::new("dialog")
                 .id(ids::PREFS_SETTINGS_OPEN)
@@ -924,69 +726,6 @@ fn register_preferences_section(store: AppStore, registry: &AgentRegistry) {
                     );
                     ActionOutcome::Ok
                 }),
-        );
-
-        // 2. Settings Category Tabs (`general` | `ai` | `data`)
-        let reg_tab = reg;
-        let _ = register_control(
-            ComponentDescriptor::new("tabs")
-                .id(ids::PREFS_SETTINGS_TAB)
-                .label("Settings Tab")
-                .closed(true)
-                .reveals(true)
-                .items(vec![
-                    AgentItem::new("general", "General"),
-                    AgentItem::new("ai", "AI"),
-                    AgentItem::new("data", "Data"),
-                ])
-                .state_fn(move || {
-                    let tab = untracked(|| store.settings_tab.try_get()).unwrap_or_default();
-                    BTreeMap::from([(
-                        "value".to_owned(),
-                        Value::String(settings_tab_str(tab).to_owned()),
-                    )])
-                })
-                .action("setValue", move |args: &[Value]| {
-                    let Some(raw) = args.first().and_then(Value::as_str) else {
-                        return ActionOutcome::Error("expected settings tab string".to_owned());
-                    };
-                    let tab = match parse_settings_tab(raw) {
-                        Ok(t) => t,
-                        Err(err) => return ActionOutcome::Error(err),
-                    };
-                    let prev = untracked(|| store.settings_tab.try_get()).unwrap_or_default();
-                    store.set_settings_tab(tab);
-                    let next = untracked(|| store.settings_tab.try_get()).unwrap_or_default();
-                    emit_if_changed(
-                        &reg_tab,
-                        ids::PREFS_SETTINGS_TAB,
-                        "value",
-                        Value::String(settings_tab_str(prev).to_owned()),
-                        Value::String(settings_tab_str(next).to_owned()),
-                        "agent-action",
-                    );
-                    ActionOutcome::Ok
-                }),
-        );
-
-        // 3. UI Language selector (SignalControl over UiLang)
-        let _ = register_signal_control(
-            SignalControl::new("select", "value", store.lang)
-                .id(ids::PREFS_LANGUAGE)
-                .label("UI Language")
-                .closed(true)
-                .items(vec![
-                    AgentItem::new("zh", "中文"),
-                    AgentItem::new("en", "English"),
-                ]),
-        );
-
-        // 4. Alan Provider API Key input (secret-redacted SignalControl)
-        let _ = register_signal_control(
-            SignalControl::new("input", "value", store.alan_conn_api_key_draft)
-                .id(ids::PREFS_ALAN_API_KEY)
-                .label("Alan Provider API Key")
-                .secret(true),
         );
     });
 }
