@@ -60,11 +60,6 @@ pub fn start_control_server_with_agent(store: AppStore, registry: Option<AgentRe
         }
     };
 
-    let cleanup_path = socket_path.clone();
-    nsh_core::prelude::cleanup(move || {
-        let _ = std::fs::remove_file(&cleanup_path);
-    });
-
     let (tx, mut rx) = mpsc::unbounded_channel::<ControlEnvelope>();
     let engine_registry = registry.clone();
     crate::stores::async_bridge::spawn_detached(async move {
@@ -127,6 +122,13 @@ fn run_control_listener_thread(
             return;
         }
     };
+
+    if let Err(err) = nsh_ui_agent::ipc::register_process_exit_socket_cleanup(socket_path) {
+        log::warn!(
+            "m3-nsh failed to register exit cleanup for `{}`: {err}",
+            socket_path.display()
+        );
+    }
 
     for stream_res in listener.incoming() {
         match stream_res {
