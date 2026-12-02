@@ -3907,8 +3907,7 @@ fn agent_bridge_snapshot_and_query_expose_sections_items_and_guardrails() {
         move || {
             let store = AppStore::new(paths);
             let registry = install_agent_bridge(store);
-            crate::views::inbox::register_inbox_controls(store);
-            crate::views::settings::register_preferences_controls(store);
+            let _inbox = crate::views::inbox::inbox_view(store);
             (store, registry)
         },
         move |(store, registry)| {
@@ -3916,6 +3915,7 @@ fn agent_bridge_snapshot_and_query_expose_sections_items_and_guardrails() {
                 use_agent_registry().is_some(),
                 "install_agent_bridge must provide ambient AgentRegistry"
             );
+            store.open_settings();
 
             // Seed a sensitive API key draft and subscribe to verify redaction on both snapshot and observe.
             let secret_events = Arc::new(Mutex::new(Vec::new()));
@@ -4094,11 +4094,11 @@ fn agent_bridge_act_drives_tabs_and_alan_with_synonyms_and_emits_agent_changes()
         move || {
             let store = AppStore::new(paths);
             let registry = install_agent_bridge(store);
-            crate::views::inbox::register_inbox_controls(store);
-            crate::views::settings::register_preferences_controls(store);
+            let _inbox = crate::views::inbox::inbox_view(store);
             (store, registry)
         },
         move |(store, registry)| {
+            store.open_settings();
             let changes = Arc::new(Mutex::new(Vec::new()));
             let changes_cb = Arc::clone(&changes);
             let _obs = registry.observe(
@@ -4361,11 +4361,11 @@ fn control_ipc_end_to_end_unix_socket_coexists_nsh_agent_and_legacy_requests() {
         move || {
             let store = AppStore::new(paths);
             let registry = install_agent_bridge(store);
-            crate::views::inbox::register_inbox_controls(store);
-            crate::views::settings::register_preferences_controls(store);
+            let _inbox = crate::views::inbox::inbox_view(store);
             (store, registry)
         },
         move |(store, registry)| {
+            store.open_settings();
             let listener = bind_control_listener(&sock_for_test).expect("bind 0600 socket");
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ControlEnvelope>();
 
@@ -4576,7 +4576,6 @@ fn control_ipc_end_to_end_unix_socket_coexists_nsh_agent_and_legacy_requests() {
 #[test]
 fn agent_bridge_v03_pilot_decentralized_offpage_and_two_phase_confirm() {
     use crate::agent_bridge::install_agent_bridge;
-    use nsh_core::element::create_root;
     use nsh_ui_nsh::{
         ActOptions, AgentErrorCode, AgentSnapshotOptions, AgentStep, AllowDecision,
         nsh_ui_behaviors::LayerDismissReason, provide_layer_stack,
@@ -4643,50 +4642,30 @@ fn agent_bridge_v03_pilot_decentralized_offpage_and_two_phase_confirm() {
             );
             assert!(!store.settings_open.get_untracked());
 
-            // 1. Mount Preferences controls inside a scoped view Owner (simulating open Settings modal).
-            let (prefs_owner, _) = create_root(move || {
-                crate::views::settings::register_preferences_controls(store);
-            });
+            // 1. Open Settings -> reactive effect mounts live Preferences parts reclaiming the cold-start ref.
+            store.open_settings();
             let snap_open = registry.snapshot(&AgentSnapshotOptions::default());
             let api_key_live = snap_open
                 .iter()
                 .find(|c| c.label.as_deref() == Some("Alan Provider API Key"))
-                .expect("Alan Provider API Key mounted while Preferences view open");
+                .expect("Alan Provider API Key mounted while Settings modal open");
             assert_eq!(api_key_live.r#ref, cold_api_ref);
             let original_api_ref = api_key_live.r#ref.clone();
 
-            // 2. Unmount Preferences Owner (Settings closed) -> retained as offPage: true under PREFS_SETTINGS_OPEN!
-            prefs_owner.dispose();
+            // 2. Close Settings -> effect disposes child Owner -> retained as offPage: true under PREFS_SETTINGS_OPEN!
+            store.close_settings();
             let snap_closed = registry.snapshot(&AgentSnapshotOptions::default());
             let api_key_off = snap_closed
                 .iter()
                 .find(|c| c.r#ref == original_api_ref)
-                .expect("Preferences control retained offPage after Owner disposal");
+                .expect("Preferences control retained offPage after Settings closes");
             assert!(api_key_off.is_off_page());
 
-            // 3. Act on offPage `Settings Tab` -> automatically opens `Settings Modal`, mounts view Owner, and switches tab!
-            let (_reopened_owner, remount_res) = {
-                let holder: std::rc::Rc<std::cell::RefCell<Option<nsh_core::prelude::Owner>>> =
-                    std::rc::Rc::new(std::cell::RefCell::new(None));
-                let holder_cb = std::rc::Rc::clone(&holder);
-                let settle = move || {
-                    if store.settings_open.get_untracked() && holder_cb.borrow().is_none() {
-                        let (o, _) = create_root(move || {
-                            crate::views::settings::register_preferences_controls(store);
-                        });
-                        *holder_cb.borrow_mut() = Some(o);
-                    }
-                };
-                let res = registry.act_with_options(
-                    &[AgentStep::new("Preferences > Settings Tab", "select").with_arg("ai")],
-                    ActOptions {
-                        settle: Some(&settle),
-                        ..Default::default()
-                    },
-                );
-                let owner = holder.borrow_mut().take();
-                (owner, res)
-            };
+            // 3. Act on offPage `Settings Tab` -> automatically opens `Settings Modal`, mounts parts via effect, and switches tab!
+            let remount_res = registry.act_with_options(
+                &[AgentStep::new("Preferences > Settings Tab", "select").with_arg("ai")],
+                ActOptions::default(),
+            );
             assert!(
                 remount_res[0].ok,
                 "auto-reveal Preferences failed: {remount_res:?}"
@@ -4730,5 +4709,149 @@ fn agent_bridge_v03_pilot_decentralized_offpage_and_two_phase_confirm() {
         },
     );
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn agent_bridge_v07_headless_parts_core_harness_and_parity() {
+    use crate::agent_bridge::{ids, install_agent_bridge, use_m3_parts};
+    use crate::stores::SettingsTab;
+    use nsh_core::prelude::{view, when};
+    use nsh_ui_nsh::{AgentCoreHarness, AgentSnapshotOptions, AgentStep, assert_parts_parity};
+
+    let root = temp_workspace("agent_bridge_v07_parts_parity");
+    let paths = WorkspacePaths::from_root(root.clone());
+    m3_core::app_config::ensure_initialized_workspace(&root).expect("init workspace");
+
+    let (mut harness, (store, parts)) = AgentCoreHarness::mount_with(move || {
+        let store = AppStore::new(paths);
+        let _registry = install_agent_bridge(store);
+        let parts = use_m3_parts();
+        let tree = view()
+            .child(crate::views::inbox::inbox_view(store))
+            .child(crate::views::agent::alan_canvas_view(store))
+            .child(when(
+                move || store.settings_open.get(),
+                move || crate::views::settings::settings_modal_overlay(store),
+            ))
+            .child(when(
+                move || store.company_open.get(),
+                move || crate::views::company::company_view(store),
+            ));
+        (tree, (store, parts))
+    });
+
+    harness.with_agent(move |registry| {
+        let cold = registry.snapshot(&AgentSnapshotOptions {
+            include_off_page: Some(true),
+            ..Default::default()
+        });
+        assert!(
+            cold.iter()
+                .any(|c| c.label.as_deref() == Some("Settings Tab") && c.is_off_page()),
+            "Settings Tab must start offPage: true before Settings modal opens"
+        );
+
+        // 1. Company Valuation Basis switch parity
+        let basis_parts = parts
+            .company_basis
+            .clone()
+            .expect("company_basis parts mounted");
+        let next_after_ui = !basis_parts.checked();
+        assert_parts_parity(
+            registry,
+            ids::COMPANY_BASIS,
+            "checked",
+            || {
+                basis_parts.toggle().expect("toggle company basis");
+            },
+            serde_json::json!(next_after_ui),
+            AgentStep::new(ids::COMPANY_BASIS, "setChecked")
+                .with_arg(serde_json::json!(!next_after_ui)),
+            serde_json::json!(!next_after_ui),
+        );
+
+        // 2. Alan Pin switch parity
+        let pin_parts = parts.alan_pin.clone().expect("alan_pin parts mounted");
+        let pin_after_ui = !pin_parts.checked();
+        assert_parts_parity(
+            registry,
+            ids::ALAN_PIN,
+            "checked",
+            || {
+                pin_parts.toggle().expect("toggle alan pin");
+            },
+            serde_json::json!(pin_after_ui),
+            AgentStep::new(ids::ALAN_PIN, "setChecked").with_arg(serde_json::json!(!pin_after_ui)),
+            serde_json::json!(!pin_after_ui),
+        );
+
+        // 3. Auto-reveal Settings Modal via Settings Tab -> verify TabsParts + SelectParts parity
+        let reveal_res = registry.act(
+            &[AgentStep::new(ids::PREFS_SETTINGS_TAB, "select").with_arg("ai")],
+            None,
+        );
+        assert!(
+            reveal_res[0].ok,
+            "auto-reveal settings tab failed: {reveal_res:?}"
+        );
+        assert!(store.settings_open.get_untracked());
+        assert_eq!(store.settings_tab.get_untracked(), SettingsTab::Ai);
+
+        let prefs = parts
+            .settings_preferences
+            .borrow()
+            .clone()
+            .expect("settings_preferences mounted while modal open");
+
+        assert_parts_parity(
+            registry,
+            ids::PREFS_SETTINGS_TAB,
+            "value",
+            || {
+                prefs.tabs.select("data").expect("select Data settings tab");
+            },
+            serde_json::json!("data"),
+            AgentStep::new(ids::PREFS_SETTINGS_TAB, "select").with_arg("general"),
+            serde_json::json!("general"),
+        );
+
+        let cur_lang = prefs.language.value().unwrap_or_else(|| "zh".to_owned());
+        let lang_after_ui = if cur_lang == "en" { "zh" } else { "en" };
+        assert_parts_parity(
+            registry,
+            ids::PREFS_LANGUAGE,
+            "value",
+            || {
+                prefs
+                    .language
+                    .select(lang_after_ui)
+                    .expect("toggle UI language");
+            },
+            serde_json::json!(lang_after_ui),
+            AgentStep::new(ids::PREFS_LANGUAGE, "select").with_arg(cur_lang.as_str()),
+            serde_json::json!(cur_lang),
+        );
+
+        // 4. Close Settings Modal -> controls revert cleanly to offPage: true
+        let dialog = parts
+            .settings_dialog
+            .clone()
+            .expect("settings_dialog mounted");
+        dialog.close();
+        assert!(!store.settings_open.get_untracked());
+        let after_close = registry.snapshot(&AgentSnapshotOptions {
+            include_off_page: Some(true),
+            ..Default::default()
+        });
+        assert!(
+            after_close
+                .iter()
+                .any(|c| c.label.as_deref() == Some("UI Language") && c.is_off_page()),
+            "UI Language must return to offPage: true when Settings modal closes"
+        );
+    });
+
+    let _ = harness.commit();
     let _ = std::fs::remove_dir_all(&root);
 }
