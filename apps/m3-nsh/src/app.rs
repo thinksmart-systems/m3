@@ -174,10 +174,6 @@ pub fn render_app_root() -> impl IntoElement {
             store.complete_landing_onboarding();
         },
     );
-    layers.register_layer("m3.layer.settings", store.settings_open, move |_| {
-        animate_shell_spring();
-        store.close_settings();
-    });
     layers.register_layer("m3.layer.message_box", store.message_box_open, move |_| {
         animate_shell_spring();
         store.close_message_box();

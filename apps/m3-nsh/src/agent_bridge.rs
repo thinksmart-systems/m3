@@ -18,15 +18,16 @@ use crate::stores::{
     UniversePreset,
 };
 use m3_core::model::Bucket;
-use nsh_core::prelude::untracked;
+use nsh_core::prelude::{try_os, untracked};
 use nsh_ui_agent::ipc::dispatch_request;
 use nsh_ui_agent::{IpcRequest, IpcResponse};
 use nsh_ui_nsh::{
-    ActOptions, ActionOutcome, AgentActionRequest, AgentChangeSource, AgentChoice, AgentItem,
-    AgentRegistry, AgentScope, AllowDecision, ComponentDescriptor, MappedSignalControl,
-    OffPageDescriptor, SignalControl, agent_choice, current_change_source, declare_agent_off_page,
-    provide_agent_registry, register_control, register_mapped_signal_control,
-    register_signal_control, with_agent_scope,
+    ActOptions, ActionOutcome, AgentActionRequest, AgentChangeSource, AgentChoice,
+    AgentDisclosureLayerOptions, AgentItem, AgentRegistry, AgentScope, AllowDecision,
+    ComponentDescriptor, MappedSignalControl, OffPageDescriptor, SignalControl, agent_choice,
+    current_change_source, declare_agent_off_page, provide_agent_registry, register_control,
+    register_mapped_signal_control, register_signal_control, use_agent_disclosure_layer,
+    with_agent_scope,
 };
 use serde_json::{Value, json};
 
@@ -746,72 +747,54 @@ fn register_alan_section(store: AppStore, registry: &AgentRegistry) {
 
 fn register_preferences_section(store: AppStore, registry: &AgentRegistry) {
     let reg_open = registry.clone();
-    with_agent_scope(AgentScope::section("Preferences"), move || {
-        // Settings Modal open/close dialog (inner Settings Tab, Language, API Key moved locally to `views::settings`)
-        let _ = register_control(
-            ComponentDescriptor::new("dialog")
-                .id(ids::PREFS_SETTINGS_OPEN)
-                .label("Settings Modal")
+    let _ = use_agent_disclosure_layer(
+        ids::PREFS_SETTINGS_OPEN,
+        "Settings Modal",
+        store.settings_open,
+        move |open| {
+            let prev = untracked(|| store.settings_open.try_get()).unwrap_or(false);
+            if open {
+                store.open_settings();
+            } else {
+                if try_os().is_some() {
+                    animate_shell_spring();
+                }
+                store.close_settings();
+            }
+            let next = untracked(|| store.settings_open.try_get()).unwrap_or(false);
+            emit_if_changed(
+                &reg_open,
+                ids::PREFS_SETTINGS_OPEN,
+                "open",
+                Value::Bool(prev),
+                Value::Bool(next),
+                "agent-action",
+            );
+        },
+        vec![
+            OffPageDescriptor::new("tabs")
+                .id(ids::PREFS_SETTINGS_TAB)
+                .label("Settings Tab")
+                .closed(true)
                 .reveals(true)
-                .state_fn(move || {
-                    let open = untracked(|| store.settings_open.try_get()).unwrap_or(false);
-                    BTreeMap::from([("open".to_owned(), Value::Bool(open))])
-                })
-                .action("setOpen", move |args: &[Value]| {
-                    let Some(open) = args.first().and_then(Value::as_bool) else {
-                        return ActionOutcome::Error("expected boolean".to_owned());
-                    };
-                    let prev = untracked(|| store.settings_open.try_get()).unwrap_or(false);
-                    if open {
-                        store.open_settings();
-                    } else {
-                        store.close_settings();
-                    }
-                    let next = untracked(|| store.settings_open.try_get()).unwrap_or(false);
-                    emit_if_changed(
-                        &reg_open,
-                        ids::PREFS_SETTINGS_OPEN,
-                        "open",
-                        Value::Bool(prev),
-                        Value::Bool(next),
-                        "agent-action",
-                    );
-                    ActionOutcome::Ok
-                }),
-        );
-
-        // Cold-start `offPage` declarations so Preferences controls are discoverable and
-        // auto-revealable BEFORE the Settings modal is opened for the first time.
-        with_agent_scope(
-            AgentScope::new().reveal_by(ids::PREFS_SETTINGS_OPEN, true),
-            || {
-                let _ = declare_agent_off_page(
-                    OffPageDescriptor::new("tabs")
-                        .id(ids::PREFS_SETTINGS_TAB)
-                        .label("Settings Tab")
-                        .closed(true)
-                        .reveals(true)
-                        .items(SettingsTab::agent_items()),
-                );
-                let _ = declare_agent_off_page(
-                    OffPageDescriptor::new("select")
-                        .id(ids::PREFS_LANGUAGE)
-                        .label("UI Language")
-                        .closed(true)
-                        .items(vec![
-                            AgentItem::new("zh", "中文"),
-                            AgentItem::new("en", "English"),
-                        ]),
-                );
-                let _ = declare_agent_off_page(
-                    OffPageDescriptor::new("input")
-                        .id(ids::PREFS_ALAN_API_KEY)
-                        .label("Alan Provider API Key")
-                        .secret(true),
-                );
-            },
-        );
-    });
+                .items(SettingsTab::agent_items()),
+            OffPageDescriptor::new("select")
+                .id(ids::PREFS_LANGUAGE)
+                .label("UI Language")
+                .closed(true)
+                .items(vec![
+                    AgentItem::new("zh", "中文"),
+                    AgentItem::new("en", "English"),
+                ]),
+            OffPageDescriptor::new("input")
+                .id(ids::PREFS_ALAN_API_KEY)
+                .label("Alan Provider API Key")
+                .secret(true),
+        ],
+        AgentDisclosureLayerOptions::new()
+            .component("dialog")
+            .section("Preferences"),
+    );
 }
 
 fn current_selected_bucket_value(store: AppStore) -> Value {

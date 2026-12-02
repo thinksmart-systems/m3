@@ -132,6 +132,112 @@ pub fn settings_modal_overlay(store: AppStore) -> impl IntoElement {
         format!("v{} ({build_commit})", update::current_binary_version())
     };
     let ver_for_body = ver_text.clone();
+    let focus_binding = try_os().is_some().then(|| {
+        let modal_ref = element_ref();
+        let close_ref = element_ref();
+        let scope = nsh_ui_nsh::use_focus_scope(
+            store.settings_open,
+            modal_ref,
+            None,
+            nsh_ui_nsh::FocusScopeOptions::new()
+                .layer_id(crate::agent_bridge::ids::PREFS_SETTINGS_OPEN),
+        );
+        scope.register_focusable("settings.close", close_ref, false);
+        nsh_ui_nsh::provide_focus_scope(scope);
+        (modal_ref, close_ref)
+    });
+    let modal_ref = focus_binding.as_ref().map(|(m, _)| *m);
+    let close_ref = focus_binding.as_ref().map(|(_, c)| *c);
+
+    let card = view()
+        .w(px(860.0))
+        .max_w(percentage(92.0))
+        .h(px(640.0))
+        .max_h(percentage(86.0))
+        .rounded_xl()
+        .bg(rgb(BG_VIEWPORT))
+        .border_1()
+        .border_color(rgba(BORDER_GLASS_STRONG))
+        .shadow_xl()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(
+            view()
+                .flex_shrink_0()
+                .px(px(22.0))
+                .py(px(14.0))
+                .bg(rgb(BG_TOOLBAR))
+                .border_b_1()
+                .border_color(rgb(BORDER_HAIRLINE))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    view()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(icon(ICON_SETTINGS, 16.0).text_color(rgb(INK_SECONDARY)))
+                        .child(
+                            text(move || store.lang.get().t("偏好设置", "Settings").to_owned())
+                                .font_family(FONT_UI)
+                                .text_size(px(TEXT_LG))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(INK_HERO)),
+                        )
+                        .child(badge_pill(ver_text, INK_SECONDARY, SLATE_BG, SLATE_BORDER)),
+                )
+                .child(
+                    view()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(render_settings_tabs_control(store))
+                        .child({
+                            let close_btn = view()
+                                .w(px(28.0))
+                                .h(px(26.0))
+                                .rounded_md()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(RAIL_HOVER)))
+                                .active(|s| s.bg(rgba(RAIL_ACTIVE)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_press(move || {
+                                    animate_shell_spring();
+                                    store.close_settings();
+                                })
+                                .child(icon(ICON_CLOSE, 14.0).text_color(rgb(INK_MUTED)));
+                            if let Some(cref) = close_ref {
+                                close_btn.element_ref(&cref)
+                            } else {
+                                close_btn
+                            }
+                        }),
+                ),
+        )
+        .child(
+            scroll().flex_1().min_h(px(0.0)).w_full().child(
+                view()
+                    .w_full()
+                    .p(px(22.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.0))
+                    .child(render_settings_tab_body(store, ver_for_body)),
+            ),
+        );
+    let card = if let Some(mref) = modal_ref {
+        card.element_ref(&mref)
+    } else {
+        card
+    };
 
     overlay()
         .absolute()
@@ -150,89 +256,7 @@ pub fn settings_modal_overlay(store: AppStore) -> impl IntoElement {
                     store.close_settings();
                 }),
         )
-        .child(
-            view()
-                .w(px(860.0))
-                .max_w(percentage(92.0))
-                .h(px(640.0))
-                .max_h(percentage(86.0))
-                .rounded_xl()
-                .bg(rgb(BG_VIEWPORT))
-                .border_1()
-                .border_color(rgba(BORDER_GLASS_STRONG))
-                .shadow_xl()
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .child(
-                    view()
-                        .flex_shrink_0()
-                        .px(px(22.0))
-                        .py(px(14.0))
-                        .bg(rgb(BG_TOOLBAR))
-                        .border_b_1()
-                        .border_color(rgb(BORDER_HAIRLINE))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .child(
-                            view()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(10.0))
-                                .child(icon(ICON_SETTINGS, 16.0).text_color(rgb(INK_SECONDARY)))
-                                .child(
-                                    text(move || {
-                                        store.lang.get().t("偏好设置", "Settings").to_owned()
-                                    })
-                                    .font_family(FONT_UI)
-                                    .text_size(px(TEXT_LG))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(INK_HERO)),
-                                )
-                                .child(badge_pill(ver_text, INK_SECONDARY, SLATE_BG, SLATE_BORDER)),
-                        )
-                        .child(
-                            view()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(10.0))
-                                .child(render_settings_tabs_control(store))
-                                .child(
-                                    view()
-                                        .w(px(28.0))
-                                        .h(px(26.0))
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(rgba(RAIL_HOVER)))
-                                        .active(|s| s.bg(rgba(RAIL_ACTIVE)))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .on_press(move || {
-                                            animate_shell_spring();
-                                            store.close_settings();
-                                        })
-                                        .child(icon(ICON_CLOSE, 14.0).text_color(rgb(INK_MUTED))),
-                                ),
-                        ),
-                )
-                .child(
-                    scroll().flex_1().min_h(px(0.0)).w_full().child(
-                        view()
-                            .w_full()
-                            .p(px(22.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(16.0))
-                            .child(render_settings_tab_body(store, ver_for_body)),
-                    ),
-                ),
-        )
+        .child(card)
 }
 
 /// Renders Preferences & Guardrails (`⌘,`) organized into General, AI, and Data tabs.
