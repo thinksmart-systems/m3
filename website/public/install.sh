@@ -349,7 +349,46 @@ PY
 
   ARCHIVE_PATH="$STAGE_ROOT/$ASSET_NAME"
   echo "Downloading $ASSET_NAME (version $INSTALLED_VERSION)..."
-  M3_INSTALL_TOKEN="$TOKEN" python3 - "$META_JSON" "$ARCHIVE_PATH" <<'PY'
+  DOWNLOAD_URL="$(python3 - "$META_JSON" <<'PY'
+import json, sys
+print(json.load(open(sys.argv[1])).get("asset_download_url", ""))
+PY
+)"
+  USE_AUTH_HEADER="$(python3 - "$META_JSON" <<'PY'
+import json, sys
+print("1" if json.load(open(sys.argv[1])).get("use_token") else "0")
+PY
+)"
+
+  if command -v curl >/dev/null 2>&1 && [ -n "$DOWNLOAD_URL" ]; then
+    CURL_CFG="$STAGE_ROOT/curl-headers.cfg"
+    {
+      echo "header = \"Accept: application/octet-stream\""
+      echo "header = \"X-GitHub-Api-Version: 2022-11-28\""
+      if [ "$USE_AUTH_HEADER" = "1" ] && [ -n "$TOKEN" ]; then
+        echo "header = \"Authorization: Bearer $TOKEN\""
+      fi
+    } > "$CURL_CFG"
+    chmod 600 "$CURL_CFG"
+    curl -fsSL --retry 3 --connect-timeout 20 --max-time 300 -A "m3-installer" -K "$CURL_CFG" -o "$ARCHIVE_PATH" "$DOWNLOAD_URL"
+    rm -f "$CURL_CFG"
+    python3 - "$META_JSON" "$ARCHIVE_PATH" <<'PY'
+import hashlib, json, os, sys
+meta = json.load(open(sys.argv[1]))
+dest_path = sys.argv[2]
+actual_size = os.path.getsize(dest_path)
+h = hashlib.sha256()
+with open(dest_path, "rb") as f:
+    for chunk in iter(lambda: f.read(1048576), b""):
+        h.update(chunk)
+actual_sha = h.hexdigest()
+if meta["size"] > 0 and actual_size != meta["size"]:
+    raise SystemExit(f"error: size mismatch ({actual_size} != {meta['size']})")
+if actual_sha != meta["sha256"]:
+    raise SystemExit(f"error: SHA-256 mismatch ({actual_sha} != {meta['sha256']})")
+PY
+  else
+    M3_INSTALL_TOKEN="$TOKEN" python3 - "$META_JSON" "$ARCHIVE_PATH" <<'PY'
 import hashlib
 import json
 import os
@@ -407,6 +446,7 @@ if meta["size"] > 0 and actual_size != meta["size"]:
 if actual_sha != meta["sha256"]:
     raise SystemExit(f"error: SHA-256 mismatch ({actual_sha} != {meta['sha256']})")
 PY
+  fi
 
   tar -xzf "$ARCHIVE_PATH" -C "$STAGE_ROOT"
   STAGED_APP="$STAGE_ROOT/M3.app"
