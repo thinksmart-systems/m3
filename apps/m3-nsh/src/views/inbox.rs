@@ -22,21 +22,19 @@ use m3_core::lake::{UniverseDrawerDetails, UniverseRow};
 use m3_core::lake_l1::{SignalEvidence, SignalInboxRow, SignalStatus};
 use m3_core::model::{Bucket, WarningSeverity};
 use nsh_core::prelude::*;
+use nsh_ui_nsh::AgentChoice;
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 
-/// Registers the Inbox view's filter control on the active `Owner`, linked to
-/// `Workspace Tabs` (`inbox`) for automatic `offPage` retention and expansion.
-pub fn register_inbox_controls(store: AppStore) {
-    use nsh_ui_nsh::{
-        AgentChoice, AgentScope, AgentSelectBinding, use_agent_tabs, with_agent_scope,
-    };
+/// Renders the Event-Driven L1 Briefing Inbox (`⌘1`).
+pub fn inbox_view(store: AppStore) -> impl IntoElement {
+    use nsh_ui_nsh::{AgentScope, TabsPartsConfig, use_tabs_parts, with_agent_scope};
 
-    with_agent_scope(
+    let filter_tabs = with_agent_scope(
         AgentScope::section("Workspace")
             .reveal_by(crate::agent_bridge::ids::WORKSPACE_TABS, "inbox"),
         move || {
-            let _ = use_agent_tabs(AgentSelectBinding::tabs(
+            use_tabs_parts(TabsPartsConfig::new(
                 crate::agent_bridge::ids::WORKSPACE_INBOX_FILTER,
                 "Inbox Signal Filter",
                 InboxFilter::agent_items(),
@@ -51,14 +49,10 @@ pub fn register_inbox_controls(store: AppStore) {
                     store.set_inbox_filter(filter);
                     Ok(())
                 },
-            ));
+            ))
         },
     );
-}
 
-/// Renders the Event-Driven L1 Briefing Inbox (`⌘1`).
-pub fn inbox_view(store: AppStore) -> impl IntoElement {
-    register_inbox_controls(store);
     view()
         .flex_1()
         .min_h(px(0.0))
@@ -69,7 +63,7 @@ pub fn inbox_view(store: AppStore) -> impl IntoElement {
         .child(render_inbox_kpi_ribbon(store))
         .child(when(
             move || store.inbox_view_mode.get() == InboxViewMode::Stream,
-            move || render_inbox_filter_bar(store),
+            move || render_inbox_filter_bar(store, filter_tabs.clone()),
         ))
         .child(when(
             move || store.inbox_error.with(|e| e.is_some()),
@@ -257,19 +251,22 @@ fn kpi_stat_inline(label: &str, value: String, color: u32) -> View {
         )
 }
 
-fn render_inbox_filter_bar(store: AppStore) -> View {
+fn render_inbox_filter_bar(store: AppStore, filter_tabs: nsh_ui_nsh::TabsParts) -> View {
     view_filter_strip()
         .child(dynamic(move || {
             let l = store.lang.get();
             let active_filter = store.inbox_state.with(|st| st.filter);
             let signals = store.inbox_signals.get();
 
-            view()
-                .flex()
-                .flex_row()
-                .items_center()
-                .flex_wrap()
-                .gap(px(6.0))
+            filter_tabs
+                .bind_list(
+                    view()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(6.0)),
+                )
                 .children(InboxFilter::all().into_iter().map(|f| {
                     let active = active_filter == f;
                     let count = count_inbox_filter(&signals, f);
@@ -286,7 +283,6 @@ fn render_inbox_filter_bar(store: AppStore) -> View {
                         .rounded_xs()
                         .cursor_pointer()
                         .border_1()
-                        .on_press(move || store.set_inbox_filter(f))
                         .child(
                             text(label)
                                 .font_family(FONT_UI)
@@ -307,7 +303,7 @@ fn render_inbox_filter_bar(store: AppStore) -> View {
                             .border_color(rgb(BORDER_SUBTLE))
                             .hover(|s| s.bg(rgb(BG_HOVER)));
                     }
-                    btn
+                    filter_tabs.bind_trigger(btn, f.to_wire(), display_lbl)
                 }))
         }))
         .child(

@@ -2,7 +2,7 @@
 
 use crate::components::{
     action_button, badge_pill, card_title, obsidian_card, prose_block, section_header, seg_group,
-    seg_tab, styled_input,
+    seg_tab, seg_tab_view, styled_input,
 };
 use crate::format::{
     build_alan_interrogation_prompt_for, fmt_pct_clean, fmt_price, fmt_time_cn_for,
@@ -26,8 +26,9 @@ use m3_core::model::{Bucket, MungerReport};
 use nsh_core::prelude::*;
 use rust_decimal::Decimal;
 
-/// Registers the `Alan` section controls (stage mode, canvas tab, scope selector, pin, prompt).
-pub fn register_alan_controls(store: AppStore) {
+/// Registers the `Alan` section controls (stage mode, canvas tab, scope selector, pin, prompt)
+/// and returns composable headless parts for inline UI view binding.
+pub fn register_alan_controls(store: AppStore) -> (nsh_ui_nsh::TabsParts, nsh_ui_nsh::SwitchParts) {
     use std::collections::BTreeMap;
 
     use crate::components::animate_shell_spring;
@@ -36,7 +37,8 @@ pub fn register_alan_controls(store: AppStore) {
     };
     use nsh_ui_nsh::{
         ActionOutcome, AgentItem, AgentScope, AgentSelectBinding, MappedSignalControl,
-        SignalControl, register_mapped_signal_control, register_signal_control, use_agent_select,
+        SignalControl, SwitchPartsConfig, TabsPartsConfig, register_mapped_signal_control,
+        register_signal_control, use_agent_select, use_switch_parts, use_tabs_parts,
         with_agent_scope,
     };
     use serde_json::Value;
@@ -59,7 +61,9 @@ pub fn register_alan_controls(store: AppStore) {
                 })
                 .on_set(move |mode| {
                     store.set_alan_stage_mode(mode);
-                    animate_shell_spring();
+                    if try_os().is_some() {
+                        animate_shell_spring();
+                    }
                     ActionOutcome::Ok
                 })
                 .action("setOpen", move |args: &[Value]| {
@@ -75,21 +79,27 @@ pub fn register_alan_controls(store: AppStore) {
                     } else {
                         store.close_alan_canvas();
                     }
-                    animate_shell_spring();
+                    if try_os().is_some() {
+                        animate_shell_spring();
+                    }
                     ActionOutcome::Ok
                 }),
         );
 
-        let _ = register_mapped_signal_control(
-            MappedSignalControl::from_choice("tabs", "value", store.alan_canvas_tab)
-                .id(ids_canvas)
-                .label("Alan Canvas Tab")
-                .reveals(true)
-                .on_set(move |tab| {
+        let canvas_tabs = use_tabs_parts(
+            TabsPartsConfig::from_choice(
+                ids_canvas,
+                "Alan Canvas Tab",
+                store.alan_canvas_tab,
+                move |tab| {
                     store.set_alan_canvas_tab(tab);
-                    animate_shell_spring();
-                    ActionOutcome::Ok
-                }),
+                    if try_os().is_some() {
+                        animate_shell_spring();
+                    }
+                    Ok(())
+                },
+            )
+            .reveals(true),
         );
 
         let _ = use_agent_select(
@@ -142,11 +152,15 @@ pub fn register_alan_controls(store: AppStore) {
             }),
         );
 
-        let _ = register_signal_control(
-            SignalControl::new("switch", "checked", store.alan_context_pinned)
-                .id(ids_pin)
-                .label("Pin Alan Context"),
-        );
+        let pin_switch = use_switch_parts(SwitchPartsConfig::new(
+            ids_pin,
+            "Pin Alan Context",
+            move || untracked(|| store.alan_context_pinned.try_get()).unwrap_or(false),
+            move |next| {
+                store.alan_context_pinned.set(next);
+                Ok(())
+            },
+        ));
 
         let _ = register_signal_control(
             SignalControl::new("input", "value", store.agent_input_draft)
@@ -157,7 +171,9 @@ pub fn register_alan_controls(store: AppStore) {
                     ActionOutcome::Ok
                 }),
         );
-    });
+
+        (canvas_tabs, pin_switch)
+    })
 }
 
 fn scope_pill_label(store: AppStore, scope: &AlanScope, lang: UiLang) -> String {
@@ -218,6 +234,61 @@ fn render_alan_canvas_topbar(store: AppStore) -> View {
             let scope = store.alan_scope.get();
             let scope_txt = scope_pill_label(store, &scope, l);
 
+            let m3_parts = crate::agent_bridge::use_m3_parts();
+            let pin_btn = view()
+                .px(px(6.0))
+                .py(px(4.0))
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(if pinned {
+                    rgba(GOLD_BG)
+                } else {
+                    rgba(0x00000000)
+                })
+                .border_1()
+                .border_color(if pinned {
+                    rgba(GOLD_BORDER)
+                } else {
+                    rgba(0x00000000)
+                })
+                .hover(|s| s.bg(rgb(BG_HOVER)))
+                .tooltip(
+                    view()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded_sm()
+                        .bg(rgb(0x161620))
+                        .border_1()
+                        .border_color(rgba(BORDER_GLASS_STRONG))
+                        .child(
+                            text(if pinned {
+                                l.t(
+                                    "已锁定上下文（点击恢复自动跟随）",
+                                    "Context pinned (click to auto-follow)",
+                                )
+                            } else {
+                                l.t(
+                                    "自动跟随当前视图（点击锁定上下文）",
+                                    "Auto-following view (click to pin)",
+                                )
+                            })
+                            .font_family(FONT_UI)
+                            .text_size(px(TEXT_XS))
+                            .text_color(rgb(INK_PRIMARY)),
+                        )
+                        .into_element(),
+                )
+                .child(icon(ICON_PIN, 13.0).text_color(rgb(if pinned {
+                    GOLD_FG
+                } else {
+                    INK_MUTED
+                })));
+            let pin_btn = if let Some(ref pin_parts) = m3_parts.alan_pin {
+                pin_parts.bind(pin_btn)
+            } else {
+                pin_btn.on_press(move || store.toggle_alan_pin())
+            };
+
             view()
                 .flex_1()
                 .min_w(px(0.0))
@@ -225,57 +296,7 @@ fn render_alan_canvas_topbar(store: AppStore) -> View {
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .child(
-                    view()
-                        .px(px(6.0))
-                        .py(px(4.0))
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .bg(if pinned {
-                            rgba(GOLD_BG)
-                        } else {
-                            rgba(0x00000000)
-                        })
-                        .border_1()
-                        .border_color(if pinned {
-                            rgba(GOLD_BORDER)
-                        } else {
-                            rgba(0x00000000)
-                        })
-                        .hover(|s| s.bg(rgb(BG_HOVER)))
-                        .tooltip(
-                            view()
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded_sm()
-                                .bg(rgb(0x161620))
-                                .border_1()
-                                .border_color(rgba(BORDER_GLASS_STRONG))
-                                .child(
-                                    text(if pinned {
-                                        l.t(
-                                            "已锁定上下文（点击恢复自动跟随）",
-                                            "Context pinned (click to auto-follow)",
-                                        )
-                                    } else {
-                                        l.t(
-                                            "自动跟随当前视图（点击锁定上下文）",
-                                            "Auto-following view (click to pin)",
-                                        )
-                                    })
-                                    .font_family(FONT_UI)
-                                    .text_size(px(TEXT_XS))
-                                    .text_color(rgb(INK_PRIMARY)),
-                                )
-                                .into_element(),
-                        )
-                        .on_press(move || store.toggle_alan_pin())
-                        .child(icon(ICON_PIN, 13.0).text_color(rgb(if pinned {
-                            GOLD_FG
-                        } else {
-                            INK_MUTED
-                        }))),
-                )
+                .child(pin_btn)
                 .child(
                     view()
                         .min_w(px(0.0))
@@ -311,15 +332,35 @@ fn render_alan_canvas_topbar(store: AppStore) -> View {
                 .child(dynamic(move || {
                     let l = store.lang.get();
                     let active_tab = store.alan_canvas_tab.get();
-                    seg_group().children(AlanCanvasTab::all().into_iter().map(|tab| {
-                        seg_tab(
-                            tab.label_for(l),
-                            active_tab == tab,
-                            Some((VIOLET_FG, VIOLET_BG)),
-                            false,
-                            move || store.set_alan_canvas_tab(tab),
+                    if let Some(ref canvas_tabs) =
+                        crate::agent_bridge::use_m3_parts().alan_canvas_tabs
+                    {
+                        canvas_tabs.bind_list(seg_group()).children(
+                            AlanCanvasTab::all().into_iter().map(|tab| {
+                                let label = tab.label_for(l);
+                                canvas_tabs.bind_trigger(
+                                    seg_tab_view(
+                                        label,
+                                        active_tab == tab,
+                                        Some((VIOLET_FG, VIOLET_BG)),
+                                        false,
+                                    ),
+                                    nsh_ui_nsh::AgentChoice::to_wire(&tab),
+                                    label,
+                                )
+                            }),
                         )
-                    }))
+                    } else {
+                        seg_group().children(AlanCanvasTab::all().into_iter().map(|tab| {
+                            seg_tab(
+                                tab.label_for(l),
+                                active_tab == tab,
+                                Some((VIOLET_FG, VIOLET_BG)),
+                                false,
+                                move || store.set_alan_canvas_tab(tab),
+                            )
+                        }))
+                    }
                 }))
                 .child(dynamic(move || {
                     let l = store.lang.get();

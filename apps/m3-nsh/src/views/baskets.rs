@@ -475,6 +475,7 @@ fn render_filter_bar(store: AppStore) -> View {
             let total_cnt = reports.len();
             let all_active = basket_filter.is_none();
 
+            let basket_parts = crate::agent_bridge::use_m3_parts().workspace_basket_filter;
             let mut all_btn = view()
                 .px(px(8.0))
                 .py(px(2.0))
@@ -485,7 +486,6 @@ fn render_filter_bar(store: AppStore) -> View {
                 .items_center()
                 .gap(px(4.0))
                 .hover(|s| s.bg(rgba(RAIL_HOVER)))
-                .on_press(move || store.focus_basket(None))
                 .child(
                     text(l.t("全部", "All"))
                         .font_family(FONT_UI)
@@ -509,12 +509,20 @@ fn render_filter_bar(store: AppStore) -> View {
                     .border_1()
                     .border_color(rgb(BORDER_PILL));
             }
+            let all_btn = if let Some(ref bf) = basket_parts {
+                bf.bind_option(all_btn, "all", "All Buckets")
+            } else {
+                all_btn.on_press(move || store.focus_basket(None))
+            };
 
-            view()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
+            let strip_row = view().flex().flex_row().items_center().gap(px(6.0));
+            let strip_row = if let Some(ref bf) = basket_parts {
+                bf.bind_group(strip_row)
+            } else {
+                strip_row
+            };
+
+            strip_row
                 .child(all_btn)
                 .children(Bucket::display_order().into_iter().map(|b| {
                     let (fg, bg, br) = bucket_colors(b);
@@ -536,13 +544,6 @@ fn render_filter_bar(store: AppStore) -> View {
                         .items_center()
                         .gap(px(4.0))
                         .hover(|s| s.bg(rgba(RAIL_HOVER)))
-                        .on_press(move || {
-                            if active {
-                                store.focus_basket(None);
-                            } else {
-                                store.focus_basket(Some(b));
-                            }
-                        })
                         .child(view().w(px(5.0)).h(px(5.0)).rounded_full().bg(rgb(fg)))
                         .child(
                             text(tier_label)
@@ -564,7 +565,18 @@ fn render_filter_bar(store: AppStore) -> View {
                     if active {
                         btn = btn.bg(rgba(bg)).border_1().border_color(rgba(br));
                     }
-                    btn
+                    if let Some(ref bf) = basket_parts {
+                        let next_key = if active { "all" } else { bucket_wire_str(b) };
+                        bf.bind_option(btn, next_key, tier_label)
+                    } else {
+                        btn.on_press(move || {
+                            if active {
+                                store.focus_basket(None);
+                            } else {
+                                store.focus_basket(Some(b));
+                            }
+                        })
+                    }
                 }))
         }))
         .child(dynamic(move || {

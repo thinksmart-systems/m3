@@ -93,14 +93,8 @@ pub fn seg_group() -> View {
         .gap(px(2.0))
 }
 
-/// Static segmented tab button.
-pub fn seg_tab<M>(
-    label: &str,
-    active: bool,
-    accent_bg: Option<(u32, u32)>,
-    mono: bool,
-    on_press: impl IntoListener<PressEvent, M>,
-) -> View {
+/// Segmented tab button without a pre-bound `on_press` handler (for Headless Parts binding).
+pub fn seg_tab_view(label: &str, active: bool, accent_bg: Option<(u32, u32)>, mono: bool) -> View {
     let family = if mono { FONT_MONO_TERM } else { FONT_UI };
     let (bg_col, fg_col) = match (active, accent_bg) {
         (true, Some((fg, bg))) => (rgba(bg), fg),
@@ -113,7 +107,6 @@ pub fn seg_tab<M>(
         .rounded_sm()
         .cursor_pointer()
         .bg(bg_col)
-        .on_press(on_press)
         .child(
             text(label.to_owned())
                 .font_family(family)
@@ -129,6 +122,17 @@ pub fn seg_tab<M>(
         el = el.hover(|s| s.bg(rgb(BG_HOVER)));
     }
     el
+}
+
+/// Static segmented tab button.
+pub fn seg_tab<M>(
+    label: &str,
+    active: bool,
+    accent_bg: Option<(u32, u32)>,
+    mono: bool,
+    on_press: impl IntoListener<PressEvent, M>,
+) -> View {
+    seg_tab_view(label, active, accent_bg, mono).on_press(on_press)
 }
 
 /// Configures an NSH spring layout transition for the next UI commit (sidebar, popovers, Command Box).

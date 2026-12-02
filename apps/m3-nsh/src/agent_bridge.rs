@@ -1,25 +1,50 @@
 //! Semantic `nsh-agent/0.3` bridge for Project M3 (`apps/m3-nsh`).
 //!
-//! Coordinates root registration via `nsh-ui-sdk` v0.6.0 (`auto_observe`, Tier B
-//! hooks), delegating domain view subtrees to `views::company`, `views::agent`,
-//! `views::baskets`, `views::inbox`, and `views::settings`.
+//! Coordinates root registration and composable Headless Parts via `nsh-ui-sdk` v0.7.0
+//! (`use_*_parts`, `auto_observe`, reactive `offPage` lifecycle), binding UI views
+//! directly onto the same controller handles used by Agents.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use crate::components::animate_shell_spring;
 use crate::control_ipc::{parse_workspace_tab, workspace_tab_str};
 use crate::stores::{AppStore, InboxFilter, UniversePreset};
 use crate::views::baskets::{bucket_wire_str, parse_bucket};
-use nsh_core::prelude::untracked;
+use crate::views::settings::SettingsPreferencesParts;
+use nsh_core::prelude::{provide_context, try_os, untracked, use_context};
 use nsh_ui_agent::ipc::dispatch_request;
 use nsh_ui_agent::{IpcRequest, IpcResponse};
 use nsh_ui_nsh::{
     ActOptions, ActionOutcome, AgentActionRequest, AgentChoice, AgentItem, AgentRegistry,
     AgentScope, AgentSelectBinding, AgentTextBinding, AllowDecision, ComponentDescriptor,
-    OffPageDescriptor, SignalControl, provide_agent_registry, register_control,
-    register_signal_control, use_agent_select, use_agent_tabs, use_agent_text, with_agent_scope,
+    DialogParts, OffPageDescriptor, SelectParts, SelectPartsConfig, SignalControl, SwitchParts,
+    TabsParts, provide_agent_registry, register_control, register_signal_control,
+    use_agent_registry, use_agent_select, use_agent_tabs, use_agent_text, use_select_parts,
+    with_agent_scope,
 };
 use serde_json::Value;
+
+pub type SettingsSyncFn = Rc<dyn Fn(bool)>;
+
+/// Shared headless UI/Agent parts controllers provided via `nsh-core` context.
+#[derive(Clone, Default)]
+pub struct M3PartsContext {
+    pub workspace_basket_filter: Option<SelectParts>,
+    pub company_tabs: Option<TabsParts>,
+    pub company_basis: Option<SwitchParts>,
+    pub alan_canvas_tabs: Option<TabsParts>,
+    pub alan_pin: Option<SwitchParts>,
+    pub settings_dialog: Option<DialogParts>,
+    pub settings_preferences: Rc<RefCell<Option<SettingsPreferencesParts>>>,
+    pub sync_settings_preferences: Option<SettingsSyncFn>,
+}
+
+/// Returns the ambient [`M3PartsContext`] installed on the root owner, if present.
+pub fn use_m3_parts() -> M3PartsContext {
+    use_context::<M3PartsContext>().unwrap_or_default()
+}
 
 /// Stable semantic control identifiers preserved for agents and scripts.
 pub mod ids {
@@ -51,16 +76,36 @@ pub mod ids {
     pub const GOV_REMOVE_FROM_CIRCLE: &str = "m3.governance.remove_from_circle";
 }
 
-/// Provides an ambient [`AgentRegistry`] on the root owner and mounts M3's semantic controls.
+/// Provides an ambient [`AgentRegistry`] (reusing an existing harness registry
+/// if already active) and [`M3PartsContext`] on the root owner, mounting M3's semantic controls.
 pub fn install_agent_bridge(store: AppStore) -> AgentRegistry {
-    let registry = AgentRegistry::new();
-    provide_agent_registry(registry.clone());
+    let registry = use_agent_registry().unwrap_or_else(|| {
+        let fresh = AgentRegistry::new();
+        provide_agent_registry(fresh.clone());
+        fresh
+    });
 
-    register_workspace_section(store);
-    crate::views::company::register_company_controls(store);
-    crate::views::agent::register_alan_controls(store);
-    crate::views::settings::register_settings_modal_layer(store);
+    let settings_preferences = Rc::new(RefCell::new(None));
+    let workspace_basket_filter = register_workspace_section(store);
+    let (company_tabs, company_basis) = crate::views::company::register_company_controls(store);
+    let (alan_canvas_tabs, alan_pin) = crate::views::agent::register_alan_controls(store);
+    let (settings_dialog, sync_settings_preferences) =
+        crate::views::settings::register_settings_modal_layer(
+            store,
+            Rc::clone(&settings_preferences),
+        );
     crate::views::baskets::register_governance_controls(store);
+
+    provide_context(M3PartsContext {
+        workspace_basket_filter: Some(workspace_basket_filter),
+        company_tabs: Some(company_tabs),
+        company_basis: Some(company_basis),
+        alan_canvas_tabs: Some(alan_canvas_tabs),
+        alan_pin: Some(alan_pin),
+        settings_dialog: Some(settings_dialog),
+        settings_preferences,
+        sync_settings_preferences: Some(sync_settings_preferences),
+    });
 
     registry
 }
@@ -113,7 +158,7 @@ fn current_workspace_tab_value(store: AppStore) -> &'static str {
     }
 }
 
-fn register_workspace_section(store: AppStore) {
+fn register_workspace_section(store: AppStore) -> SelectParts {
     with_agent_scope(AgentScope::section("Workspace"), move || {
         let _ = use_agent_tabs(
             AgentSelectBinding::tabs(
@@ -131,7 +176,9 @@ fn register_workspace_section(store: AppStore) {
                 move |raw| {
                     let tab = parse_workspace_tab(raw)?;
                     store.open_tab(tab);
-                    animate_shell_spring();
+                    if try_os().is_some() {
+                        animate_shell_spring();
+                    }
                     Ok(())
                 },
             )
@@ -163,7 +210,9 @@ fn register_workspace_section(store: AppStore) {
                     };
                     store.alan_sidebar_auto_collapsed.set(false);
                     store.sidebar_collapsed.set(!open);
-                    animate_shell_spring();
+                    if try_os().is_some() {
+                        animate_shell_spring();
+                    }
                     ActionOutcome::Ok
                 }),
         );
@@ -214,7 +263,7 @@ fn register_workspace_section(store: AppStore) {
             },
         ));
 
-        let _ = use_agent_select(AgentSelectBinding::select(
+        use_select_parts(SelectPartsConfig::new(
             ids::WORKSPACE_BASKET_FILTER,
             "Circle Bucket Filter",
             vec![
@@ -242,6 +291,6 @@ fn register_workspace_section(store: AppStore) {
                 store.focus_basket(target);
                 Ok(())
             },
-        ));
-    });
+        ))
+    })
 }

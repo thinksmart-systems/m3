@@ -5,8 +5,8 @@ use super::chart::chart_placeholder;
 use crate::components::{
     action_button, animate_shell_spring, badge_pill, card_title, concept_hint_static, icon_button,
     icon_label_button, inspector_kv, kv_line, mono_right, obsidian_card, prop_section, prose_block,
-    ratio_bar, roic_sparkline_for, section_header, seg_group, seg_tab, stepper_inline,
-    styled_input, v_divider,
+    ratio_bar, roic_sparkline_for, section_header, seg_group, seg_tab, seg_tab_view,
+    stepper_inline, styled_input, v_divider,
 };
 use crate::format::{
     civil_ym_from_ms, currency_prefix, fmt_money_compact, fmt_money_compact_opt, fmt_pct_clean,
@@ -29,14 +29,16 @@ use m3_core::model::{
 use nsh_core::prelude::*;
 use rust_decimal::Decimal;
 
-/// Registers the `Company` section controls (Dossier tabs, Ticker combobox, TTM switch).
-pub fn register_company_controls(store: AppStore) {
+/// Registers the `Company` section controls (Dossier tabs, Ticker combobox, TTM switch)
+/// and returns composable headless parts for inline UI view binding.
+pub fn register_company_controls(
+    store: AppStore,
+) -> (nsh_ui_nsh::TabsParts, nsh_ui_nsh::SwitchParts) {
     use std::collections::BTreeMap;
 
     use nsh_ui_nsh::{
-        ActionOutcome, AgentItem, AgentScope, ComponentDescriptor, MappedSignalControl,
-        SignalControl, register_control, register_mapped_signal_control, register_signal_control,
-        with_agent_scope,
+        ActionOutcome, AgentItem, AgentScope, ComponentDescriptor, SwitchPartsConfig,
+        TabsPartsConfig, register_control, use_switch_parts, use_tabs_parts, with_agent_scope,
     };
     use serde_json::Value;
 
@@ -45,46 +47,49 @@ pub fn register_company_controls(store: AppStore) {
     let ids_basis = crate::agent_bridge::ids::COMPANY_BASIS;
 
     with_agent_scope(AgentScope::section("Company"), move || {
-        let _ = register_mapped_signal_control(
-            MappedSignalControl::from_choice("tabs", "value", store.company_view_tab)
-                .id(ids_tabs)
-                .label("Company View Tabs")
-                .reveals(true)
-                .extra_state_fn(move || {
-                    let open = untracked(|| store.company_open.try_get()).unwrap_or(false);
-                    let ticker = untracked(|| store.selected_ticker.try_get()).unwrap_or_default();
-                    BTreeMap::from([
-                        ("open".to_owned(), Value::Bool(open)),
-                        ("ticker".to_owned(), Value::String(ticker)),
-                    ])
-                })
-                .on_set(move |tab| {
+        let tabs_parts = use_tabs_parts(
+            TabsPartsConfig::from_choice(
+                ids_tabs,
+                "Company View Tabs",
+                store.company_view_tab,
+                move |tab| {
                     store.company_view_tab.set(tab);
-                    animate_shell_spring();
-                    ActionOutcome::Ok
-                })
-                .action("setOpen", move |args: &[Value]| {
-                    let Some(open) = args.first().and_then(Value::as_bool) else {
-                        return ActionOutcome::Error(
-                            "expected boolean for company open".to_owned(),
-                        );
-                    };
-                    if open {
-                        let ticker =
-                            untracked(|| store.selected_ticker.try_get()).unwrap_or_default();
-                        if ticker.trim().is_empty() {
-                            store.company_open.set(true);
-                        } else {
-                            let tab =
-                                untracked(|| store.company_view_tab.try_get()).unwrap_or_default();
-                            store.open_company(&ticker, tab);
-                        }
-                    } else {
-                        store.close_company_overlay();
+                    if try_os().is_some() {
+                        animate_shell_spring();
                     }
+                    Ok(())
+                },
+            )
+            .reveals(true)
+            .extra_state_fn(move || {
+                let open = untracked(|| store.company_open.try_get()).unwrap_or(false);
+                let ticker = untracked(|| store.selected_ticker.try_get()).unwrap_or_default();
+                BTreeMap::from([
+                    ("open".to_owned(), Value::Bool(open)),
+                    ("ticker".to_owned(), Value::String(ticker)),
+                ])
+            })
+            .action("setOpen", move |args: &[Value]| {
+                let Some(open) = args.first().and_then(Value::as_bool) else {
+                    return ActionOutcome::Error("expected boolean for company open".to_owned());
+                };
+                if open {
+                    let ticker = untracked(|| store.selected_ticker.try_get()).unwrap_or_default();
+                    if ticker.trim().is_empty() {
+                        store.company_open.set(true);
+                    } else {
+                        let tab =
+                            untracked(|| store.company_view_tab.try_get()).unwrap_or_default();
+                        store.open_company(&ticker, tab);
+                    }
+                } else {
+                    store.close_company_overlay();
+                }
+                if try_os().is_some() {
                     animate_shell_spring();
-                    ActionOutcome::Ok
-                }),
+                }
+                ActionOutcome::Ok
+            }),
         );
 
         let _ = register_control(
@@ -126,7 +131,9 @@ pub fn register_company_controls(store: AppStore) {
                             untracked(|| store.company_view_tab.try_get()).unwrap_or_default();
                         store.open_company(&trimmed.to_ascii_uppercase(), tab);
                     }
-                    animate_shell_spring();
+                    if try_os().is_some() {
+                        animate_shell_spring();
+                    }
                     ActionOutcome::Ok
                 })
                 .action("setOpen", move |args: &[Value]| {
@@ -142,12 +149,20 @@ pub fn register_company_controls(store: AppStore) {
                 }),
         );
 
-        let _ = register_signal_control(
-            SignalControl::new("switch", "checked", store.use_ttm_basis)
-                .id(ids_basis)
-                .label("Use TTM Valuation Basis"),
-        );
-    });
+        let basis_parts = use_switch_parts(SwitchPartsConfig::new(
+            ids_basis,
+            "Use TTM Valuation Basis",
+            move || untracked(|| store.use_ttm_basis.try_get()).unwrap_or(false),
+            move |next| {
+                if untracked(|| store.use_ttm_basis.try_get()).unwrap_or(false) != next {
+                    store.toggle_basis();
+                }
+                Ok(())
+            },
+        ));
+
+        (tabs_parts, basis_parts)
+    })
 }
 
 pub(crate) fn roic_unavailable_label(roic_note: Option<&str>) -> String {
@@ -695,6 +710,9 @@ fn rich_top_bar(store: AppStore) -> View {
                     },
                 ));
 
+                let parts = crate::agent_bridge::use_m3_parts();
+                let basis_ttm = parts.company_basis.clone();
+                let basis_fy = parts.company_basis;
                 right_group = right_group.child(
                     seg_group()
                         .child(seg_tab(
@@ -703,7 +721,9 @@ fn rich_top_bar(store: AppStore) -> View {
                             Some((EMERALD_FG, EMERALD_BG)),
                             true,
                             move || {
-                                if !store.use_ttm_basis.get_untracked() {
+                                if let Some(ref b) = basis_ttm {
+                                    let _ = b.set_checked(true);
+                                } else if !store.use_ttm_basis.get_untracked() {
                                     store.toggle_basis();
                                 }
                             },
@@ -714,7 +734,9 @@ fn rich_top_bar(store: AppStore) -> View {
                             Some((SKY_FG, SKY_BG)),
                             true,
                             move || {
-                                if store.use_ttm_basis.get_untracked() {
+                                if let Some(ref b) = basis_fy {
+                                    let _ = b.set_checked(false);
+                                } else if store.use_ttm_basis.get_untracked() {
                                     store.toggle_basis();
                                 }
                             },
@@ -722,23 +744,49 @@ fn rich_top_bar(store: AppStore) -> View {
                 );
             }
 
-            right_group = right_group.child(
+            let company_tabs = crate::agent_bridge::use_m3_parts().company_tabs;
+            let memo_label = l.t("1 财报与活研报", "1 Financials & Memo");
+            let xbrl_label = l.t("2 XBRL 底表", "2 XBRL Ledger");
+            let tab_group = if let Some(ref ct) = company_tabs {
+                ct.bind_list(seg_group())
+                    .child(ct.bind_trigger(
+                        seg_tab_view(
+                            memo_label,
+                            cur_tab != CompanyViewTab::XbrlInspector,
+                            None,
+                            false,
+                        ),
+                        nsh_ui_nsh::AgentChoice::to_wire(&CompanyViewTab::FinancialsMemo),
+                        memo_label,
+                    ))
+                    .child(ct.bind_trigger(
+                        seg_tab_view(
+                            xbrl_label,
+                            cur_tab == CompanyViewTab::XbrlInspector,
+                            None,
+                            false,
+                        ),
+                        nsh_ui_nsh::AgentChoice::to_wire(&CompanyViewTab::XbrlInspector),
+                        xbrl_label,
+                    ))
+            } else {
                 seg_group()
                     .child(seg_tab(
-                        l.t("1 财报与活研报", "1 Financials & Memo"),
+                        memo_label,
                         cur_tab != CompanyViewTab::XbrlInspector,
                         None,
                         false,
                         move || store.company_view_tab.set(CompanyViewTab::FinancialsMemo),
                     ))
                     .child(seg_tab(
-                        l.t("2 XBRL 底表", "2 XBRL Ledger"),
+                        xbrl_label,
                         cur_tab == CompanyViewTab::XbrlInspector,
                         None,
                         false,
                         move || store.company_view_tab.set(CompanyViewTab::XbrlInspector),
-                    )),
-            );
+                    ))
+            };
+            right_group = right_group.child(tab_group);
 
             view()
                 .flex()
