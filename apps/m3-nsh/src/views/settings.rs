@@ -80,8 +80,51 @@ fn render_settings_tab_body(store: AppStore, ver_for_body: String) -> View {
     }))
 }
 
+/// Registers Preferences view controls on the active `Owner`, linked to `Settings Modal`
+/// for automatic `offPage` retention and expansion.
+pub fn register_preferences_controls(store: AppStore) {
+    use nsh_ui_nsh::{
+        ActionOutcome, AgentItem, AgentScope, MappedSignalControl, SignalControl,
+        register_mapped_signal_control, register_signal_control, with_agent_scope,
+    };
+
+    with_agent_scope(
+        AgentScope::section("Preferences")
+            .reveal_by(crate::agent_bridge::ids::PREFS_SETTINGS_OPEN, true),
+        move || {
+            let _ = register_mapped_signal_control(
+                MappedSignalControl::from_choice("tabs", "value", store.settings_tab)
+                    .id(crate::agent_bridge::ids::PREFS_SETTINGS_TAB)
+                    .label("Settings Tab")
+                    .reveals(true)
+                    .on_set(move |tab| {
+                        store.set_settings_tab(tab);
+                        ActionOutcome::Ok
+                    }),
+            );
+            let _ = register_signal_control(
+                SignalControl::new("select", "value", store.lang)
+                    .id(crate::agent_bridge::ids::PREFS_LANGUAGE)
+                    .label("UI Language")
+                    .closed(true)
+                    .items(vec![
+                        AgentItem::new("zh", "中文"),
+                        AgentItem::new("en", "English"),
+                    ]),
+            );
+            let _ = register_signal_control(
+                SignalControl::new("input", "value", store.alan_conn_api_key_draft)
+                    .id(crate::agent_bridge::ids::PREFS_ALAN_API_KEY)
+                    .label("Alan Provider API Key")
+                    .secret(true),
+            );
+        },
+    );
+}
+
 /// Renders Preferences & Guardrails (`⌘,`) as a centered Obsidian modal dialog over the workspace.
 pub fn settings_modal_overlay(store: AppStore) -> impl IntoElement {
+    register_preferences_controls(store);
     let build_commit = update::current_build_commit();
     let ver_text = if build_commit.is_empty() {
         format!("v{}", update::current_binary_version())
@@ -194,6 +237,7 @@ pub fn settings_modal_overlay(store: AppStore) -> impl IntoElement {
 
 /// Renders Preferences & Guardrails (`⌘,`) organized into General, AI, and Data tabs.
 pub fn settings_view(store: AppStore) -> impl IntoElement {
+    register_preferences_controls(store);
     let build_commit = update::current_build_commit();
     let ver_text = if build_commit.is_empty() {
         format!("v{}", update::current_binary_version())

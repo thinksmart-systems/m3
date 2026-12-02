@@ -3907,6 +3907,8 @@ fn agent_bridge_snapshot_and_query_expose_sections_items_and_guardrails() {
         move || {
             let store = AppStore::new(paths);
             let registry = install_agent_bridge(store);
+            crate::views::inbox::register_inbox_controls(store);
+            crate::views::settings::register_preferences_controls(store);
             (store, registry)
         },
         move |(store, registry)| {
@@ -4092,6 +4094,8 @@ fn agent_bridge_act_drives_tabs_and_alan_with_synonyms_and_emits_agent_changes()
         move || {
             let store = AppStore::new(paths);
             let registry = install_agent_bridge(store);
+            crate::views::inbox::register_inbox_controls(store);
+            crate::views::settings::register_preferences_controls(store);
             (store, registry)
         },
         move |(store, registry)| {
@@ -4357,6 +4361,8 @@ fn control_ipc_end_to_end_unix_socket_coexists_nsh_agent_and_legacy_requests() {
         move || {
             let store = AppStore::new(paths);
             let registry = install_agent_bridge(store);
+            crate::views::inbox::register_inbox_controls(store);
+            crate::views::settings::register_preferences_controls(store);
             (store, registry)
         },
         move |(store, registry)| {
@@ -4533,6 +4539,118 @@ fn control_ipc_end_to_end_unix_socket_coexists_nsh_agent_and_legacy_requests() {
 
             assert_eq!(store.active_tab.get_untracked(), WorkspaceTab::Universe);
             assert_eq!(store.alan_stage_mode.get_untracked(), AlanStageMode::Split);
+        },
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn agent_bridge_v03_pilot_decentralized_offpage_and_two_phase_confirm() {
+    use crate::agent_bridge::install_agent_bridge;
+    use nsh_core::element::create_root;
+    use nsh_ui_nsh::{ActOptions, AgentErrorCode, AgentSnapshotOptions, AgentStep, AllowDecision};
+
+    let root = temp_workspace("agent_bridge_v03_pilot");
+    let paths = WorkspacePaths::from_root(root.clone());
+    m3_core::app_config::ensure_initialized_workspace(&root).expect("init workspace");
+
+    run_with_reactive_runtime(
+        move || {
+            let store = AppStore::new(paths);
+            store.promote_ticker_to_watch(
+                "COST",
+                Some("Costco Wholesale Corp."),
+                Some("0000909832"),
+                Some("Retail"),
+            );
+            let registry = install_agent_bridge(store);
+            (store, registry)
+        },
+        move |(store, registry)| {
+            // 1. Mount Preferences controls inside a scoped view Owner (simulating open Settings modal).
+            let (prefs_owner, _) = create_root(move || {
+                crate::views::settings::register_preferences_controls(store);
+            });
+            let snap_open = registry.snapshot(&AgentSnapshotOptions::default());
+            let api_key_live = snap_open
+                .iter()
+                .find(|c| c.label.as_deref() == Some("Alan Provider API Key"))
+                .expect("Alan Provider API Key mounted while Preferences view open");
+            let original_api_ref = api_key_live.r#ref.clone();
+
+            // 2. Unmount Preferences Owner (Settings closed) -> retained as offPage: true under PREFS_SETTINGS_OPEN!
+            prefs_owner.dispose();
+            let snap_closed = registry.snapshot(&AgentSnapshotOptions::default());
+            let api_key_off = snap_closed
+                .iter()
+                .find(|c| c.r#ref == original_api_ref)
+                .expect("Preferences control retained offPage after Owner disposal");
+            assert!(api_key_off.is_off_page());
+
+            // 3. Act on offPage `Settings Tab` -> automatically opens `Settings Modal`, mounts view Owner, and switches tab!
+            let (_reopened_owner, remount_res) = {
+                let holder: std::rc::Rc<std::cell::RefCell<Option<nsh_core::prelude::Owner>>> =
+                    std::rc::Rc::new(std::cell::RefCell::new(None));
+                let holder_cb = std::rc::Rc::clone(&holder);
+                let settle = move || {
+                    if store.settings_open.get_untracked() && holder_cb.borrow().is_none() {
+                        let (o, _) = create_root(move || {
+                            crate::views::settings::register_preferences_controls(store);
+                        });
+                        *holder_cb.borrow_mut() = Some(o);
+                    }
+                };
+                let res = registry.act_with_options(
+                    &[AgentStep::new("Preferences > Settings Tab", "select").with_arg("ai")],
+                    ActOptions {
+                        settle: Some(&settle),
+                        ..Default::default()
+                    },
+                );
+                let owner = holder.borrow_mut().take();
+                (owner, res)
+            };
+            assert!(
+                remount_res[0].ok,
+                "auto-reveal Preferences failed: {remount_res:?}"
+            );
+            assert!(store.settings_open.get_untracked());
+            assert_eq!(store.settings_tab.get_untracked(), SettingsTab::Ai);
+
+            // 4. nsh-agent/0.3 `expect` assertion + stateless two-phase `confirmToken` on Governance.
+            let exp_res = registry.act(
+                &[AgentStep::new("Alan > Alan Stage Mode", "expect")
+                    .with_arg(serde_json::json!({ "value": "closed" }))],
+                None,
+            );
+            assert!(exp_res[0].ok, "expect failed: {exp_res:?}");
+
+            let step_gov = AgentStep::new("Move Company Circle Tier", "setValue").with_arg("core");
+            let decider = |_: &nsh_ui_nsh::AgentActionRequest| AllowDecision::RequireConfirmation;
+            let req1 = registry.act_batch(
+                std::slice::from_ref(&step_gov),
+                ActOptions {
+                    allow_decision: Some(&decider),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                req1.results[0].error,
+                Some(AgentErrorCode::ConfirmationRequired)
+            );
+            let token = req1.results[0]
+                .confirm_token
+                .clone()
+                .expect("two-phase confirmToken expected");
+            let req2 = registry.act_batch(
+                &[step_gov.with_confirm_token(token)],
+                ActOptions {
+                    allow_decision: Some(&decider),
+                    ..Default::default()
+                },
+            );
+            assert!(req2.ok, "two-phase confirmToken retry failed: {req2:?}");
         },
     );
 
