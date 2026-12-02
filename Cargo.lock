@@ -1396,7 +1396,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2921,8 +2921,8 @@ dependencies = [
 
 [[package]]
 name = "nsh-ui-agent"
-version = "0.4.0"
-source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.4.0#b1abe1543440f5e154f8c85fbf992a4b2ff20e09"
+version = "0.4.1"
+source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.4.1#a4d40465818b7ec5d8d8cc992f7f604c98f5495c"
 dependencies = [
  "serde",
  "serde_json",
@@ -2930,16 +2930,16 @@ dependencies = [
 
 [[package]]
 name = "nsh-ui-behaviors"
-version = "0.4.0"
-source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.4.0#b1abe1543440f5e154f8c85fbf992a4b2ff20e09"
+version = "0.4.1"
+source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.4.1#a4d40465818b7ec5d8d8cc992f7f604c98f5495c"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "nsh-ui-nsh"
-version = "0.4.0"
-source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.4.0#b1abe1543440f5e154f8c85fbf992a4b2ff20e09"
+version = "0.4.1"
+source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.4.1#a4d40465818b7ec5d8d8cc992f7f604c98f5495c"
 dependencies = [
  "nsh-core",
  "nsh-ui-agent",
@@ -3493,7 +3493,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3960,7 +3960,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4029,7 +4029,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4157,7 +4157,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8050abb251097357e24aff63ba2c52a6309ecb7d23a5474023df960a02694d8"
 dependencies = [
  "annotate-snippets",
- "base64 0.22.1",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -4603,7 +4603,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5387,7 +5387,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
