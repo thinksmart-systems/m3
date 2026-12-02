@@ -4816,6 +4816,8 @@ fn agent_bridge_v07_headless_parts_core_harness_and_parity() {
             serde_json::json!("general"),
         );
 
+        let cur_lang = prefs.language.value().unwrap_or_else(|| "zh".to_owned());
+        let lang_after_ui = if cur_lang == "en" { "zh" } else { "en" };
         assert_parts_parity(
             registry,
             ids::PREFS_LANGUAGE,
@@ -4823,12 +4825,12 @@ fn agent_bridge_v07_headless_parts_core_harness_and_parity() {
             || {
                 prefs
                     .language
-                    .select("en")
-                    .expect("select English language");
+                    .select(lang_after_ui)
+                    .expect("toggle UI language");
             },
-            serde_json::json!("en"),
-            AgentStep::new(ids::PREFS_LANGUAGE, "select").with_arg("zh"),
-            serde_json::json!("zh"),
+            serde_json::json!(lang_after_ui),
+            AgentStep::new(ids::PREFS_LANGUAGE, "select").with_arg(cur_lang.as_str()),
+            serde_json::json!(cur_lang),
         );
 
         // 4. Close Settings Modal -> controls revert cleanly to offPage: true
