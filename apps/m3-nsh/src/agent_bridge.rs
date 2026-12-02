@@ -22,8 +22,9 @@ use nsh_core::prelude::untracked;
 use nsh_ui_agent::ipc::dispatch_request;
 use nsh_ui_agent::{IpcRequest, IpcResponse};
 use nsh_ui_nsh::{
-    ActionOutcome, AgentChangeSource, AgentChoice, AgentItem, AgentRegistry, AgentScope,
-    ComponentDescriptor, MappedSignalControl, SignalControl, agent_choice, current_change_source,
+    ActOptions, ActionOutcome, AgentActionRequest, AgentChangeSource, AgentChoice, AgentItem,
+    AgentRegistry, AgentScope, AllowDecision, ComponentDescriptor, MappedSignalControl,
+    OffPageDescriptor, SignalControl, agent_choice, current_change_source, declare_agent_off_page,
     provide_agent_registry, register_control, register_mapped_signal_control,
     register_signal_control, with_agent_scope,
 };
@@ -131,8 +132,45 @@ pub fn install_agent_bridge(store: AppStore) -> AgentRegistry {
 }
 
 /// Dispatches an `nsh-agent/0.3` IPC request on the NSH engine thread with M3's
-/// fail-closed `confirm` policy (`allow = None`).
+/// fail-closed `confirm` policy, minting stateless two-phase `confirmToken`
+/// challenges over IPC (`AllowDecision::RequireConfirmation`).
 pub fn dispatch_agent_ipc_request(registry: &AgentRegistry, req: &IpcRequest) -> IpcResponse {
+    if req.method == "act" {
+        match serde_json::from_value::<nsh_ui_agent::ipc::ActParams>(req.params.clone()) {
+            Ok(params) => {
+                let decider = |auth_req: &AgentActionRequest| {
+                    if auth_req.confirm.is_some() {
+                        AllowDecision::RequireConfirmation
+                    } else {
+                        AllowDecision::Allow
+                    }
+                };
+                let act_res = registry.act_batch(
+                    &params.steps,
+                    ActOptions {
+                        allow_decision: Some(&decider),
+                        continue_on_error: params.continue_on_error,
+                        ..Default::default()
+                    },
+                );
+                return match serde_json::to_value(act_res) {
+                    Ok(val) => IpcResponse::ok(req.id.clone(), val),
+                    Err(err) => IpcResponse::err(
+                        req.id.clone(),
+                        "internal-error",
+                        format!("encode act result: {err}"),
+                    ),
+                };
+            }
+            Err(err) => {
+                return IpcResponse::err(
+                    req.id.clone(),
+                    "invalid-request",
+                    format!("Invalid act params: {err}"),
+                );
+            }
+        }
+    }
     dispatch_request(registry, req, None)
 }
 
@@ -226,6 +264,20 @@ fn register_workspace_section(store: AppStore, registry: &AgentRegistry) {
                     );
                     ActionOutcome::Ok
                 }),
+        );
+
+        // Cold-start `offPage` declaration for Inbox's local filter tabs before `inbox_view` mounts.
+        with_agent_scope(
+            AgentScope::new().reveal_by(ids::WORKSPACE_TABS, "inbox"),
+            || {
+                let _ = declare_agent_off_page(
+                    OffPageDescriptor::new("tabs")
+                        .id(ids::WORKSPACE_INBOX_FILTER)
+                        .label("Inbox Signal Filter")
+                        .closed(true)
+                        .items(InboxFilter::agent_items()),
+                );
+            },
         );
 
         // 2. Navigation Sidebar open/close disclosure
@@ -726,6 +778,38 @@ fn register_preferences_section(store: AppStore, registry: &AgentRegistry) {
                     );
                     ActionOutcome::Ok
                 }),
+        );
+
+        // Cold-start `offPage` declarations so Preferences controls are discoverable and
+        // auto-revealable BEFORE the Settings modal is opened for the first time.
+        with_agent_scope(
+            AgentScope::new().reveal_by(ids::PREFS_SETTINGS_OPEN, true),
+            || {
+                let _ = declare_agent_off_page(
+                    OffPageDescriptor::new("tabs")
+                        .id(ids::PREFS_SETTINGS_TAB)
+                        .label("Settings Tab")
+                        .closed(true)
+                        .reveals(true)
+                        .items(SettingsTab::agent_items()),
+                );
+                let _ = declare_agent_off_page(
+                    OffPageDescriptor::new("select")
+                        .id(ids::PREFS_LANGUAGE)
+                        .label("UI Language")
+                        .closed(true)
+                        .items(vec![
+                            AgentItem::new("zh", "中文"),
+                            AgentItem::new("en", "English"),
+                        ]),
+                );
+                let _ = declare_agent_off_page(
+                    OffPageDescriptor::new("input")
+                        .id(ids::PREFS_ALAN_API_KEY)
+                        .label("Alan Provider API Key")
+                        .secret(true),
+                );
+            },
         );
     });
 }

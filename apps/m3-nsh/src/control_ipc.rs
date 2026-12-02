@@ -2,7 +2,7 @@
 //!
 //! Binds `m3_core::app_control::control_socket_path()` with `0600` permissions on a background
 //! OS thread and dispatches both legacy line-delimited [`AppControlRequest`] payloads and standard
-//! `nsh-agent/0.2` [`nsh_ui_agent::IpcRequest`] payloads onto the NSH engine thread via
+//! `nsh-agent/0.3` [`nsh_ui_agent::IpcRequest`] payloads onto the NSH engine thread via
 //! [`crate::stores::async_bridge::spawn_detached`].
 
 use std::path::Path;
@@ -42,7 +42,7 @@ pub fn start_control_server(store: AppStore) {
 }
 
 /// Starts the desktop app control IPC server with an explicit optional [`AgentRegistry`]
-/// for coexisting `nsh-agent/0.2` NDJSON IPC traffic.
+/// for coexisting `nsh-agent/0.3` NDJSON IPC traffic.
 #[cfg(unix)]
 pub fn start_control_server_with_agent(store: AppStore, registry: Option<AgentRegistry>) {
     use tokio::sync::mpsc;
@@ -59,6 +59,11 @@ pub fn start_control_server_with_agent(store: AppStore, registry: Option<AgentRe
             return;
         }
     };
+
+    let cleanup_path = socket_path.clone();
+    nsh_core::prelude::cleanup(move || {
+        let _ = std::fs::remove_file(&cleanup_path);
+    });
 
     let (tx, mut rx) = mpsc::unbounded_channel::<ControlEnvelope>();
     let engine_registry = registry.clone();
@@ -302,7 +307,7 @@ pub(crate) fn handle_control_connection(
             continue;
         }
 
-        // Auto-detect standard `nsh-agent/0.2` JSON requests (`{"id": ..., "method": "...", ...}`)
+        // Auto-detect standard `nsh-agent/0.3` JSON requests (`{"id": ..., "method": "...", ...}`)
         // while keeping legacy `AppControlRequest` (`"ping"`, `"get_state"`, `{"navigate": ...}`)
         // 100% backward-compatible on the same 0600 Unix domain socket.
         if let Ok(raw_val) = serde_json::from_str::<serde_json::Value>(trimmed)
@@ -402,7 +407,7 @@ pub(crate) fn handle_control_connection(
                 Err(err) => IpcResponse::err(
                     req_id,
                     "invalid-request",
-                    format!("Invalid nsh-agent/0.2 request envelope: {err}"),
+                    format!("Invalid nsh-agent/0.3 request envelope: {err}"),
                 ),
             };
 

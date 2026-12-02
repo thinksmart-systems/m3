@@ -165,6 +165,27 @@ pub fn render_app_root() -> impl IntoElement {
     set_color_scheme(Appearance::Dark);
     let store = AppStore::start();
     provide_context(store);
+    let layers = nsh_ui_nsh::provide_layer_stack();
+    layers.register_layer(
+        "m3.layer.landing_onboarding",
+        store.landing_onboarding_open,
+        move |_| {
+            animate_shell_spring();
+            store.complete_landing_onboarding();
+        },
+    );
+    layers.register_layer("m3.layer.settings", store.settings_open, move |_| {
+        animate_shell_spring();
+        store.close_settings();
+    });
+    layers.register_layer("m3.layer.message_box", store.message_box_open, move |_| {
+        animate_shell_spring();
+        store.close_message_box();
+    });
+    layers.register_layer("m3.layer.palette", store.palette_open, move |_| {
+        animate_shell_spring();
+        store.close_palette();
+    });
     let agent_registry = crate::agent_bridge::install_agent_bridge(store);
     bind_live_application_menu(store);
     register_keyboard_shortcuts(store);
@@ -1890,24 +1911,11 @@ fn register_keyboard_shortcuts(store: AppStore) {
         },
         move |_| {
             store.cmd_held.set(false);
-            if store.palette_open.get_untracked() {
-                animate_shell_spring();
-                store.close_palette();
-                return;
-            }
-            if store.message_box_open.get_untracked() {
-                animate_shell_spring();
-                store.close_message_box();
-                return;
-            }
-            if store.settings_open.get_untracked() {
-                animate_shell_spring();
-                store.close_settings();
-                return;
-            }
-            if store.landing_onboarding_open.get_untracked() {
-                animate_shell_spring();
-                store.complete_landing_onboarding();
+            if let Some(layers) = nsh_ui_nsh::use_layer_stack()
+                && layers
+                    .dismiss_top(nsh_ui_nsh::nsh_ui_behaviors::LayerDismissReason::EscapeKey)
+                    .is_some()
+            {
                 return;
             }
             if store.pending_graduation_ticker.get_untracked().is_some() {
