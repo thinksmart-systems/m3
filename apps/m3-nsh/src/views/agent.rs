@@ -26,6 +26,140 @@ use m3_core::model::{Bucket, MungerReport};
 use nsh_core::prelude::*;
 use rust_decimal::Decimal;
 
+/// Registers the `Alan` section controls (stage mode, canvas tab, scope selector, pin, prompt).
+pub fn register_alan_controls(store: AppStore) {
+    use std::collections::BTreeMap;
+
+    use crate::components::animate_shell_spring;
+    use crate::control_ipc::{
+        format_alan_scope, parse_alan_scope, set_alan_scope_preserving_closed,
+    };
+    use nsh_ui_nsh::{
+        ActionOutcome, AgentItem, AgentScope, AgentSelectBinding, MappedSignalControl,
+        SignalControl, register_mapped_signal_control, register_signal_control, use_agent_select,
+        with_agent_scope,
+    };
+    use serde_json::Value;
+
+    let ids_stage = crate::agent_bridge::ids::ALAN_STAGE_MODE;
+    let ids_canvas = crate::agent_bridge::ids::ALAN_CANVAS_TAB;
+    let ids_scope = crate::agent_bridge::ids::ALAN_SCOPE;
+    let ids_pin = crate::agent_bridge::ids::ALAN_PIN;
+    let ids_prompt = crate::agent_bridge::ids::ALAN_PROMPT;
+
+    with_agent_scope(AgentScope::section("Alan"), move || {
+        let _ = register_mapped_signal_control(
+            MappedSignalControl::from_choice("tabs", "value", store.alan_stage_mode)
+                .id(ids_stage)
+                .label("Alan Stage Mode")
+                .reveals(true)
+                .extra_state_fn(move || {
+                    let mode = untracked(|| store.alan_stage_mode.try_get()).unwrap_or_default();
+                    BTreeMap::from([("open".to_owned(), Value::Bool(mode.is_open()))])
+                })
+                .on_set(move |mode| {
+                    store.set_alan_stage_mode(mode);
+                    animate_shell_spring();
+                    ActionOutcome::Ok
+                })
+                .action("setOpen", move |args: &[Value]| {
+                    let Some(open) = args.first().and_then(Value::as_bool) else {
+                        return ActionOutcome::Error("expected boolean for Alan open".to_owned());
+                    };
+                    let prev_mode =
+                        untracked(|| store.alan_stage_mode.try_get()).unwrap_or_default();
+                    if open {
+                        if !prev_mode.is_open() {
+                            store.set_alan_stage_mode(AlanStageMode::Split);
+                        }
+                    } else {
+                        store.close_alan_canvas();
+                    }
+                    animate_shell_spring();
+                    ActionOutcome::Ok
+                }),
+        );
+
+        let _ = register_mapped_signal_control(
+            MappedSignalControl::from_choice("tabs", "value", store.alan_canvas_tab)
+                .id(ids_canvas)
+                .label("Alan Canvas Tab")
+                .reveals(true)
+                .on_set(move |tab| {
+                    store.set_alan_canvas_tab(tab);
+                    animate_shell_spring();
+                    ActionOutcome::Ok
+                }),
+        );
+
+        let _ = use_agent_select(
+            AgentSelectBinding::select(
+                ids_scope,
+                "Alan Context Scope",
+                Vec::new(),
+                move || {
+                    let scope = untracked(|| store.alan_scope.try_get())
+                        .unwrap_or_else(|| AlanScope::Briefing("latest".to_owned()));
+                    Some(format_alan_scope(&scope))
+                },
+                move |raw| {
+                    let parsed = parse_alan_scope(raw)?;
+                    if untracked(|| store.alan_stage_mode.try_get()).unwrap_or_default()
+                        == AlanStageMode::Closed
+                    {
+                        set_alan_scope_preserving_closed(store, &parsed);
+                    } else {
+                        let tab = untracked(|| store.alan_canvas_tab.try_get()).unwrap_or_default();
+                        store.open_alan_for_scope(parsed, tab);
+                    }
+                    Ok(())
+                },
+            )
+            .component("combobox")
+            .closed(false)
+            .items_fn(move || {
+                let mut items = vec![
+                    AgentItem::new("briefing:latest", "Briefing (Latest)"),
+                    AgentItem::new("portfolio", "Portfolio"),
+                ];
+                let ticker = untracked(|| store.selected_ticker.try_get()).unwrap_or_default();
+                let clean_ticker = ticker.trim().to_ascii_uppercase();
+                if !clean_ticker.is_empty() {
+                    items.push(AgentItem::new(
+                        format!("company:{clean_ticker}"),
+                        format!("Company · {clean_ticker}"),
+                    ));
+                }
+                if let Some(slug) = untracked(|| store.selected_industry_slug.try_get()).flatten()
+                    && !slug.trim().is_empty()
+                {
+                    items.push(AgentItem::new(
+                        format!("industry:{}", slug.trim()),
+                        format!("Industry · {}", slug.trim()),
+                    ));
+                }
+                items
+            }),
+        );
+
+        let _ = register_signal_control(
+            SignalControl::new("switch", "checked", store.alan_context_pinned)
+                .id(ids_pin)
+                .label("Pin Alan Context"),
+        );
+
+        let _ = register_signal_control(
+            SignalControl::new("input", "value", store.agent_input_draft)
+                .id(ids_prompt)
+                .label("Alan Prompt Draft")
+                .action("clear", move |_| {
+                    store.agent_input_draft.set(String::new());
+                    ActionOutcome::Ok
+                }),
+        );
+    });
+}
+
 fn scope_pill_label(store: AppStore, scope: &AlanScope, lang: UiLang) -> String {
     match scope {
         AlanScope::Company(ticker) => format!("Alan · {}", ticker.trim().to_ascii_uppercase()),

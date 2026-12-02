@@ -29,6 +29,127 @@ use m3_core::model::{
 use nsh_core::prelude::*;
 use rust_decimal::Decimal;
 
+/// Registers the `Company` section controls (Dossier tabs, Ticker combobox, TTM switch).
+pub fn register_company_controls(store: AppStore) {
+    use std::collections::BTreeMap;
+
+    use nsh_ui_nsh::{
+        ActionOutcome, AgentItem, AgentScope, ComponentDescriptor, MappedSignalControl,
+        SignalControl, register_control, register_mapped_signal_control, register_signal_control,
+        with_agent_scope,
+    };
+    use serde_json::Value;
+
+    let ids_tabs = crate::agent_bridge::ids::COMPANY_TABS;
+    let ids_ticker = crate::agent_bridge::ids::COMPANY_TICKER;
+    let ids_basis = crate::agent_bridge::ids::COMPANY_BASIS;
+
+    with_agent_scope(AgentScope::section("Company"), move || {
+        let _ = register_mapped_signal_control(
+            MappedSignalControl::from_choice("tabs", "value", store.company_view_tab)
+                .id(ids_tabs)
+                .label("Company View Tabs")
+                .reveals(true)
+                .extra_state_fn(move || {
+                    let open = untracked(|| store.company_open.try_get()).unwrap_or(false);
+                    let ticker = untracked(|| store.selected_ticker.try_get()).unwrap_or_default();
+                    BTreeMap::from([
+                        ("open".to_owned(), Value::Bool(open)),
+                        ("ticker".to_owned(), Value::String(ticker)),
+                    ])
+                })
+                .on_set(move |tab| {
+                    store.company_view_tab.set(tab);
+                    animate_shell_spring();
+                    ActionOutcome::Ok
+                })
+                .action("setOpen", move |args: &[Value]| {
+                    let Some(open) = args.first().and_then(Value::as_bool) else {
+                        return ActionOutcome::Error(
+                            "expected boolean for company open".to_owned(),
+                        );
+                    };
+                    if open {
+                        let ticker =
+                            untracked(|| store.selected_ticker.try_get()).unwrap_or_default();
+                        if ticker.trim().is_empty() {
+                            store.company_open.set(true);
+                        } else {
+                            let tab =
+                                untracked(|| store.company_view_tab.try_get()).unwrap_or_default();
+                            store.open_company(&ticker, tab);
+                        }
+                    } else {
+                        store.close_company_overlay();
+                    }
+                    animate_shell_spring();
+                    ActionOutcome::Ok
+                }),
+        );
+
+        let _ = register_control(
+            ComponentDescriptor::new("combobox")
+                .id(ids_ticker)
+                .label("Active Company Ticker")
+                .auto_observe(true)
+                .items_fn(move || {
+                    untracked(|| {
+                        store.reports.with_untracked(|reps| {
+                            reps.iter()
+                                .map(|r| {
+                                    AgentItem::new(
+                                        r.ticker.clone(),
+                                        format!("{} · {}", r.ticker, r.name),
+                                    )
+                                })
+                                .collect()
+                        })
+                    })
+                })
+                .state_fn(move || {
+                    let ticker = untracked(|| store.selected_ticker.try_get()).unwrap_or_default();
+                    let open = untracked(|| store.company_open.try_get()).unwrap_or(false);
+                    BTreeMap::from([
+                        ("value".to_owned(), Value::String(ticker)),
+                        ("open".to_owned(), Value::Bool(open)),
+                    ])
+                })
+                .action("setValue", move |args: &[Value]| {
+                    let Some(raw) = args.first().and_then(Value::as_str) else {
+                        return ActionOutcome::Error("expected ticker string".to_owned());
+                    };
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        store.close_company_overlay();
+                    } else {
+                        let tab =
+                            untracked(|| store.company_view_tab.try_get()).unwrap_or_default();
+                        store.open_company(&trimmed.to_ascii_uppercase(), tab);
+                    }
+                    animate_shell_spring();
+                    ActionOutcome::Ok
+                })
+                .action("setOpen", move |args: &[Value]| {
+                    let Some(open) = args.first().and_then(Value::as_bool) else {
+                        return ActionOutcome::Error("expected boolean".to_owned());
+                    };
+                    if open {
+                        store.company_open.set(true);
+                    } else {
+                        store.close_company_overlay();
+                    }
+                    ActionOutcome::Ok
+                }),
+        );
+
+        let _ = register_signal_control(
+            SignalControl::new("switch", "checked", store.use_ttm_basis)
+                .id(ids_basis)
+                .label("Use TTM Valuation Basis"),
+        );
+    });
+}
+
 pub(crate) fn roic_unavailable_label(roic_note: Option<&str>) -> String {
     match roic_note {
         Some("net_cash_exceeds_book_capital") => "Net Cash > Book Capital".into(),

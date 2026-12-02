@@ -80,6 +80,55 @@ fn render_settings_tab_body(store: AppStore, ver_for_body: String) -> View {
     }))
 }
 
+/// Registers the cold-start `Settings Modal` disclosure layer with `offPage` stubs.
+pub fn register_settings_modal_layer(store: AppStore) {
+    use crate::components::animate_shell_spring;
+    use crate::stores::SettingsTab;
+    use nsh_ui_nsh::{
+        AgentChoice, AgentDisclosureLayerOptions, AgentItem, OffPageDescriptor,
+        use_agent_disclosure_layer,
+    };
+
+    let _ = use_agent_disclosure_layer(
+        crate::agent_bridge::ids::PREFS_SETTINGS_OPEN,
+        "Settings Modal",
+        store.settings_open,
+        move |open| {
+            if open {
+                store.open_settings();
+            } else {
+                if try_os().is_some() {
+                    animate_shell_spring();
+                }
+                store.close_settings();
+            }
+        },
+        vec![
+            OffPageDescriptor::new("tabs")
+                .id(crate::agent_bridge::ids::PREFS_SETTINGS_TAB)
+                .label("Settings Tab")
+                .closed(true)
+                .reveals(true)
+                .items(SettingsTab::agent_items()),
+            OffPageDescriptor::new("select")
+                .id(crate::agent_bridge::ids::PREFS_LANGUAGE)
+                .label("UI Language")
+                .closed(true)
+                .items(vec![
+                    AgentItem::new("zh", "中文"),
+                    AgentItem::new("en", "English"),
+                ]),
+            OffPageDescriptor::new("input")
+                .id(crate::agent_bridge::ids::PREFS_ALAN_API_KEY)
+                .label("Alan Provider API Key")
+                .secret(true),
+        ],
+        AgentDisclosureLayerOptions::new()
+            .component("dialog")
+            .section("Preferences"),
+    );
+}
+
 /// Registers Preferences view controls on the active `Owner`, linked to `Settings Modal`
 /// for automatic `offPage` retention and expansion.
 pub fn register_preferences_controls(store: AppStore) {
