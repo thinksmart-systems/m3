@@ -19,7 +19,7 @@ open artifacts/M3.app
 - **发布通道（`stable` / `beta`）**：
   - `beta`：每次合并到 `main`（改动应用代码/构建脚本）后由 GitHub Actions 自动构建发布 `beta` 滚动预发布（版本号 `<next>-beta.<YYYYMMDD>.<run>`）；
   - `stable`：推送 `vX.Y.Z` tag（可用 `./scripts/release.sh stable X.Y.Z --push`）触发正式版发布；
-  - 若配置了 Apple Developer ID 签名与公证 Secrets（`MACOS_CERT_P12_BASE64`、`MACOS_CERT_P12_PASSWORD`、`APPLE_TEAM_ID`、`ASC_API_KEY_P8`、`ASC_API_KEY_ID`、`ASC_API_ISSUER_ID`），CI 会自动切换为严格签名 + 公证模式；未配置时自动降级为 ad-hoc 签名并如实在 `latest.json` 中标注 `signed: false, notarized: false`。
+  - 若配置了 Apple Developer ID 签名与公证 Secrets（`MACOS_CERT_P12_BASE64`、`MACOS_CERT_P12_PASSWORD`、`APPLE_TEAM_ID`、`ASC_API_KEY_P8`、`ASC_API_KEY_ID`、`ASC_API_ISSUER_ID`），公开 `stable` 和 `beta` 必须使用 Developer ID 签名并通过 Apple 公证；缺少配置时发布失败，不会退回 ad-hoc。只有不发布的 dry run 可以回退到 ad-hoc（`latest.json` 会标注 `signed: false, notarized: false`）。
 - **桌面端交互**：启动时低频静默检查更新（`beta` TTL 1h / `stable` TTL 6h）；左侧底部更新胶囊与「设置」页可展示分阶段实时进度条（Resolving / Downloading / Verifying / Extracting / Installing），完成校验后原子替换重启，同时支持命令面板 `⌘K` 检查更新、切换通道与访问 macOS 风格存储管理（Storage Manager）。
 - **CLI 命令**：支持 `m3 --help` / `m3 help [cmd]`、交互终端自动美化与 `--pretty` / `--compact` 输出控制，覆盖 `-V`、`--version`、`version`、`doctor`、`storage [status|clean]`、`industry [list|show]`、`workspace [show|set <PATH>]`、`update [--check] [--channel stable|beta] [--version VER] [--force]`（非 `--check` 交互模式下带 `stderr` 实时进度条）及 `update channel [stable|beta]`。
 
