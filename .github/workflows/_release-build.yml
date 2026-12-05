@@ -310,6 +310,11 @@ jobs:
           PY
           (cd release-assets && sha256sum -c checksums.txt && sha256sum -c "$archive.sha256")
 
+          publish_release_metadata() {
+            gh release upload "$TAG" release-assets/checksums.txt --clobber
+            gh release upload "$TAG" release-assets/latest.json --clobber
+          }
+
           verify_published_assets() {
             readback="$(mktemp -d)"
             trap 'rm -rf "$readback"' EXIT
@@ -329,7 +334,7 @@ jobs:
 
             if gh release view beta >/dev/null 2>&1; then
               gh release upload beta "${payload_assets[@]}" --clobber
-              gh release upload beta "${manifest_assets[@]}" --clobber
+              publish_release_metadata
               gh release edit beta --draft=false --prerelease=true --target "$TARGET_SHA" --title "M3 Beta"
             else
               gh release create beta "${payload_assets[@]}" \
@@ -337,7 +342,7 @@ jobs:
                 --notes "Rolling beta pre-release builds from \`main\`." \
                 --prerelease \
                 --verify-tag
-              gh release upload beta "${manifest_assets[@]}" --clobber
+              publish_release_metadata
             fi
 
             verify_published_assets
@@ -400,7 +405,7 @@ jobs:
             fi
             if gh release view "$TAG" >/dev/null 2>&1; then
               gh release upload "$TAG" "${payload_assets[@]}" --clobber
-              gh release upload "$TAG" "${manifest_assets[@]}" --clobber
+              publish_release_metadata
               gh release edit "$TAG" --draft=false "${edit_prerelease_flags[@]}"
             else
               create_flags=(--title "$TAG" --generate-notes)
@@ -410,7 +415,7 @@ jobs:
                 create_flags+=(--target "$TARGET_SHA")
               fi
               gh release create "$TAG" "${payload_assets[@]}" "${create_flags[@]}" "${prerelease_flags[@]}"
-              gh release upload "$TAG" "${manifest_assets[@]}" --clobber
+              publish_release_metadata
             fi
             verify_published_assets
           fi
