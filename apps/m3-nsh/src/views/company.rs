@@ -29,16 +29,14 @@ use m3_core::model::{
 use nsh_core::prelude::*;
 use rust_decimal::Decimal;
 
-/// Registers the `Company` section controls (Dossier tabs, Ticker combobox, TTM switch)
-/// and returns composable headless parts for inline UI view binding.
-pub fn register_company_controls(
-    store: AppStore,
-) -> (nsh_ui_nsh::TabsParts, nsh_ui_nsh::SwitchParts) {
+/// Registers the `Company` section controls (`Company View Tabs`, `Active Company Ticker`,
+/// and `Use TTM Valuation Basis`) as composable headless Parts on the active owner.
+pub fn register_company_controls(store: AppStore) {
     use std::collections::BTreeMap;
 
     use nsh_ui_nsh::{
-        ActionOutcome, AgentItem, AgentScope, ComponentDescriptor, SwitchPartsConfig,
-        TabsPartsConfig, register_control, use_switch_parts, use_tabs_parts, with_agent_scope,
+        ActionOutcome, AgentItem, AgentScope, ComboboxPartsConfig, SwitchPartsConfig,
+        TabsPartsConfig, use_combobox_parts, use_switch_parts, use_tabs_parts, with_agent_scope,
     };
     use serde_json::Value;
 
@@ -47,7 +45,7 @@ pub fn register_company_controls(
     let ids_basis = crate::agent_bridge::ids::COMPANY_BASIS;
 
     with_agent_scope(AgentScope::section("Company"), move || {
-        let tabs_parts = use_tabs_parts(
+        let _ = use_tabs_parts(
             TabsPartsConfig::from_choice(
                 ids_tabs,
                 "Company View Tabs",
@@ -92,37 +90,13 @@ pub fn register_company_controls(
             }),
         );
 
-        let _ = register_control(
-            ComponentDescriptor::new("combobox")
-                .id(ids_ticker)
-                .label("Active Company Ticker")
-                .auto_observe(true)
-                .items_fn(move || {
-                    untracked(|| {
-                        store.reports.with_untracked(|reps| {
-                            reps.iter()
-                                .map(|r| {
-                                    AgentItem::new(
-                                        r.ticker.clone(),
-                                        format!("{} · {}", r.ticker, r.name),
-                                    )
-                                })
-                                .collect()
-                        })
-                    })
-                })
-                .state_fn(move || {
-                    let ticker = untracked(|| store.selected_ticker.try_get()).unwrap_or_default();
-                    let open = untracked(|| store.company_open.try_get()).unwrap_or(false);
-                    BTreeMap::from([
-                        ("value".to_owned(), Value::String(ticker)),
-                        ("open".to_owned(), Value::Bool(open)),
-                    ])
-                })
-                .action("setValue", move |args: &[Value]| {
-                    let Some(raw) = args.first().and_then(Value::as_str) else {
-                        return ActionOutcome::Error("expected ticker string".to_owned());
-                    };
+        let _ = use_combobox_parts(
+            ComboboxPartsConfig::new(
+                ids_ticker,
+                "Active Company Ticker",
+                Vec::new(),
+                move || Some(untracked(|| store.selected_ticker.try_get()).unwrap_or_default()),
+                move |raw| {
                     let trimmed = raw.trim();
                     if trimmed.is_empty() {
                         store.close_company_overlay();
@@ -134,22 +108,36 @@ pub fn register_company_controls(
                     if try_os().is_some() {
                         animate_shell_spring();
                     }
-                    ActionOutcome::Ok
+                    Ok(())
+                },
+            )
+            .closed(false)
+            .items_fn(move || {
+                untracked(|| {
+                    store.reports.with_untracked(|reps| {
+                        reps.iter()
+                            .map(|r| {
+                                AgentItem::new(
+                                    r.ticker.clone(),
+                                    format!("{} · {}", r.ticker, r.name),
+                                )
+                            })
+                            .collect()
+                    })
                 })
-                .action("setOpen", move |args: &[Value]| {
-                    let Some(open) = args.first().and_then(Value::as_bool) else {
-                        return ActionOutcome::Error("expected boolean".to_owned());
-                    };
-                    if open {
-                        store.company_open.set(true);
-                    } else {
-                        store.close_company_overlay();
-                    }
-                    ActionOutcome::Ok
-                }),
+            })
+            .open_fn(move || untracked(|| store.company_open.try_get()).unwrap_or(false))
+            .on_open_change(move |open| {
+                if open {
+                    store.company_open.set(true);
+                } else {
+                    store.close_company_overlay();
+                }
+                Ok(())
+            }),
         );
 
-        let basis_parts = use_switch_parts(SwitchPartsConfig::new(
+        let _ = use_switch_parts(SwitchPartsConfig::new(
             ids_basis,
             "Use TTM Valuation Basis",
             move || untracked(|| store.use_ttm_basis.try_get()).unwrap_or(false),
@@ -160,9 +148,7 @@ pub fn register_company_controls(
                 Ok(())
             },
         ));
-
-        (tabs_parts, basis_parts)
-    })
+    });
 }
 
 pub(crate) fn roic_unavailable_label(roic_note: Option<&str>) -> String {
@@ -710,9 +696,11 @@ fn rich_top_bar(store: AppStore) -> View {
                     },
                 ));
 
-                let parts = crate::agent_bridge::use_m3_parts();
-                let basis_ttm = parts.company_basis.clone();
-                let basis_fy = parts.company_basis;
+                let company_basis = nsh_ui_nsh::use_part::<nsh_ui_nsh::SwitchParts>(
+                    crate::agent_bridge::ids::COMPANY_BASIS,
+                );
+                let basis_ttm = company_basis.clone();
+                let basis_fy = company_basis;
                 right_group = right_group.child(
                     seg_group()
                         .child(seg_tab(
@@ -744,7 +732,9 @@ fn rich_top_bar(store: AppStore) -> View {
                 );
             }
 
-            let company_tabs = crate::agent_bridge::use_m3_parts().company_tabs;
+            let company_tabs = nsh_ui_nsh::use_part::<nsh_ui_nsh::TabsParts>(
+                crate::agent_bridge::ids::COMPANY_TABS,
+            );
             let memo_label = l.t("1 财报与活研报", "1 Financials & Memo");
             let xbrl_label = l.t("2 XBRL 底表", "2 XBRL Ledger");
             let tab_group = if let Some(ref ct) = company_tabs {

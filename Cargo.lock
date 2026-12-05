@@ -2843,8 +2843,8 @@ dependencies = [
 
 [[package]]
 name = "nsh-ui-agent"
-version = "0.7.0"
-source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.7.0#95b1c6d4e6296c9ba67751a024fbe3a331c380c6"
+version = "0.8.0"
+source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.8.0#366eebf0644a346f4b5f1936b90fbd8046adb2b0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2852,16 +2852,16 @@ dependencies = [
 
 [[package]]
 name = "nsh-ui-behaviors"
-version = "0.7.0"
-source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.7.0#95b1c6d4e6296c9ba67751a024fbe3a331c380c6"
+version = "0.8.0"
+source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.8.0#366eebf0644a346f4b5f1936b90fbd8046adb2b0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "nsh-ui-nsh"
-version = "0.7.0"
-source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.7.0#95b1c6d4e6296c9ba67751a024fbe3a331c380c6"
+version = "0.8.0"
+source = "git+https://github.com/realmorrisliu/nsh-ui-sdk.git?tag=v0.8.0#366eebf0644a346f4b5f1936b90fbd8046adb2b0"
 dependencies = [
  "nsh-core",
  "nsh-ui-agent",

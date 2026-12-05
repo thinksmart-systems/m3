@@ -4714,19 +4714,21 @@ fn agent_bridge_v03_pilot_decentralized_offpage_and_two_phase_confirm() {
 
 #[test]
 fn agent_bridge_v07_headless_parts_core_harness_and_parity() {
-    use crate::agent_bridge::{ids, install_agent_bridge, use_m3_parts};
+    use crate::agent_bridge::{ids, install_agent_bridge};
     use crate::stores::SettingsTab;
     use nsh_core::prelude::{view, when};
-    use nsh_ui_nsh::{AgentCoreHarness, AgentSnapshotOptions, AgentStep, assert_parts_parity};
+    use nsh_ui_nsh::{
+        AgentCoreHarness, AgentSnapshotOptions, AgentStep, DialogParts, DisclosureParts,
+        InputParts, SelectParts, SwitchParts, TabsParts, assert_parts_parity, use_part_in,
+    };
 
     let root = temp_workspace("agent_bridge_v07_parts_parity");
     let paths = WorkspacePaths::from_root(root.clone());
     m3_core::app_config::ensure_initialized_workspace(&root).expect("init workspace");
 
-    let (mut harness, (store, parts)) = AgentCoreHarness::mount_with(move || {
+    let (mut harness, store) = AgentCoreHarness::mount_with(move || {
         let store = AppStore::new(paths);
         let _registry = install_agent_bridge(store);
-        let parts = use_m3_parts();
         let tree = view()
             .child(crate::views::inbox::inbox_view(store))
             .child(crate::views::agent::alan_canvas_view(store))
@@ -4738,7 +4740,7 @@ fn agent_bridge_v07_headless_parts_core_harness_and_parity() {
                 move || store.company_open.get(),
                 move || crate::views::company::company_view(store),
             ));
-        (tree, (store, parts))
+        (tree, store)
     });
 
     harness.with_agent(move |registry| {
@@ -4751,11 +4753,41 @@ fn agent_bridge_v07_headless_parts_core_harness_and_parity() {
                 .any(|c| c.label.as_deref() == Some("Settings Tab") && c.is_off_page()),
             "Settings Tab must start offPage: true before Settings modal opens"
         );
+        assert!(use_part_in::<TabsParts>(registry, ids::PREFS_SETTINGS_TAB).is_none());
+
+        // 0. Sidebar disclosure & Universe search InputParts parity via ambient `use_part_in`
+        let sidebar = use_part_in::<DisclosureParts>(registry, ids::WORKSPACE_SIDEBAR)
+            .expect("sidebar disclosure parts mounted");
+        let sidebar_after_ui = !sidebar.is_open();
+        assert_parts_parity(
+            registry,
+            ids::WORKSPACE_SIDEBAR,
+            "open",
+            || {
+                sidebar.toggle().expect("toggle sidebar");
+            },
+            serde_json::json!(sidebar_after_ui),
+            AgentStep::new(ids::WORKSPACE_SIDEBAR, "setOpen")
+                .with_arg(serde_json::json!(!sidebar_after_ui)),
+            serde_json::json!(!sidebar_after_ui),
+        );
+
+        let universe_q = use_part_in::<InputParts>(registry, ids::WORKSPACE_UNIVERSE_QUERY)
+            .expect("universe search input parts mounted");
+        assert_parts_parity(
+            registry,
+            ids::WORKSPACE_UNIVERSE_QUERY,
+            "query",
+            || {
+                universe_q.set_value("BRK").expect("ui set query");
+            },
+            serde_json::json!("BRK"),
+            AgentStep::new(ids::WORKSPACE_UNIVERSE_QUERY, "setQuery").with_arg("COST"),
+            serde_json::json!("COST"),
+        );
 
         // 1. Company Valuation Basis switch parity
-        let basis_parts = parts
-            .company_basis
-            .clone()
+        let basis_parts = use_part_in::<SwitchParts>(registry, ids::COMPANY_BASIS)
             .expect("company_basis parts mounted");
         let next_after_ui = !basis_parts.checked();
         assert_parts_parity(
@@ -4772,7 +4804,8 @@ fn agent_bridge_v07_headless_parts_core_harness_and_parity() {
         );
 
         // 2. Alan Pin switch parity
-        let pin_parts = parts.alan_pin.clone().expect("alan_pin parts mounted");
+        let pin_parts =
+            use_part_in::<SwitchParts>(registry, ids::ALAN_PIN).expect("alan_pin parts mounted");
         let pin_after_ui = !pin_parts.checked();
         assert_parts_parity(
             registry,
@@ -4786,7 +4819,7 @@ fn agent_bridge_v07_headless_parts_core_harness_and_parity() {
             serde_json::json!(!pin_after_ui),
         );
 
-        // 3. Auto-reveal Settings Modal via Settings Tab -> verify TabsParts + SelectParts parity
+        // 3. Auto-reveal Settings Modal via Settings Tab (zero manual SyncFn) -> verify use_part lookups
         let reveal_res = registry.act(
             &[AgentStep::new(ids::PREFS_SETTINGS_TAB, "select").with_arg("ai")],
             None,
@@ -4798,33 +4831,31 @@ fn agent_bridge_v07_headless_parts_core_harness_and_parity() {
         assert!(store.settings_open.get_untracked());
         assert_eq!(store.settings_tab.get_untracked(), SettingsTab::Ai);
 
-        let prefs = parts
-            .settings_preferences
-            .borrow()
-            .clone()
-            .expect("settings_preferences mounted while modal open");
+        let prefs_tabs = use_part_in::<TabsParts>(registry, ids::PREFS_SETTINGS_TAB)
+            .expect("PREFS_SETTINGS_TAB mounted while modal open");
+        let prefs_lang = use_part_in::<SelectParts>(registry, ids::PREFS_LANGUAGE)
+            .expect("PREFS_LANGUAGE mounted while modal open");
 
         assert_parts_parity(
             registry,
             ids::PREFS_SETTINGS_TAB,
             "value",
             || {
-                prefs.tabs.select("data").expect("select Data settings tab");
+                prefs_tabs.select("data").expect("select Data settings tab");
             },
             serde_json::json!("data"),
             AgentStep::new(ids::PREFS_SETTINGS_TAB, "select").with_arg("general"),
             serde_json::json!("general"),
         );
 
-        let cur_lang = prefs.language.value().unwrap_or_else(|| "zh".to_owned());
+        let cur_lang = prefs_lang.value().unwrap_or_else(|| "zh".to_owned());
         let lang_after_ui = if cur_lang == "en" { "zh" } else { "en" };
         assert_parts_parity(
             registry,
             ids::PREFS_LANGUAGE,
             "value",
             || {
-                prefs
-                    .language
+                prefs_lang
                     .select(lang_after_ui)
                     .expect("toggle UI language");
             },
@@ -4833,13 +4864,15 @@ fn agent_bridge_v07_headless_parts_core_harness_and_parity() {
             serde_json::json!(cur_lang),
         );
 
-        // 4. Close Settings Modal -> controls revert cleanly to offPage: true
-        let dialog = parts
-            .settings_dialog
-            .clone()
+        // 4. Close Settings Modal via UI DialogParts -> reactive `effect` flushes on Core commit
+        let dialog = use_part_in::<DialogParts>(registry, ids::PREFS_SETTINGS_OPEN)
             .expect("settings_dialog mounted");
         dialog.close();
         assert!(!store.settings_open.get_untracked());
+    });
+
+    harness.with_agent(move |registry| {
+        assert!(use_part_in::<SelectParts>(registry, ids::PREFS_LANGUAGE).is_none());
         let after_close = registry.snapshot(&AgentSnapshotOptions {
             include_off_page: Some(true),
             ..Default::default()

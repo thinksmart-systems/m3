@@ -26,9 +26,9 @@ use m3_core::model::{Bucket, MungerReport};
 use nsh_core::prelude::*;
 use rust_decimal::Decimal;
 
-/// Registers the `Alan` section controls (stage mode, canvas tab, scope selector, pin, prompt)
-/// and returns composable headless parts for inline UI view binding.
-pub fn register_alan_controls(store: AppStore) -> (nsh_ui_nsh::TabsParts, nsh_ui_nsh::SwitchParts) {
+/// Registers the `Alan` section controls (`Alan Stage Mode`, `Alan Canvas Tab`,
+/// `Alan Context Scope`, `Pin Alan Context`, `Alan Prompt Draft`) as headless Parts.
+pub fn register_alan_controls(store: AppStore) {
     use std::collections::BTreeMap;
 
     use crate::components::animate_shell_spring;
@@ -36,10 +36,9 @@ pub fn register_alan_controls(store: AppStore) -> (nsh_ui_nsh::TabsParts, nsh_ui
         format_alan_scope, parse_alan_scope, set_alan_scope_preserving_closed,
     };
     use nsh_ui_nsh::{
-        ActionOutcome, AgentItem, AgentScope, AgentSelectBinding, MappedSignalControl,
-        SignalControl, SwitchPartsConfig, TabsPartsConfig, register_mapped_signal_control,
-        register_signal_control, use_agent_select, use_switch_parts, use_tabs_parts,
-        with_agent_scope,
+        ActionOutcome, AgentItem, AgentScope, ComboboxPartsConfig, InputPartsConfig,
+        SwitchPartsConfig, TabsPartsConfig, use_combobox_parts, use_input_parts, use_switch_parts,
+        use_tabs_parts, with_agent_scope,
     };
     use serde_json::Value;
 
@@ -50,43 +49,44 @@ pub fn register_alan_controls(store: AppStore) -> (nsh_ui_nsh::TabsParts, nsh_ui
     let ids_prompt = crate::agent_bridge::ids::ALAN_PROMPT;
 
     with_agent_scope(AgentScope::section("Alan"), move || {
-        let _ = register_mapped_signal_control(
-            MappedSignalControl::from_choice("tabs", "value", store.alan_stage_mode)
-                .id(ids_stage)
-                .label("Alan Stage Mode")
-                .reveals(true)
-                .extra_state_fn(move || {
-                    let mode = untracked(|| store.alan_stage_mode.try_get()).unwrap_or_default();
-                    BTreeMap::from([("open".to_owned(), Value::Bool(mode.is_open()))])
-                })
-                .on_set(move |mode| {
+        let _ = use_tabs_parts(
+            TabsPartsConfig::from_choice(
+                ids_stage,
+                "Alan Stage Mode",
+                store.alan_stage_mode,
+                move |mode| {
                     store.set_alan_stage_mode(mode);
                     if try_os().is_some() {
                         animate_shell_spring();
                     }
-                    ActionOutcome::Ok
-                })
-                .action("setOpen", move |args: &[Value]| {
-                    let Some(open) = args.first().and_then(Value::as_bool) else {
-                        return ActionOutcome::Error("expected boolean for Alan open".to_owned());
-                    };
-                    let prev_mode =
-                        untracked(|| store.alan_stage_mode.try_get()).unwrap_or_default();
-                    if open {
-                        if !prev_mode.is_open() {
-                            store.set_alan_stage_mode(AlanStageMode::Split);
-                        }
-                    } else {
-                        store.close_alan_canvas();
+                    Ok(())
+                },
+            )
+            .reveals(true)
+            .extra_state_fn(move || {
+                let mode = untracked(|| store.alan_stage_mode.try_get()).unwrap_or_default();
+                BTreeMap::from([("open".to_owned(), Value::Bool(mode.is_open()))])
+            })
+            .action("setOpen", move |args: &[Value]| {
+                let Some(open) = args.first().and_then(Value::as_bool) else {
+                    return ActionOutcome::Error("expected boolean for Alan open".to_owned());
+                };
+                let prev_mode = untracked(|| store.alan_stage_mode.try_get()).unwrap_or_default();
+                if open {
+                    if !prev_mode.is_open() {
+                        store.set_alan_stage_mode(AlanStageMode::Split);
                     }
-                    if try_os().is_some() {
-                        animate_shell_spring();
-                    }
-                    ActionOutcome::Ok
-                }),
+                } else {
+                    store.close_alan_canvas();
+                }
+                if try_os().is_some() {
+                    animate_shell_spring();
+                }
+                ActionOutcome::Ok
+            }),
         );
 
-        let canvas_tabs = use_tabs_parts(
+        let _ = use_tabs_parts(
             TabsPartsConfig::from_choice(
                 ids_canvas,
                 "Alan Canvas Tab",
@@ -102,8 +102,8 @@ pub fn register_alan_controls(store: AppStore) -> (nsh_ui_nsh::TabsParts, nsh_ui
             .reveals(true),
         );
 
-        let _ = use_agent_select(
-            AgentSelectBinding::select(
+        let _ = use_combobox_parts(
+            ComboboxPartsConfig::new(
                 ids_scope,
                 "Alan Context Scope",
                 Vec::new(),
@@ -125,7 +125,6 @@ pub fn register_alan_controls(store: AppStore) -> (nsh_ui_nsh::TabsParts, nsh_ui
                     Ok(())
                 },
             )
-            .component("combobox")
             .closed(false)
             .items_fn(move || {
                 let mut items = vec![
@@ -152,7 +151,7 @@ pub fn register_alan_controls(store: AppStore) -> (nsh_ui_nsh::TabsParts, nsh_ui
             }),
         );
 
-        let pin_switch = use_switch_parts(SwitchPartsConfig::new(
+        let _ = use_switch_parts(SwitchPartsConfig::new(
             ids_pin,
             "Pin Alan Context",
             move || untracked(|| store.alan_context_pinned.try_get()).unwrap_or(false),
@@ -162,18 +161,12 @@ pub fn register_alan_controls(store: AppStore) -> (nsh_ui_nsh::TabsParts, nsh_ui
             },
         ));
 
-        let _ = register_signal_control(
-            SignalControl::new("input", "value", store.agent_input_draft)
-                .id(ids_prompt)
-                .label("Alan Prompt Draft")
-                .action("clear", move |_| {
-                    store.agent_input_draft.set(String::new());
-                    ActionOutcome::Ok
-                }),
-        );
-
-        (canvas_tabs, pin_switch)
-    })
+        let _ = use_input_parts(InputPartsConfig::from_signal(
+            ids_prompt,
+            "Alan Prompt Draft",
+            store.agent_input_draft,
+        ));
+    });
 }
 
 fn scope_pill_label(store: AppStore, scope: &AlanScope, lang: UiLang) -> String {
@@ -234,7 +227,8 @@ fn render_alan_canvas_topbar(store: AppStore) -> View {
             let scope = store.alan_scope.get();
             let scope_txt = scope_pill_label(store, &scope, l);
 
-            let m3_parts = crate::agent_bridge::use_m3_parts();
+            let alan_pin =
+                nsh_ui_nsh::use_part::<nsh_ui_nsh::SwitchParts>(crate::agent_bridge::ids::ALAN_PIN);
             let pin_btn = view()
                 .px(px(6.0))
                 .py(px(4.0))
@@ -283,7 +277,7 @@ fn render_alan_canvas_topbar(store: AppStore) -> View {
                 } else {
                     INK_MUTED
                 })));
-            let pin_btn = if let Some(ref pin_parts) = m3_parts.alan_pin {
+            let pin_btn = if let Some(ref pin_parts) = alan_pin {
                 pin_parts.bind(pin_btn)
             } else {
                 pin_btn.on_press(move || store.toggle_alan_pin())
@@ -332,9 +326,9 @@ fn render_alan_canvas_topbar(store: AppStore) -> View {
                 .child(dynamic(move || {
                     let l = store.lang.get();
                     let active_tab = store.alan_canvas_tab.get();
-                    if let Some(ref canvas_tabs) =
-                        crate::agent_bridge::use_m3_parts().alan_canvas_tabs
-                    {
+                    if let Some(ref canvas_tabs) = nsh_ui_nsh::use_part::<nsh_ui_nsh::TabsParts>(
+                        crate::agent_bridge::ids::ALAN_CANVAS_TAB,
+                    ) {
                         canvas_tabs.bind_list(seg_group()).children(
                             AlanCanvasTab::all().into_iter().map(|tab| {
                                 let label = tab.label_for(l);
