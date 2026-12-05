@@ -30,7 +30,7 @@ on:
         type: boolean
         required: true
       require_sign_macos:
-        description: "Fail unless Apple Developer ID signing and notarization secrets are configured"
+        description: "Also require Apple Developer ID signing and notarization on dry runs"
         type: boolean
         required: false
         default: false
@@ -75,7 +75,7 @@ jobs:
       - name: Detect Apple Developer ID signing availability
         id: apple_sign
         env:
-          REQUIRE_SIGN: ${{ inputs.require_sign_macos }}
+          REQUIRE_SIGN: ${{ inputs.should_publish || inputs.require_sign_macos }}
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           MACOS_CERT_P12_PASSWORD: ${{ secrets.MACOS_CERT_P12_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -95,11 +95,11 @@ jobs:
             echo "enabled=true" >> "$GITHUB_OUTPUT"
             echo "Apple Developer ID signing + notarization enabled"
           elif [ "$REQUIRE_SIGN" = "true" ]; then
-            echo "error: require_sign_macos=true but missing secrets:$missing" >&2
+            echo "error: Apple Developer ID signing and notarization required; missing secrets:$missing" >&2
             exit 1
           else
             echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "Apple signing secrets not configured; falling back to ad-hoc signing"
+            echo "Apple signing secrets not configured; using ad-hoc signing for dry-run only"
           fi
 
       - name: Install Rust toolchain
@@ -192,6 +192,20 @@ jobs:
           M3_SIGN_PROOF_OUT: ${{ github.workspace }}/dist/signing-proof-${{ matrix.target }}.txt
         run: ./scripts/assemble-macos-release.sh
 
+      - name: Verify Developer ID and notarization from packaged archive
+        if: steps.apple_sign.outputs.enabled == 'true'
+        env:
+          M3_TARGET: ${{ matrix.target }}
+          M3_RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          unpacked="$(mktemp -d)"
+          trap 'rm -rf "$unpacked"' EXIT
+          tar -xzf "dist/m3-${M3_RELEASE_VERSION}-${M3_TARGET}.tar.gz" -C "$unpacked"
+          codesign --verify --deep --strict --verbose=2 "$unpacked/M3.app"
+          xcrun stapler validate "$unpacked/M3.app"
+          spctl --assess --type execute --verbose=4 "$unpacked/M3.app"
+
       - name: Upload target release artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -222,7 +236,7 @@ jobs:
           CHANNEL: ${{ inputs.channel }}
           COMMIT_SHA: ${{ inputs.commit_sha }}
           REPO: ${{ github.repository }}
-          REQUIRE_SIGN_MACOS: ${{ inputs.require_sign_macos }}
+          REQUIRE_SIGN_MACOS: ${{ inputs.should_publish || inputs.require_sign_macos }}
         run: |
           set -euo pipefail
           extra_flags=()
@@ -263,21 +277,51 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
+          target="aarch64-apple-darwin"
+          archive="m3-${VERSION}-${target}.tar.gz"
           payload_assets=(
-            release-assets/m3-"${VERSION}"-*.tar.gz
-            release-assets/m3-"${VERSION}"-*.tar.gz.sha256
-            release-assets/signing-proof-*.txt
-            release-assets/notary-*.json
+            "release-assets/$archive"
+            "release-assets/$archive.sha256"
+            "release-assets/signing-proof-${target}.txt"
+            "release-assets/notary-${target}.json"
           )
-          manifest_assets=(
-            release-assets/latest.json
-            release-assets/checksums.txt
-          )
-          if [ "${#payload_assets[@]}" -eq 0 ] || [ "${#manifest_assets[@]}" -ne 2 ]; then
-            echo "Missing release assets to publish" >&2
-            exit 1
-          fi
+          manifest_assets=(release-assets/latest.json release-assets/checksums.txt)
+          for asset in "${payload_assets[@]}" "${manifest_assets[@]}"; do
+            if [ ! -f "$asset" ] || [ -L "$asset" ] || [ ! -s "$asset" ]; then
+              echo "Missing or invalid release asset: $asset" >&2
+              exit 1
+            fi
+          done
+          jq -e --arg version "$VERSION" --arg channel "$CHANNEL" --arg tag "$TAG" \
+            --arg commit "${TARGET_SHA:0:7}" --arg target "$target" --arg archive "$archive" \
+            '.product == "m3" and .version == $version and .channel == $channel and .tag == $tag
+              and .commit == $commit and .targets[$target].asset == $archive
+              and .targets[$target].signed == true and .targets[$target].notarized == true' \
+            release-assets/latest.json >/dev/null
+          grep -Fxq "signed=true" "release-assets/signing-proof-${target}.txt"
+          grep -Fxq "notarized=true" "release-assets/signing-proof-${target}.txt"
+          grep -Fxq "notary_status=Accepted" "release-assets/signing-proof-${target}.txt"
+          python3 - "release-assets/notary-${target}.json" <<'PY'
+          import json, pathlib, sys
+
+          raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+          if json.loads(raw[raw.find("{"):]).get("status") != "Accepted":
+              raise SystemExit("Apple notarization report was not accepted")
+          PY
+          (cd release-assets && sha256sum -c checksums.txt && sha256sum -c "$archive.sha256")
+
+          verify_published_assets() {
+            readback="$(mktemp -d)"
+            trap 'rm -rf "$readback"' EXIT
+            gh release download "$TAG" --dir "$readback" \
+              --pattern latest.json --pattern checksums.txt
+            cmp release-assets/latest.json "$readback/latest.json"
+            cmp release-assets/checksums.txt "$readback/checksums.txt"
+            checksum="$(jq -er --arg target "$target" '.targets[$target].sha256' release-assets/latest.json)"
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" | jq -e \
+              --arg archive "$archive" --arg digest "sha256:$checksum" \
+              '.draft == false and any(.assets[]; .name == $archive and .state == "uploaded" and .digest == $digest)' >/dev/null
+          }
 
           if [ "$CHANNEL" = "beta" ]; then
             git tag -f beta "$TARGET_SHA"
@@ -295,6 +339,8 @@ jobs:
                 --verify-tag
               gh release upload beta "${manifest_assets[@]}" --clobber
             fi
+
+            verify_published_assets
 
             python3 - <<'PY'
           import json, os, re, subprocess
@@ -366,4 +412,5 @@ jobs:
               gh release create "$TAG" "${payload_assets[@]}" "${create_flags[@]}" "${prerelease_flags[@]}"
               gh release upload "$TAG" "${manifest_assets[@]}" --clobber
             fi
+            verify_published_assets
           fi
