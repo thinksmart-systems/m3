@@ -329,20 +329,24 @@ jobs:
           }
 
           if [ "$CHANNEL" = "beta" ]; then
-            git tag -f beta "$TARGET_SHA"
-            git push origin refs/tags/beta --force
-
-            if gh release view beta >/dev/null 2>&1; then
+            if release_probe="$(gh release view beta --json tagName 2>&1)"; then
               gh release upload beta "${payload_assets[@]}" --clobber
+              git tag -f beta "$TARGET_SHA"
+              git push origin refs/tags/beta --force
               publish_release_metadata
               gh release edit beta --draft=false --prerelease=true --target "$TARGET_SHA" --title "M3 Beta"
-            else
+            elif [ "$release_probe" = "release not found" ]; then
+              git tag -f beta "$TARGET_SHA"
+              git push origin refs/tags/beta --force
               gh release create beta "${payload_assets[@]}" \
                 --title "M3 Beta" \
                 --notes "Rolling beta pre-release builds from \`main\`." \
                 --prerelease \
                 --verify-tag
               publish_release_metadata
+            else
+              printf 'Could not determine whether the Beta release exists: %s\n' "$release_probe" >&2
+              exit 1
             fi
 
             verify_published_assets
