@@ -655,21 +655,20 @@ fn render_universe_search_box(store: AppStore) -> View {
     .bg(rgba(0x00000000))
     .px(px(2.0))
     .py(px(2.0))
-    .text_size(px(TEXT_XS))
-    .on_change(move |val: &str| {
-        let changed = store.universe_state.with_untracked(|s| s.query != val);
-        if changed {
-            store.set_universe_query(val.to_owned());
-        }
-    })
+    .text_size(px(TEXT_XS));
+    let input_node = if let Some(ref ip) = input_parts {
+        ip.bind_text_input(input_node)
+    } else {
+        input_node.on_change(move |val: &str| {
+            let changed = store.universe_state.with_untracked(|s| s.query != val);
+            if changed {
+                store.set_universe_query(val.to_owned());
+            }
+        })
+    }
     .on_submit(move |val: &str| {
         store.set_universe_query(val.to_owned());
     });
-    let input_node = if let Some(ref ip) = input_parts {
-        ip.bind_input(input_node)
-    } else {
-        input_node
-    };
 
     view()
         .w(px(270.0))
@@ -766,7 +765,9 @@ pub fn register_universe_controls(store: AppStore) {
                         .unwrap_or_default()
                 },
                 move |next_q| {
-                    store.set_universe_query(next_q.to_owned());
+                    if store.universe_state.with_untracked(|s| s.query != next_q) {
+                        store.set_universe_query(next_q.to_owned());
+                    }
                     Ok(())
                 },
             )

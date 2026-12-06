@@ -188,18 +188,14 @@ pub fn register_settings_controls(store: AppStore) {
         ]),
     );
 
-    let revealed = use_revealed_scope_unit(
+    let _ = use_revealed_scope_unit(
         move || store.settings_open.get() || store.active_tab.get() == WorkspaceTab::Settings,
         move || mount_preferences_parts(store),
     );
-    provide_context(revealed);
 }
 
 /// Renders Preferences & Guardrails (`⌘,`) as a centered Obsidian modal dialog over the workspace.
 pub fn settings_modal_overlay(store: AppStore) -> impl IntoElement {
-    if let Some(revealed) = use_context::<nsh_ui_nsh::RevealedScope<()>>() {
-        revealed.sync();
-    }
     let settings_dialog = nsh_ui_nsh::use_part::<nsh_ui_nsh::DialogParts>(
         crate::agent_bridge::ids::PREFS_SETTINGS_OPEN,
     );
@@ -335,10 +331,6 @@ pub fn settings_modal_overlay(store: AppStore) -> impl IntoElement {
 
 /// Renders Preferences & Guardrails (`⌘,`) organized into General, AI, and Data tabs.
 pub fn settings_view(store: AppStore) -> impl IntoElement {
-    if let Some(revealed) = use_context::<nsh_ui_nsh::RevealedScope<()>>() {
-        revealed.sync();
-    }
-
     let build_commit = update::current_build_commit();
     let ver_text = if build_commit.is_empty() {
         format!("v{}", update::current_binary_version())
@@ -1496,8 +1488,8 @@ pub(crate) fn render_alan_connection_card(store: AppStore) -> View {
                                         .text_size(px(TEXT_2XS))
                                         .text_color(rgb(INK_MUTED)),
                                     )
-                                    .child(
-                                        styled_input(
+                                    .child({
+                                        let key_input = styled_input(
                                             move || store.alan_conn_api_key_draft.get(),
                                             move || {
                                                 let l = store.lang.get();
@@ -1538,12 +1530,20 @@ pub(crate) fn render_alan_connection_card(store: AppStore) -> View {
                                             true,
                                         )
                                         .masked(true)
-                                        .w_full()
-                                        .on_change(move |val: &str| {
-                                            store.alan_conn_api_key_draft.set(val.to_owned());
-                                        })
-                                        .on_submit(move |_: &str| store.save_alan_connection()),
-                                    ),
+                                        .w_full();
+                                        let bound_key = if let Some(ref ip) = nsh_ui_nsh::use_part::<
+                                            nsh_ui_nsh::InputParts,
+                                        >(
+                                            crate::agent_bridge::ids::PREFS_ALAN_API_KEY,
+                                        ) {
+                                            ip.bind_text_input(key_input)
+                                        } else {
+                                            key_input.on_change(move |val: &str| {
+                                                store.alan_conn_api_key_draft.set(val.to_owned());
+                                            })
+                                        };
+                                        bound_key.on_submit(move |_: &str| store.save_alan_connection())
+                                    }),
                             )
                             .child(
                                 view()
@@ -1786,8 +1786,8 @@ pub(crate) fn render_alan_connection_card(store: AppStore) -> View {
                                     .text_size(px(TEXT_2XS))
                                     .text_color(rgb(INK_MUTED)),
                                 )
-                                .child(
-                                    styled_input(
+                                .child({
+                                    let express_input = styled_input(
                                         move || store.alan_conn_api_key_draft.get(),
                                         move || {
                                             store
@@ -1799,12 +1799,21 @@ pub(crate) fn render_alan_connection_card(store: AppStore) -> View {
                                         true,
                                     )
                                     .masked(true)
-                                    .w_full()
-                                    .on_change(move |val: &str| {
-                                        store.alan_conn_api_key_draft.set(val.to_owned());
-                                    })
-                                    .on_submit(move |_: &str| store.save_alan_connection()),
-                                ),
+                                    .w_full();
+                                    let bound_express = if let Some(ref ip) = nsh_ui_nsh::use_part::<
+                                        nsh_ui_nsh::InputParts,
+                                    >(
+                                        crate::agent_bridge::ids::PREFS_ALAN_API_KEY,
+                                    ) {
+                                        ip.bind_text_input(express_input)
+                                    } else {
+                                        express_input.on_change(move |val: &str| {
+                                            store.alan_conn_api_key_draft.set(val.to_owned());
+                                        })
+                                    };
+                                    bound_express
+                                        .on_submit(move |_: &str| store.save_alan_connection())
+                                }),
                         ),
                 }
             }))

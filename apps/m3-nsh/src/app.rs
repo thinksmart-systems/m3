@@ -174,8 +174,8 @@ pub fn register_shell_controls(store: AppStore) {
     use crate::stores::InboxFilter;
     use nsh_ui_nsh::{
         AgentChoice, AgentItem, AgentScope, DisclosurePartsConfig, InputPartsConfig,
-        OffPageDescriptor, TabsPartsConfig, use_disclosure_parts, use_input_parts, use_tabs_parts,
-        with_agent_scope,
+        OffPageDescriptor, RovingOrientation, TabsPartsConfig, use_disclosure_parts,
+        use_input_parts, use_tabs_parts, with_agent_scope,
     };
 
     with_agent_scope(AgentScope::section("Workspace"), move || {
@@ -201,6 +201,7 @@ pub fn register_shell_controls(store: AppStore) {
                     Ok(())
                 },
             )
+            .orientation(RovingOrientation::Vertical)
             .off_page_for(
                 "inbox",
                 OffPageDescriptor::new("tabs")
@@ -681,6 +682,9 @@ fn render_sidebar(store: AppStore) -> impl IntoElement {
         ),
     ];
 
+    let workspace_tabs =
+        nsh_ui_nsh::use_part::<nsh_ui_nsh::TabsParts>(crate::agent_bridge::ids::WORKSPACE_TABS);
+
     view()
         .w(px(SIDEBAR_WIDTH))
         .flex_shrink_0()
@@ -690,14 +694,20 @@ fn render_sidebar(store: AppStore) -> impl IntoElement {
         .flex()
         .flex_col()
         // 5-Tab Workspace Navigation
-        .child(
-            view()
+        .child({
+            let nav_group = view()
                 .px(px(10.0))
                 .py(px(8.0))
                 .border_b_1()
                 .border_color(rgb(BORDER_HAIRLINE))
                 .flex()
-                .flex_col()
+                .flex_col();
+            let nav_group = if let Some(ref tabs) = workspace_tabs {
+                tabs.bind_list(nav_group)
+            } else {
+                nav_group
+            };
+            nav_group
                 .child(
                     view().px(px(8.0)).mb(px(4.0)).child(
                         text(move || store.lang.get().t("工作台", "WORKBENCH").to_owned())
@@ -715,7 +725,7 @@ fn render_sidebar(store: AppStore) -> impl IntoElement {
                                 && (tab != WorkspaceTab::Baskets
                                     || store.basket_filter.get().is_none())
                         });
-                        view()
+                        let item_view = view()
                             .relative()
                             .px(px(8.0))
                             .py(px(6.0))
@@ -734,14 +744,29 @@ fn render_sidebar(store: AppStore) -> impl IntoElement {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .justify_between()
-                            .on_press(move || {
+                            .justify_between();
+                        let item_view = if let Some(ref tabs) = workspace_tabs {
+                            let wire = crate::control_ipc::workspace_tab_str(tab);
+                            let bound = tabs.bind_trigger(item_view, wire, en);
+                            if tab == WorkspaceTab::Baskets {
+                                let tabs_press = tabs.clone();
+                                bound.on_press(move || {
+                                    let _ = tabs_press.select(wire);
+                                    store.focus_basket(None);
+                                })
+                            } else {
+                                bound
+                            }
+                        } else {
+                            item_view.on_press(move || {
                                 if tab == WorkspaceTab::Baskets {
                                     store.focus_basket(None);
                                 } else {
                                     store.open_tab(tab);
                                 }
                             })
+                        };
+                        item_view
                             .child(
                                 view()
                                     .flex()
@@ -809,8 +834,8 @@ fn render_sidebar(store: AppStore) -> impl IntoElement {
                             ))
                             .child(cmd_kbd_right_overlay(store, shortcut))
                     },
-                )),
-        )
+                ))
+        })
         // Circle Summary Tree (CORE / WATCH / OUT / TOO HARD)
         .child(
             scroll()

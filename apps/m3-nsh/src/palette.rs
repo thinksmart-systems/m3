@@ -1052,8 +1052,13 @@ pub fn morphing_topbar_command_box(store: AppStore, breadcrumb: Memo<String>) ->
                                                 icon(ICON_SEARCH, 14.0)
                                                     .text_color(rgb(SKY_FG)),
                                             )
-                                            .child(
-                                                styled_input(
+                                            .child({
+                                                let palette_parts =
+                                                    nsh_ui_nsh::use_part::<nsh_ui_nsh::InputParts>(
+                                                        crate::agent_bridge::ids::WORKSPACE_PALETTE_QUERY,
+                                                    );
+                                                let palette_set = palette_parts.clone();
+                                                let raw_input = styled_input(
                                                     move || store.palette_query.get(),
                                                     move || {
                                                         store
@@ -1070,32 +1075,42 @@ pub fn morphing_topbar_command_box(store: AppStore, breadcrumb: Memo<String>) ->
                                                 .auto_focus(true)
                                                 .border_none()
                                                 .bg(rgba(0x00000000))
-                                                .flex_1()
-                                                .on_change(move |val: &str| {
-                                                    animate_shell_spring();
-                                                    store.palette_query.set(val.to_owned());
-                                                    store.palette_cursor.set(0);
-                                                })
-                                                .on_submit(move |_: &str| {
-                                                    let all = build_palette_items_from_store(store);
-                                                    let q = store.palette_query.get_untracked();
-                                                    let exp = store
-                                                        .palette_expanded_groups
-                                                        .get_untracked();
-                                                    let visible =
-                                                        visible_palette_items_for(&all, &q, &exp);
-                                                    let cur = store.palette_cursor.get_untracked();
-                                                    let idx = cur
-                                                        .min(visible.len().saturating_sub(1));
-                                                    if let Some(it) = visible.get(idx) {
+                                                .flex_1();
+                                                let bound_input = if let Some(ref ip) = palette_parts {
+                                                    ip.bind_input(raw_input)
+                                                } else {
+                                                    raw_input
+                                                };
+                                                bound_input
+                                                    .on_change(move |val: &str| {
                                                         animate_shell_spring();
-                                                        execute_palette_action(
-                                                            store,
-                                                            it.action.clone(),
-                                                        );
-                                                    }
-                                                }),
-                                            )
+                                                        if let Some(ref ip) = palette_set {
+                                                            let _ = ip.set_value(val);
+                                                        } else {
+                                                            store.palette_query.set(val.to_owned());
+                                                        }
+                                                        store.palette_cursor.set(0);
+                                                    })
+                                                    .on_submit(move |_: &str| {
+                                                        let all = build_palette_items_from_store(store);
+                                                        let q = store.palette_query.get_untracked();
+                                                        let exp = store
+                                                            .palette_expanded_groups
+                                                            .get_untracked();
+                                                        let visible =
+                                                            visible_palette_items_for(&all, &q, &exp);
+                                                        let cur = store.palette_cursor.get_untracked();
+                                                        let idx = cur
+                                                            .min(visible.len().saturating_sub(1));
+                                                        if let Some(it) = visible.get(idx) {
+                                                            animate_shell_spring();
+                                                            execute_palette_action(
+                                                                store,
+                                                                it.action.clone(),
+                                                            );
+                                                        }
+                                                    })
+                                            })
                                             .child(
                                                 view()
                                                     .p(px(4.0))
