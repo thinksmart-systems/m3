@@ -70,90 +70,118 @@ fn current_selected_bucket_value(store: AppStore) -> serde_json::Value {
     })
 }
 
-/// Registers the confirm-gated Human Sovereignty governance controls (`Governance` section).
-pub fn register_governance_controls(store: AppStore) {
+/// Registers Circle bucket filter (`Workspace`) and confirm-gated Human Sovereignty
+/// controls (`Governance`) as headless Parts on the active owner.
+pub fn register_baskets_controls(store: AppStore) {
     use std::collections::BTreeMap;
 
     use nsh_ui_nsh::{
-        ActionOutcome, AgentItem, AgentScope, ComponentDescriptor, register_control,
-        with_agent_scope,
+        ActionOutcome, AgentItem, AgentScope, ButtonPartsConfig, SelectPartsConfig,
+        use_button_parts, use_select_parts, with_agent_scope,
     };
     use serde_json::{Value, json};
 
+    let ids_basket_filter = crate::agent_bridge::ids::WORKSPACE_BASKET_FILTER;
     let ids_tier = crate::agent_bridge::ids::GOV_CIRCLE_TIER;
     let ids_grad = crate::agent_bridge::ids::GOV_DIRECT_GRADUATION;
     let ids_remove = crate::agent_bridge::ids::GOV_REMOVE_FROM_CIRCLE;
 
+    with_agent_scope(AgentScope::section("Workspace"), move || {
+        let _ = use_select_parts(SelectPartsConfig::new(
+            ids_basket_filter,
+            "Circle Bucket Filter",
+            vec![
+                AgentItem::new("all", "All Buckets"),
+                AgentItem::new("core", "IN · Core Circle"),
+                AgentItem::new("watch", "WATCH · Watchlist"),
+                AgentItem::new("out", "OUT · Outside Circle"),
+                AgentItem::new("too_hard", "TOO HARD · Too Hard Pile"),
+            ],
+            move || {
+                Some(
+                    untracked(|| store.basket_filter.try_get())
+                        .flatten()
+                        .map(bucket_wire_str)
+                        .unwrap_or("all")
+                        .to_owned(),
+                )
+            },
+            move |raw| {
+                let target = if raw.trim().eq_ignore_ascii_case("all") {
+                    None
+                } else {
+                    Some(parse_bucket(raw)?)
+                };
+                store.focus_basket(target);
+                Ok(())
+            },
+        ));
+    });
+
     with_agent_scope(AgentScope::section("Governance"), move || {
-        let _ = register_control(
-            ComponentDescriptor::new("select")
-                .id(ids_tier)
-                .label("Move Company Circle Tier")
-                .closed(true)
-                .auto_observe(true)
-                .confirm("Human Sovereignty: Confirm changing a company's Circle of Competence tier (IN / WATCH / OUT / TOO HARD). AI must never silently overwrite human judgment.")
-                .items(vec![
+        let _ = use_select_parts(
+            SelectPartsConfig::new(
+                ids_tier,
+                "Move Company Circle Tier",
+                vec![
                     AgentItem::new("core", "IN · Core Circle"),
                     AgentItem::new("watch", "WATCH · Watchlist"),
                     AgentItem::new("out", "OUT · Outside Circle"),
                     AgentItem::new("too_hard", "TOO HARD · Too Hard Pile"),
-                ])
-                .state_fn(move || {
-                    let ticker = untracked(|| store.selected_ticker.try_get()).unwrap_or_default();
-                    BTreeMap::from([
-                        ("value".to_owned(), current_selected_bucket_value(store)),
-                        ("ticker".to_owned(), Value::String(ticker)),
-                    ])
-                })
-                .action_with_context("setValue", move |ctx, args: &[Value]| {
-                    let Some(raw_bucket) = args.first().and_then(Value::as_str) else {
-                        return ActionOutcome::Error("expected target bucket string".to_owned());
-                    };
-                    let target = match parse_bucket(raw_bucket) {
-                        Ok(b) => b,
-                        Err(err) => return ActionOutcome::Error(err),
-                    };
-                    let ticker = resolve_target_ticker(args.get(1).and_then(Value::as_str), store);
-                    if ticker.is_empty() {
-                        return ActionOutcome::Error(
-                            "no target ticker selected for Circle tier transition".to_owned(),
-                        );
+                ],
+                move || {
+                    match current_selected_bucket_value(store) {
+                        Value::String(s) => Some(s),
+                        _ => None,
                     }
-                    store.move_company_bucket(&ticker, target);
-                    let actual = untracked(|| {
-                        store.reports.with_untracked(|reps| {
-                            reps.iter()
-                                .find(|r| r.ticker.eq_ignore_ascii_case(&ticker))
-                                .map(|r| r.bucket)
-                        })
-                    });
-                    if actual != Some(target) {
-                        return ActionOutcome::Error(format!(
-                            "failed to move `{ticker}` to `{}` (company must exist in watchlist)",
-                            bucket_wire_str(target)
-                        ));
-                    }
-                    ctx.emit_commit();
-                    ActionOutcome::Ok
-                }),
+                },
+                |_| Ok(()),
+            )
+            .confirm("Human Sovereignty: Confirm changing a company's Circle of Competence tier (IN / WATCH / OUT / TOO HARD). AI must never silently overwrite human judgment.")
+            .extra_state_fn(move || {
+                let ticker = untracked(|| store.selected_ticker.try_get()).unwrap_or_default();
+                BTreeMap::from([("ticker".to_owned(), Value::String(ticker))])
+            })
+            .on_select_args(move |ctx, args: &[Value]| {
+                let Some(raw_bucket) = args.first().and_then(Value::as_str) else {
+                    return ActionOutcome::Error("expected target bucket string".to_owned());
+                };
+                let target = match parse_bucket(raw_bucket) {
+                    Ok(b) => b,
+                    Err(err) => return ActionOutcome::Error(err),
+                };
+                let ticker = resolve_target_ticker(args.get(1).and_then(Value::as_str), store);
+                if ticker.is_empty() {
+                    return ActionOutcome::Error(
+                        "no target ticker selected for Circle tier transition".to_owned(),
+                    );
+                }
+                store.move_company_bucket(&ticker, target);
+                let actual = untracked(|| {
+                    store.reports.with_untracked(|reps| {
+                        reps.iter()
+                            .find(|r| r.ticker.eq_ignore_ascii_case(&ticker))
+                            .map(|r| r.bucket)
+                    })
+                });
+                if actual != Some(target) {
+                    return ActionOutcome::Error(format!(
+                        "failed to move `{ticker}` to `{}` (company must exist in watchlist)",
+                        bucket_wire_str(target)
+                    ));
+                }
+                ctx.emit_commit();
+                ActionOutcome::Ok
+            }),
         );
 
-        let _ = register_control(
-            ComponentDescriptor::new("button")
-                .id(ids_grad)
-                .label("Confirm Direct WATCH -> IN Graduation")
-                .auto_observe(true)
-                .confirm("Human Sovereignty: Confirm bypassing the 3-round Feynman Defense soft gate to graduate this company directly into Core Circle (IN).")
-                .state_fn(move || {
-                    let pending = untracked(|| store.pending_graduation_ticker.try_get()).flatten();
-                    let selected = untracked(|| store.selected_ticker.try_get()).unwrap_or_default();
-                    BTreeMap::from([
-                        ("pendingTicker".to_owned(), json!(pending)),
-                        ("selectedTicker".to_owned(), Value::String(selected)),
-                    ])
-                })
-                .action_with_context("press", move |ctx, args: &[Value]| {
-                    let pending = untracked(|| store.pending_graduation_ticker.try_get()).flatten();
+        let _ = use_button_parts(
+            ButtonPartsConfig::with_args(
+                ids_grad,
+                "Confirm Direct WATCH -> IN Graduation",
+                move |ctx, args: &[Value]| {
+                    let pending =
+                        untracked(|| store.pending_graduation_ticker.try_get()).flatten();
                     let ticker = args
                         .first()
                         .and_then(Value::as_str)
@@ -172,20 +200,24 @@ pub fn register_governance_controls(store: AppStore) {
                     store.confirm_direct_graduation(&ticker);
                     ctx.emit_commit();
                     ActionOutcome::Ok
-                }),
+                },
+            )
+            .confirm("Human Sovereignty: Confirm bypassing the 3-round Feynman Defense soft gate to graduate this company directly into Core Circle (IN).")
+            .extra_state_fn(move || {
+                let pending = untracked(|| store.pending_graduation_ticker.try_get()).flatten();
+                let selected = untracked(|| store.selected_ticker.try_get()).unwrap_or_default();
+                BTreeMap::from([
+                    ("pendingTicker".to_owned(), json!(pending)),
+                    ("selectedTicker".to_owned(), Value::String(selected)),
+                ])
+            }),
         );
 
-        let _ = register_control(
-            ComponentDescriptor::new("button")
-                .id(ids_remove)
-                .label("Remove Company From Circle")
-                .auto_observe(true)
-                .confirm("Human Sovereignty: Confirm removing this company from your Circle watchlist (human dossiers and journal entries remain preserved on disk).")
-                .state_fn(move || {
-                    let ticker = untracked(|| store.selected_ticker.try_get()).unwrap_or_default();
-                    BTreeMap::from([("ticker".to_owned(), Value::String(ticker))])
-                })
-                .action_with_context("press", move |ctx, args: &[Value]| {
+        let _ = use_button_parts(
+            ButtonPartsConfig::with_args(
+                ids_remove,
+                "Remove Company From Circle",
+                move |ctx, args: &[Value]| {
                     let ticker = resolve_target_ticker(args.first().and_then(Value::as_str), store);
                     if ticker.is_empty() {
                         return ActionOutcome::Error(
@@ -195,7 +227,13 @@ pub fn register_governance_controls(store: AppStore) {
                     store.remove_company_from_circle(&ticker);
                     ctx.emit_commit();
                     ActionOutcome::Ok
-                }),
+                },
+            )
+            .confirm("Human Sovereignty: Confirm removing this company from your Circle watchlist (human dossiers and journal entries remain preserved on disk).")
+            .extra_state_fn(move || {
+                let ticker = untracked(|| store.selected_ticker.try_get()).unwrap_or_default();
+                BTreeMap::from([("ticker".to_owned(), Value::String(ticker))])
+            }),
         );
     });
 }
@@ -475,7 +513,9 @@ fn render_filter_bar(store: AppStore) -> View {
             let total_cnt = reports.len();
             let all_active = basket_filter.is_none();
 
-            let basket_parts = crate::agent_bridge::use_m3_parts().workspace_basket_filter;
+            let basket_parts = nsh_ui_nsh::use_part::<nsh_ui_nsh::SelectParts>(
+                crate::agent_bridge::ids::WORKSPACE_BASKET_FILTER,
+            );
             let mut all_btn = view()
                 .px(px(8.0))
                 .py(px(2.0))

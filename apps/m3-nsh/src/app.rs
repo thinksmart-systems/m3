@@ -156,6 +156,91 @@ fn topbar_breadcrumb(store: AppStore) -> Memo<String> {
     })
 }
 
+fn current_workspace_tab_value(store: AppStore) -> &'static str {
+    if untracked(|| store.settings_open.try_get()).unwrap_or(false) {
+        "settings"
+    } else {
+        crate::control_ipc::workspace_tab_str(
+            untracked(|| store.active_tab.try_get()).unwrap_or_default(),
+        )
+    }
+}
+
+/// Registers shell-level `Workspace` headless Parts (`Workspace Tabs`, `Navigation Sidebar`,
+/// and `Command Palette Search`).
+pub fn register_shell_controls(store: AppStore) {
+    use crate::agent_bridge::ids;
+    use crate::control_ipc::parse_workspace_tab;
+    use crate::stores::InboxFilter;
+    use nsh_ui_nsh::{
+        AgentChoice, AgentItem, AgentScope, DisclosurePartsConfig, InputPartsConfig,
+        OffPageDescriptor, TabsPartsConfig, use_disclosure_parts, use_input_parts, use_tabs_parts,
+        with_agent_scope,
+    };
+
+    with_agent_scope(AgentScope::section("Workspace"), move || {
+        let _ = use_tabs_parts(
+            TabsPartsConfig::new(
+                ids::WORKSPACE_TABS,
+                "Workspace Tabs",
+                vec![
+                    AgentItem::new("inbox", "Briefing Inbox"),
+                    AgentItem::new("universe", "Universe Radar"),
+                    AgentItem::new("industry", "Industry Research"),
+                    AgentItem::new("baskets", "Circle Overview"),
+                    AgentItem::new("journal", "Decision Journal"),
+                    AgentItem::new("settings", "Settings"),
+                ],
+                move || current_workspace_tab_value(store).to_owned(),
+                move |raw| {
+                    let tab = parse_workspace_tab(raw)?;
+                    store.open_tab(tab);
+                    if try_os().is_some() {
+                        animate_shell_spring();
+                    }
+                    Ok(())
+                },
+            )
+            .off_page_for(
+                "inbox",
+                OffPageDescriptor::new("tabs")
+                    .id(ids::WORKSPACE_INBOX_FILTER)
+                    .label("Inbox Signal Filter")
+                    .closed(true)
+                    .items(InboxFilter::agent_items()),
+            ),
+        );
+
+        let _ = use_disclosure_parts(DisclosurePartsConfig::new(
+            ids::WORKSPACE_SIDEBAR,
+            "Navigation Sidebar",
+            move || !untracked(|| store.sidebar_collapsed.try_get()).unwrap_or(false),
+            move |open| {
+                store.alan_sidebar_auto_collapsed.set(false);
+                store.sidebar_collapsed.set(!open);
+                if try_os().is_some() {
+                    animate_shell_spring();
+                }
+                Ok(())
+            },
+        ));
+
+        let _ = use_input_parts(
+            InputPartsConfig::new(
+                ids::WORKSPACE_PALETTE_QUERY,
+                "Command Palette Search",
+                move || untracked(|| store.palette_query.try_get()).unwrap_or_default(),
+                move |next| {
+                    store.palette_query.set(next.to_owned());
+                    Ok(())
+                },
+            )
+            .state_key("query")
+            .include_set_value(false),
+        );
+    });
+}
+
 /// Mounts the M3 reactive shell inside NSH 0.7.0's declarative `window()`, configuring desktop
 /// chrome, live menus, Dock reopen behavior, translucent dark glass, and global shortcuts.
 pub fn render_app_root() -> impl IntoElement {
@@ -1007,7 +1092,12 @@ fn topbar_tooltip(tip: impl Fn() -> String + 'static) -> AnyElement {
 }
 
 fn render_sidebar_toggle_button(store: AppStore) -> View {
-    view()
+    let tip = store
+        .lang
+        .get()
+        .t("切换侧边栏 (⌘B)", "Toggle Sidebar (⌘B)")
+        .to_owned();
+    let btn = view()
         .relative()
         .window_drag(false)
         .w(px(28.0))
@@ -1026,10 +1116,6 @@ fn render_sidebar_toggle_button(store: AppStore) -> View {
                 .t("切换侧边栏 (⌘B)", "Toggle Sidebar (⌘B)")
                 .to_owned()
         }))
-        .on_press(move || {
-            animate_shell_spring();
-            store.toggle_sidebar();
-        })
         .child(icon(ICON_SIDEBAR_LEFT, 15.0).text_color(move || {
             rgb(if store.sidebar_collapsed.get() {
                 INK_MUTED
@@ -1037,7 +1123,17 @@ fn render_sidebar_toggle_button(store: AppStore) -> View {
                 INK_SECONDARY
             })
         }))
-        .child(cmd_kbd_bottom_corner(store, "⌘B"))
+        .child(cmd_kbd_bottom_corner(store, "⌘B"));
+    if let Some(sb) = nsh_ui_nsh::use_part::<nsh_ui_nsh::DisclosureParts>(
+        crate::agent_bridge::ids::WORKSPACE_SIDEBAR,
+    ) {
+        sb.bind_trigger(btn, tip)
+    } else {
+        btn.on_press(move || {
+            animate_shell_spring();
+            store.toggle_sidebar();
+        })
+    }
 }
 
 fn render_alan_toggle_button(store: AppStore) -> View {

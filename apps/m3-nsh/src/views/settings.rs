@@ -21,7 +21,7 @@ use m3_core::update::{self, ReleaseChannel};
 use nsh_core::prelude::*;
 use rust_decimal::Decimal;
 
-fn render_settings_tabs_control(store: AppStore, tabs: Option<nsh_ui_nsh::TabsParts>) -> View {
+fn render_settings_tabs_control(store: AppStore) -> View {
     view().child(dynamic(move || {
         let l = store.lang.get();
         let cur = store.settings_tab.get();
@@ -30,7 +30,9 @@ fn render_settings_tabs_control(store: AppStore, tabs: Option<nsh_ui_nsh::TabsPa
             (SettingsTab::Ai, Some((VIOLET_FG, VIOLET_BG))),
             (SettingsTab::Data, Some((SKY_FG, SKY_BG))),
         ];
-        if let Some(ref tabs_parts) = tabs {
+        if let Some(ref tabs_parts) = nsh_ui_nsh::use_part::<nsh_ui_nsh::TabsParts>(
+            crate::agent_bridge::ids::PREFS_SETTINGS_TAB,
+        ) {
             tabs_parts
                 .bind_list(seg_group())
                 .children(items.into_iter().map(|(tab, accent)| {
@@ -50,18 +52,14 @@ fn render_settings_tabs_control(store: AppStore, tabs: Option<nsh_ui_nsh::TabsPa
     }))
 }
 
-fn render_settings_tab_body(
-    store: AppStore,
-    ver_for_body: String,
-    prefs_lang: Option<nsh_ui_nsh::SelectParts>,
-) -> View {
+fn render_settings_tab_body(store: AppStore, ver_for_body: String) -> View {
     view().child(dynamic(move || match store.settings_tab.get() {
         SettingsTab::General => view()
             .w_full()
             .flex()
             .flex_col()
             .gap(px(20.0))
-            .child(render_language_card(store, prefs_lang.clone()))
+            .child(render_language_card(store))
             .child(render_workspace_card(store))
             .child(render_onboarding_guide_card(store))
             .child(render_updates_card(store, &ver_for_body)),
@@ -84,24 +82,17 @@ fn render_settings_tab_body(
     }))
 }
 
-/// Shared headless controllers for the active Settings view/modal surface.
-#[derive(Clone)]
-pub struct SettingsPreferencesParts {
-    pub tabs: nsh_ui_nsh::TabsParts,
-    pub language: nsh_ui_nsh::SelectParts,
-}
-
-fn mount_preferences_parts(store: AppStore) -> SettingsPreferencesParts {
+fn mount_preferences_parts(store: AppStore) {
     use nsh_ui_nsh::{
-        AgentItem, AgentScope, SelectPartsConfig, SignalControl, TabsPartsConfig,
-        register_signal_control, use_select_parts, use_tabs_parts, with_agent_scope,
+        AgentItem, AgentScope, InputPartsConfig, SelectPartsConfig, TabsPartsConfig,
+        use_input_parts, use_select_parts, use_tabs_parts, with_agent_scope,
     };
 
     with_agent_scope(
         AgentScope::section("Preferences")
             .reveal_by(crate::agent_bridge::ids::PREFS_SETTINGS_OPEN, true),
         move || {
-            let tabs = use_tabs_parts(
+            let _ = use_tabs_parts(
                 TabsPartsConfig::from_choice(
                     crate::agent_bridge::ids::PREFS_SETTINGS_TAB,
                     "Settings Tab",
@@ -113,7 +104,7 @@ fn mount_preferences_parts(store: AppStore) -> SettingsPreferencesParts {
                 )
                 .reveals(true),
             );
-            let language = use_select_parts(SelectPartsConfig::new(
+            let _ = use_select_parts(SelectPartsConfig::new(
                 crate::agent_bridge::ids::PREFS_LANGUAGE,
                 "UI Language",
                 vec![
@@ -135,73 +126,29 @@ fn mount_preferences_parts(store: AppStore) -> SettingsPreferencesParts {
                     Ok(())
                 },
             ));
-            let _ = register_signal_control(
-                SignalControl::new("input", "value", store.alan_conn_api_key_draft)
-                    .id(crate::agent_bridge::ids::PREFS_ALAN_API_KEY)
-                    .label("Alan Provider API Key")
-                    .secret(true),
+            let _ = use_input_parts(
+                InputPartsConfig::from_signal(
+                    crate::agent_bridge::ids::PREFS_ALAN_API_KEY,
+                    "Alan Provider API Key",
+                    store.alan_conn_api_key_draft,
+                )
+                .secret(true),
             );
-            SettingsPreferencesParts { tabs, language }
         },
-    )
+    );
 }
 
-/// Registers the cold-start `Settings Modal` [`DialogParts`] disclosure layer
-/// with reactive `effect`-managed child mounting and `offPage` retention,
-/// returning both the dialog controller and an idempotent synchronous mount helper.
-pub fn register_settings_modal_layer(
-    store: AppStore,
-    prefs_slot: std::rc::Rc<std::cell::RefCell<Option<SettingsPreferencesParts>>>,
-) -> (nsh_ui_nsh::DialogParts, std::rc::Rc<dyn Fn(bool)>) {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
+/// Registers the cold-start `Settings Modal` [`nsh_ui_nsh::DialogParts`] disclosure
+/// layer paired with [`nsh_ui_nsh::use_revealed_scope_unit`] so Preferences parts mount
+/// reactively on open and flush synchronously on Agent auto-reveal.
+pub fn register_settings_controls(store: AppStore) {
     use crate::components::animate_shell_spring;
     use nsh_ui_nsh::{
-        AgentChoice, AgentItem, DialogPartsConfig, OffPageDescriptor, provide_agent_registry,
-        use_agent_registry, use_dialog_parts,
+        AgentChoice, AgentItem, DialogPartsConfig, OffPageDescriptor, use_dialog_parts,
+        use_revealed_scope_unit,
     };
 
-    let ambient_registry = use_agent_registry();
-    let child_owner: Rc<RefCell<Option<Owner>>> = Rc::new(RefCell::new(None));
-    let child_cleanup = Rc::clone(&child_owner);
-    let prefs_cleanup = Rc::clone(&prefs_slot);
-    cleanup(move || {
-        *prefs_cleanup.borrow_mut() = None;
-        if let Some(prev) = child_cleanup.borrow_mut().take() {
-            prev.dispose();
-        }
-    });
-
-    let sync_preferences: Rc<dyn Fn(bool)> = {
-        let child_owner = Rc::clone(&child_owner);
-        let prefs_slot = Rc::clone(&prefs_slot);
-        Rc::new(move |active: bool| {
-            if active {
-                if child_owner.borrow().is_some() {
-                    return;
-                }
-                let reg_opt = ambient_registry.clone();
-                let (owner, parts) = nsh_core::element::create_root(move || {
-                    if let Some(reg) = reg_opt {
-                        provide_agent_registry(reg);
-                    }
-                    mount_preferences_parts(store)
-                });
-                *prefs_slot.borrow_mut() = Some(parts);
-                if let Some(prev) = child_owner.borrow_mut().replace(owner) {
-                    prev.dispose();
-                }
-            } else {
-                *prefs_slot.borrow_mut() = None;
-                if let Some(prev) = child_owner.borrow_mut().take() {
-                    prev.dispose();
-                }
-            }
-        })
-    };
-
-    let dialog = use_dialog_parts(
+    let _ = use_dialog_parts(
         DialogPartsConfig::new(
             crate::agent_bridge::ids::PREFS_SETTINGS_OPEN,
             "Settings Modal",
@@ -214,11 +161,6 @@ pub fn register_settings_modal_layer(
                         animate_shell_spring();
                     }
                     store.close_settings();
-                }
-                if let Some(ref sync) =
-                    crate::agent_bridge::use_m3_parts().sync_settings_preferences
-                {
-                    sync(open);
                 }
             },
         )
@@ -246,25 +188,21 @@ pub fn register_settings_modal_layer(
         ]),
     );
 
-    let sync_for_effect = Rc::clone(&sync_preferences);
-    effect(move || {
-        let active = store.settings_open.get() || store.active_tab.get() == WorkspaceTab::Settings;
-        sync_for_effect(active);
-    });
-
-    (dialog, sync_preferences)
+    let revealed = use_revealed_scope_unit(
+        move || store.settings_open.get() || store.active_tab.get() == WorkspaceTab::Settings,
+        move || mount_preferences_parts(store),
+    );
+    provide_context(revealed);
 }
 
 /// Renders Preferences & Guardrails (`⌘,`) as a centered Obsidian modal dialog over the workspace.
 pub fn settings_modal_overlay(store: AppStore) -> impl IntoElement {
-    let m3_parts = crate::agent_bridge::use_m3_parts();
-    if let Some(ref sync) = m3_parts.sync_settings_preferences {
-        sync(true);
+    if let Some(revealed) = use_context::<nsh_ui_nsh::RevealedScope<()>>() {
+        revealed.sync();
     }
-    let prefs_snapshot = m3_parts.settings_preferences.borrow().clone();
-    let prefs_tabs = prefs_snapshot.as_ref().map(|p| p.tabs.clone());
-    let prefs_lang = prefs_snapshot.map(|p| p.language);
-    let settings_dialog = m3_parts.settings_dialog;
+    let settings_dialog = nsh_ui_nsh::use_part::<nsh_ui_nsh::DialogParts>(
+        crate::agent_bridge::ids::PREFS_SETTINGS_OPEN,
+    );
 
     let build_commit = update::current_build_commit();
     let ver_text = if build_commit.is_empty() {
@@ -323,7 +261,7 @@ pub fn settings_modal_overlay(store: AppStore) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap(px(10.0))
-                        .child(render_settings_tabs_control(store, prefs_tabs))
+                        .child(render_settings_tabs_control(store))
                         .child({
                             let close_btn = view()
                                 .w(px(28.0))
@@ -360,7 +298,7 @@ pub fn settings_modal_overlay(store: AppStore) -> impl IntoElement {
                     .flex()
                     .flex_col()
                     .gap(px(16.0))
-                    .child(render_settings_tab_body(store, ver_for_body, prefs_lang)),
+                    .child(render_settings_tab_body(store, ver_for_body)),
             ),
         );
     let (card, backdrop) = if let Some(ref dlg) = settings_dialog {
@@ -397,13 +335,9 @@ pub fn settings_modal_overlay(store: AppStore) -> impl IntoElement {
 
 /// Renders Preferences & Guardrails (`⌘,`) organized into General, AI, and Data tabs.
 pub fn settings_view(store: AppStore) -> impl IntoElement {
-    let m3_parts = crate::agent_bridge::use_m3_parts();
-    if let Some(ref sync) = m3_parts.sync_settings_preferences {
-        sync(true);
+    if let Some(revealed) = use_context::<nsh_ui_nsh::RevealedScope<()>>() {
+        revealed.sync();
     }
-    let prefs_snapshot = m3_parts.settings_preferences.borrow().clone();
-    let prefs_tabs = prefs_snapshot.as_ref().map(|p| p.tabs.clone());
-    let prefs_lang = prefs_snapshot.map(|p| p.language);
 
     let build_commit = update::current_build_commit();
     let ver_text = if build_commit.is_empty() {
@@ -463,15 +397,17 @@ pub fn settings_view(store: AppStore) -> impl IntoElement {
                                         SLATE_BORDER,
                                     )),
                             )
-                            .child(render_settings_tabs_control(store, prefs_tabs)),
+                            .child(render_settings_tabs_control(store)),
                     )
                     // Active tab content
-                    .child(render_settings_tab_body(store, ver_for_body, prefs_lang)),
+                    .child(render_settings_tab_body(store, ver_for_body)),
             ),
     )
 }
 
-fn render_language_card(store: AppStore, lang_parts: Option<nsh_ui_nsh::SelectParts>) -> View {
+fn render_language_card(store: AppStore) -> View {
+    let lang_parts =
+        nsh_ui_nsh::use_part::<nsh_ui_nsh::SelectParts>(crate::agent_bridge::ids::PREFS_LANGUAGE);
     section_block(
         move || {
             store

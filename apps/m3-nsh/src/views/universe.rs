@@ -513,6 +513,9 @@ fn render_universe_filter_strip(store: AppStore) -> View {
 
 fn preset_chip(store: AppStore, preset: UniversePreset) -> View {
     let active = move || store.universe_state.with(|s| s.preset == preset);
+    let preset_parts = nsh_ui_nsh::use_part::<nsh_ui_nsh::SelectParts>(
+        crate::agent_bridge::ids::WORKSPACE_UNIVERSE_PRESET,
+    );
     view()
         .px(px(10.0))
         .py(px(4.0))
@@ -534,7 +537,13 @@ fn preset_chip(store: AppStore, preset: UniversePreset) -> View {
             }
         })
         .hover(|s| s.bg(rgb(BG_HOVER)))
-        .on_press(move || store.apply_universe_preset(preset))
+        .on_press(move || {
+            if let Some(ref p) = preset_parts {
+                let _ = p.select(nsh_ui_nsh::AgentChoice::to_wire(&preset));
+            } else {
+                store.apply_universe_preset(preset);
+            }
+        })
         .child(
             text(move || preset.label_for(store.lang.get()).to_owned())
                 .font_family(FONT_UI)
@@ -615,6 +624,53 @@ fn reactive_mode_tab(store: AppStore, mode: UniverseSearchMode, accent: (u32, u3
 }
 
 fn render_universe_search_box(store: AppStore) -> View {
+    let input_parts = nsh_ui_nsh::use_part::<nsh_ui_nsh::InputParts>(
+        crate::agent_bridge::ids::WORKSPACE_UNIVERSE_QUERY,
+    );
+    let clear_parts = input_parts.clone();
+    let input_node = styled_input(
+        move || store.universe_state.with(|s| s.query.clone()),
+        move || {
+            let l = store.lang.get();
+            match store.universe_state.with(|s| s.search_mode) {
+                UniverseSearchMode::Keyword => l
+                    .t(
+                        "搜索 Ticker / 公司名 / SIC…",
+                        "Search ticker / company / SIC…",
+                    )
+                    .to_owned(),
+                UniverseSearchMode::Similar => l
+                    .t(
+                        "输入业务描述或 Ticker 找相似…",
+                        "Describe business or ticker…",
+                    )
+                    .to_owned(),
+            }
+        },
+        true,
+    )
+    .flex_1()
+    .min_w(px(0.0))
+    .border_none()
+    .bg(rgba(0x00000000))
+    .px(px(2.0))
+    .py(px(2.0))
+    .text_size(px(TEXT_XS))
+    .on_change(move |val: &str| {
+        let changed = store.universe_state.with_untracked(|s| s.query != val);
+        if changed {
+            store.set_universe_query(val.to_owned());
+        }
+    })
+    .on_submit(move |val: &str| {
+        store.set_universe_query(val.to_owned());
+    });
+    let input_node = if let Some(ref ip) = input_parts {
+        ip.bind_input(input_node)
+    } else {
+        input_node
+    };
+
     view()
         .w(px(270.0))
         .rounded_sm()
@@ -634,45 +690,7 @@ fn render_universe_search_box(store: AppStore) -> View {
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .child(
-            styled_input(
-                move || store.universe_state.with(|s| s.query.clone()),
-                move || {
-                    let l = store.lang.get();
-                    match store.universe_state.with(|s| s.search_mode) {
-                        UniverseSearchMode::Keyword => l
-                            .t(
-                                "搜索 Ticker / 公司名 / SIC…",
-                                "Search ticker / company / SIC…",
-                            )
-                            .to_owned(),
-                        UniverseSearchMode::Similar => l
-                            .t(
-                                "输入业务描述或 Ticker 找相似…",
-                                "Describe business or ticker…",
-                            )
-                            .to_owned(),
-                    }
-                },
-                true,
-            )
-            .flex_1()
-            .min_w(px(0.0))
-            .border_none()
-            .bg(rgba(0x00000000))
-            .px(px(2.0))
-            .py(px(2.0))
-            .text_size(px(TEXT_XS))
-            .on_change(move |val: &str| {
-                let changed = store.universe_state.with_untracked(|s| s.query != val);
-                if changed {
-                    store.set_universe_query(val.to_owned());
-                }
-            })
-            .on_submit(move |val: &str| {
-                store.set_universe_query(val.to_owned());
-            }),
-        )
+        .child(input_node)
         .child(when(
             move || store.universe_search_running.get(),
             move || {
@@ -713,16 +731,67 @@ fn render_universe_search_box(store: AppStore) -> View {
         .child(when(
             move || store.universe_state.with(|s| !s.query.is_empty()),
             move || {
-                view()
+                let clear_btn = view()
                     .px(px(4.0))
                     .py(px(1.0))
                     .rounded_xs()
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(BG_HOVER)))
-                    .on_press(move || store.set_universe_query(String::new()))
-                    .child(icon(ICON_CLOSE, 11.0).text_color(rgb(INK_MUTED)))
+                    .child(icon(ICON_CLOSE, 11.0).text_color(rgb(INK_MUTED)));
+                if let Some(ref ip) = clear_parts {
+                    ip.bind_clear_button(clear_btn, "Clear Universe Search")
+                } else {
+                    clear_btn.on_press(move || store.set_universe_query(String::new()))
+                }
             },
         ))
+}
+
+/// Registers `Workspace` universe controls (`Universe Radar Search` and
+/// `Universe Screening Preset`) as headless Parts on the active owner.
+pub fn register_universe_controls(store: AppStore) {
+    use nsh_ui_nsh::{
+        AgentChoice, AgentScope, InputPartsConfig, SelectPartsConfig, use_input_parts,
+        use_select_parts, with_agent_scope,
+    };
+
+    with_agent_scope(AgentScope::section("Workspace"), move || {
+        let _ = use_input_parts(
+            InputPartsConfig::search(
+                crate::agent_bridge::ids::WORKSPACE_UNIVERSE_QUERY,
+                "Universe Radar Search",
+                move || {
+                    untracked(|| store.universe_state.try_get())
+                        .map(|s| s.query)
+                        .unwrap_or_default()
+                },
+                move |next_q| {
+                    store.set_universe_query(next_q.to_owned());
+                    Ok(())
+                },
+            )
+            .component("input"),
+        );
+
+        let _ = use_select_parts(SelectPartsConfig::new(
+            crate::agent_bridge::ids::WORKSPACE_UNIVERSE_PRESET,
+            "Universe Screening Preset",
+            UniversePreset::agent_items(),
+            move || {
+                Some(
+                    untracked(|| store.universe_state.try_get())
+                        .map(|s| s.preset.to_wire().to_owned())
+                        .unwrap_or_else(|| "all-quality".to_owned()),
+                )
+            },
+            move |raw| {
+                let preset = UniversePreset::from_wire(raw)
+                    .ok_or_else(|| format!("unknown universe preset `{raw}`"))?;
+                store.apply_universe_preset(preset);
+                Ok(())
+            },
+        ));
+    });
 }
 
 // ── Compact ROIC × Strict FCF Yield Scatter Slot (Wave 4 Interactive Canvas) ─
