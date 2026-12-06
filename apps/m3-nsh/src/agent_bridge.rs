@@ -1,4 +1,4 @@
-//! Thin `nsh-agent/0.3` coordinator for Project M3 (`apps/m3-nsh`), powered by `nsh-ui-sdk v0.8.0`.
+//! Thin `nsh-agent/0.3` coordinator for Project M3 (`apps/m3-nsh`), powered by `nsh-ui-sdk v0.9.0`.
 //!
 //! All 22 semantic controls live in their owning view modules via `use_*_parts`,
 //! `use_part`, and `use_revealed_scope_unit`, leaving this file as a pure
