@@ -83,23 +83,44 @@ SIGNED="false"
 NOTARIZED="false"
 NOTARY_STATUS="none"
 
+codesign_with_retry() {
+  local target="$1"
+  shift
+  local attempt=1
+  while true; do
+    local err_file
+    err_file="$(mktemp)"
+    if codesign "$@" "$target" 2>"$err_file"; then
+      rm -f "$err_file"
+      return 0
+    fi
+    if [ "$attempt" -ge 3 ] || ! grep -qi "timestamp" "$err_file"; then
+      cat "$err_file" >&2
+      rm -f "$err_file"
+      return 1
+    fi
+    echo "codesign timestamp failed for $target, retry $attempt" >&2
+    rm -f "$err_file"
+    attempt=$((attempt + 1))
+    sleep $((attempt * 2))
+  done
+}
+
 if [ -n "${M3_SIGN_IDENTITY:-}" ]; then
-  echo "Signing M3.app with Developer ID identity: $M3_SIGN_IDENTITY"
-  sign_cmd=(
-    codesign --force --deep --options runtime --timestamp
-    --sign "$M3_SIGN_IDENTITY"
-  )
+  echo "Signing M3.app inside-out with Developer ID identity: $M3_SIGN_IDENTITY"
+  sign_args=(--force --options runtime --timestamp --sign "$M3_SIGN_IDENTITY")
   if [ -n "${M3_SIGN_KEYCHAIN:-}" ]; then
-    sign_cmd+=(--keychain "$M3_SIGN_KEYCHAIN")
+    sign_args+=(--keychain "$M3_SIGN_KEYCHAIN")
   fi
-  "${sign_cmd[@]}" "$BUNDLE_DIR"
+  codesign_with_retry "$CONTENTS_DIR/MacOS/m3-desktop" "${sign_args[@]}"
+  codesign_with_retry "$BUNDLE_DIR" "${sign_args[@]}"
   codesign --verify --deep --strict --verbose=2 "$BUNDLE_DIR"
   SIGNED="true"
 
   if [ -n "${M3_NOTARY_KEY:-}" ] && [ -n "${M3_NOTARY_KEY_ID:-}" ] && [ -n "${M3_NOTARY_ISSUER:-}" ]; then
     NOTARY_ZIP="$STAGE_ROOT/M3-notary.zip"
     NOTARY_JSON="${M3_NOTARY_JSON_OUT:-$M3_RELEASE_OUT_DIR/notary-${M3_TARGET}.json}"
-    ditto -c -k --keepParent "$BUNDLE_DIR" "$NOTARY_ZIP"
+    ditto -c -k --sequesterRsrc --keepParent "$BUNDLE_DIR" "$NOTARY_ZIP"
     xcrun notarytool submit "$NOTARY_ZIP" \
       --key "$M3_NOTARY_KEY" \
       --key-id "$M3_NOTARY_KEY_ID" \
@@ -131,7 +152,8 @@ else
     exit 1
   fi
   echo "Applying ad-hoc signature to M3.app (Apple Developer ID secrets not configured)"
-  codesign --force --deep --sign - "$BUNDLE_DIR"
+  codesign --force --sign - "$CONTENTS_DIR/MacOS/m3-desktop"
+  codesign --force --sign - "$BUNDLE_DIR"
   codesign --verify --deep --strict "$BUNDLE_DIR"
 fi
 
