@@ -1,6 +1,6 @@
 [package]
 name = "m3-cli"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 license = "Apache-2.0"
 description = "Agent-native schema-v1 JSON CLI and MCP server for M3"
