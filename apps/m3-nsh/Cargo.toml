@@ -1,6 +1,6 @@
 [package]
 name = "m3-nsh"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 license = "Apache-2.0"
 description = "Native macOS desktop workbench for M3 built on Longbridge NSH"
