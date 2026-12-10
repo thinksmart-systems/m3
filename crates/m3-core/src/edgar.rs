@@ -324,14 +324,7 @@ pub(crate) fn ensure_v1_tickers_cache_with_url(
         .context("read SEC company_tickers body")?
         .to_vec();
     validate_company_tickers_v1_json(&raw)?;
-    if let Some(parent) = cache_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = store::atomic_temp_path(cache_path);
-    if let Err(err) = fs::write(&tmp, &raw).and_then(|_| fs::rename(&tmp, cache_path)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.into());
-    }
+    store::write_atomic(cache_path, &raw)?;
     Ok(raw)
 }
 
@@ -469,18 +462,11 @@ pub(crate) fn fetch_and_extract_from_url(
         .to_vec();
     let summary = parse_companyfacts_bytes(&raw_bytes, ticker, norm_cik, url, fetched_at_ms)?;
 
-    if let Some(parent) = raw_cache_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = store::atomic_temp_path(raw_cache_path);
-    if let Err(err) = fs::write(&tmp, &raw_bytes).and_then(|_| fs::rename(&tmp, raw_cache_path)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.into());
-    }
-
+    store::write_atomic(raw_cache_path, &raw_bytes)?;
     Ok(summary)
 }
 
+#[tracing::instrument(skip(client, raw_cache_path), fields(ticker = %ticker, cik = %cik))]
 pub fn fetch_and_extract(
     client: &Client,
     ticker: &str,

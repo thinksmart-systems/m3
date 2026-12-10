@@ -2252,17 +2252,12 @@ fn try_promote_preserved_from_local_file(
     };
     let dest = preserved_raw_issuer_path(paths, cik, &actual_sha);
     if src_path != dest {
-        fs::create_dir_all(paths.lake_preserved_raw_sec_dir())?;
-        let tmp = store::atomic_temp_path(&dest);
-        if let Err(err) = fs::write(&tmp, &bytes).and_then(|_| fs::rename(&tmp, &dest)) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err).with_context(|| {
-                format!(
-                    "stage preserved raw SEC bytes for CIK {cik} at {}",
-                    dest.display()
-                )
-            });
-        }
+        store::write_atomic(&dest, &bytes).with_context(|| {
+            format!(
+                "stage preserved raw SEC bytes for CIK {cik} at {}",
+                dest.display()
+            )
+        })?;
     }
     Ok(true)
 }
@@ -2410,16 +2405,12 @@ fn stage_preserved_raw_issuer_bytes(
             continue;
         };
         let dest = preserved_raw_issuer_path(paths, &cik, &actual_sha);
-        let tmp = store::atomic_temp_path(&dest);
-        if let Err(err) = fs::write(&tmp, &bytes).and_then(|_| fs::rename(&tmp, &dest)) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err).with_context(|| {
-                format!(
-                    "persist preserved raw SEC bytes for CIK {cik} at {}",
-                    dest.display()
-                )
-            });
-        }
+        store::write_atomic(&dest, &bytes).with_context(|| {
+            format!(
+                "persist preserved raw SEC bytes for CIK {cik} at {}",
+                dest.display()
+            )
+        })?;
         if remaining.is_empty() {
             missing_on_disk.remove(&cik);
         } else {

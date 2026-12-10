@@ -4,7 +4,11 @@ members = [
     "crates/m3-cli",
     "apps/m3-nsh",
 ]
+exclude = ["fuzz"]
 resolver = "3"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.lints.clippy]
 unwrap_used = "deny"

@@ -247,11 +247,7 @@ pub fn write_industry_primer_preserving_human_notes(
         }
     }
 
-    let tmp = store::atomic_temp_path(&path);
-    if let Err(err) = fs::write(&tmp, out.as_bytes()).and_then(|_| fs::rename(&tmp, &path)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.into());
-    }
+    store::write_atomic(&path, out.as_bytes())?;
     Ok(path)
 }
 
@@ -633,13 +629,7 @@ pub fn save_human_notes(
             rebuilt.push_str(&profile.human_notes);
             rebuilt.push('\n');
         }
-        let tmp = store::atomic_temp_path(&primer_path);
-        if fs::write(&tmp, rebuilt.as_bytes())
-            .and_then(|_| fs::rename(&tmp, &primer_path))
-            .is_err()
-        {
-            let _ = fs::remove_file(&tmp);
-        }
+        let _ = store::write_atomic(&primer_path, rebuilt.as_bytes());
     }
 
     Ok(profile)

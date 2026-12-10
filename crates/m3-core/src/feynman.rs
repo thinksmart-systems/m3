@@ -699,11 +699,8 @@ pub fn append_defense_summary(
         combined.push('\n');
     }
 
-    let tmp = store::atomic_temp_path(&path);
-    if let Err(err) = fs::write(&tmp, combined.as_bytes()).and_then(|_| fs::rename(&tmp, &path)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("写入费曼归档失败 {}", path.display()));
-    }
+    store::write_atomic(&path, combined.as_bytes())
+        .with_context(|| format!("写入费曼归档失败 {}", path.display()))?;
     Ok(path)
 }
 

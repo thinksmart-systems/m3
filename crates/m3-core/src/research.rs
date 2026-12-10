@@ -1397,18 +1397,8 @@ fn extract_human_notes_footer(markdown: &str) -> Option<&str> {
 }
 
 fn write_text_atomic(dest: &std::path::Path, content: &str) -> Result<()> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create memo dir {}", parent.display()))?;
-    }
-    let tmp = store::atomic_temp_path(dest);
-    fs::write(&tmp, content.as_bytes())
-        .with_context(|| format!("failed to write temp memo {}", tmp.display()))?;
-    if let Err(err) = fs::rename(&tmp, dest) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("failed to commit memo {}", dest.display()));
-    }
-    Ok(())
+    store::write_atomic(dest, content.as_bytes())
+        .with_context(|| format!("failed to commit memo {}", dest.display()))
 }
 
 #[cfg(test)]

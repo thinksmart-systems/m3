@@ -121,6 +121,7 @@ pub fn alan_session_path(paths: &WorkspacePaths, scope: &AlanScope) -> PathBuf {
 
 /// Loads a persisted Alan session for `scope`, returning an empty session if
 /// the file is missing or corrupt.
+#[tracing::instrument(skip(paths, scope), fields(scope = %scope.scope_key()))]
 pub fn load_alan_session(paths: &WorkspacePaths, scope: &AlanScope) -> PersistedAlanSession {
     let norm = scope.normalized();
     let path = alan_session_path(paths, &norm);

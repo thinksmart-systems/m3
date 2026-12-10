@@ -9,6 +9,7 @@ pub mod alan_interrogator;
 pub mod alan_session;
 pub mod app_config;
 pub mod app_control;
+pub(crate) mod atomic_io;
 pub mod budget;
 pub mod calculator;
 pub mod edgar;
@@ -17,6 +18,8 @@ pub mod feynman;
 pub mod i18n;
 pub mod industry;
 pub mod industry_research;
+#[cfg(kani)]
+mod kani_proofs;
 pub mod lake;
 pub mod lake_l1;
 pub mod lake_l2;

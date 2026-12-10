@@ -43,10 +43,24 @@ deny:
 unused-deps:
     cargo machete
 
-# Type-check all workspace targets and run governance self-tests
+# Type-check all workspace targets, run governance self-tests, and verify XBRL Decimal math
 check:
     cargo check --workspace --locked --all-targets
     ./scripts/test-governance-scripts.sh
+    python3 scripts/verify-xbrl-decimal.py
+
+# Check Quint formal specifications under formal/ (requires quint CLI)
+formal-check:
+    @if command -v quint >/dev/null 2>&1; then \
+        echo "Typechecking and simulating Quint models..."; \
+        quint typecheck formal/risk_engine.qnt; \
+        quint run --max-steps=50 --max-samples=200 --invariant=safety_invariant formal/risk_engine.qnt; \
+        quint typecheck formal/backtest_pit.qnt; \
+        quint run --max-steps=50 --max-samples=200 --invariant=safety_invariant formal/backtest_pit.qnt; \
+    else \
+        echo "quint not installed; skipping formal model checks."; \
+        echo "Install Quint with: npm install -g @informalsystems/quint"; \
+    fi
 
 # Canonical non-mutating quality gate
 quality: fmt-check lint source-size arch governance-test

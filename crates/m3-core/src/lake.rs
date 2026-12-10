@@ -868,6 +868,7 @@ pub(crate) const UNIVERSE_SELECT_COLS: &str = "
 ";
 
 impl LakeDb {
+    #[tracing::instrument(skip(paths))]
     pub fn open(paths: &WorkspacePaths) -> Result<Self> {
         let db_path = paths.lake_db_path();
         if let Ok(meta) = std::fs::symlink_metadata(&db_path)
@@ -1485,6 +1486,7 @@ impl LakeDb {
         Ok(out)
     }
 
+    #[tracing::instrument(skip(self), fields(ticker = %ticker, limit))]
     pub fn query_peers(&self, ticker: &str, limit: usize) -> Result<PeerComparison> {
         let upper = ticker.trim().to_ascii_uppercase();
         ensure!(!upper.is_empty(), "ticker must not be empty");
@@ -2474,12 +2476,8 @@ impl LakeDb {
         }
 
         let manifest_dest = dir.join("manifest.json");
-        let manifest_tmp = store::atomic_temp_path(&manifest_dest);
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
-        if let Err(err) = fs::write(&manifest_tmp, manifest_bytes)
-            .and_then(|_| fs::rename(&manifest_tmp, &manifest_dest))
-        {
-            let _ = fs::remove_file(&manifest_tmp);
+        if let Err(err) = store::write_atomic(&manifest_dest, &manifest_bytes) {
             let _ = fs::remove_dir_all(&gen_dir);
             return Err(err)
                 .with_context(|| format!("atomically update {}", manifest_dest.display()));
