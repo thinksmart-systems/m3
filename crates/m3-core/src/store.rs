@@ -86,17 +86,11 @@ pub fn resolve_repo_root_with_paths(m3_paths: &crate::app_config::M3Paths) -> Re
     crate::app_config::ensure_initialized_workspace(&default_ws)
 }
 
+pub use crate::atomic_io::write_atomic;
+
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = atomic_temp_path(path);
     let bytes = serde_json::to_vec_pretty(value)?;
-    if let Err(err) = fs::write(&tmp, bytes).and_then(|_| fs::rename(&tmp, path)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.into());
-    }
-    Ok(())
+    write_atomic(path, &bytes)
 }
 
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
@@ -365,7 +359,12 @@ pub fn load_journal(paths: &WorkspacePaths) -> Result<DecisionJournal> {
 }
 
 pub fn save_journal(paths: &WorkspacePaths, journal: &DecisionJournal) -> Result<()> {
-    write_json_atomic(&paths.journal_path(), journal)
+    let path = paths.journal_path();
+    if path.exists() {
+        let existing: DecisionJournal = read_json(&path)?;
+        crate::atomic_io::verify_journal_append_only(&existing, journal)?;
+    }
+    write_json_atomic(&path, journal)
 }
 
 pub fn load_dossier(paths: &WorkspacePaths, ticker: &str) -> Result<Option<Dossier>> {
@@ -1603,6 +1602,7 @@ fn sync_v1_sec_company_with_urls(
     Ok(())
 }
 
+#[tracing::instrument(skip(paths), fields(filter_ticker, prices_only))]
 pub fn sync_all(
     paths: &WorkspacePaths,
     filter_ticker: Option<&str>,

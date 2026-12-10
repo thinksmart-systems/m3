@@ -1,0 +1,11 @@
+---
+source: crates/m3-core/tests/golden_munger_report.rs
+expression: result
+---
+{
+  "fair_value": "417.84",
+  "distance_to_strike_pct": "86.67432510051694428489373923",
+  "strict_fcf_yield_pct": "2.23205128205128205128205128",
+  "implied_growth_for_target_pct": "7.76794871794871794871794872",
+  "expected_total_return_pct": "10.23205128205128205128205128"
+}

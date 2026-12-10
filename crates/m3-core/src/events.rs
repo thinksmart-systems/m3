@@ -1289,16 +1289,7 @@ fn index_candidate_filings_text(
                     continue;
                 }
             };
-            if let Some(parent) = cache_path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let tmp = store::atomic_temp_path(&cache_path);
-            if fs::write(&tmp, &bytes)
-                .and_then(|_| fs::rename(&tmp, &cache_path))
-                .is_err()
-            {
-                let _ = fs::remove_file(&tmp);
-            }
+            let _ = store::write_atomic(&cache_path, &bytes);
             String::from_utf8_lossy(&bytes).into_owned()
         };
 
@@ -1474,16 +1465,7 @@ pub fn fetch_company_10k_profile(
             "SEC 10-K document HTTP {status} for {upper_ticker}"
         );
         let bytes = read_bounded_reader(resp, MAX_PRIMARY_DOC_BYTES)?;
-        if let Some(parent) = cache_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let tmp = store::atomic_temp_path(&cache_path);
-        if fs::write(&tmp, &bytes)
-            .and_then(|_| fs::rename(&tmp, &cache_path))
-            .is_err()
-        {
-            let _ = fs::remove_file(&tmp);
-        }
+        let _ = store::write_atomic(&cache_path, &bytes);
         String::from_utf8_lossy(&bytes).into_owned()
     };
 

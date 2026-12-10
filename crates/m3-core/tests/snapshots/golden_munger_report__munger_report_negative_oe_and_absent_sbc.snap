@@ -1,0 +1,109 @@
+---
+source: crates/m3-core/tests/golden_munger_report.rs
+expression: report
+---
+{
+  "schema_version": 1,
+  "computed_at_ms": 1740000000000,
+  "ticker": "WARN",
+  "name": "Warning Edge Corp",
+  "bucket": "watch",
+  "source": "sec_edgar",
+  "cik": "0000000099",
+  "currency": "USD",
+  "circle": "Edge Case",
+  "too_hard_reason": null,
+  "assumptions": {
+    "multiple_low": "15",
+    "multiple_high": "20",
+    "target_return_pct": "10",
+    "expected_growth_pct": "5",
+    "strike_price_override": null
+  },
+  "price": {
+    "schema_version": 1,
+    "symbol": "WARN",
+    "price": "25",
+    "previous_close": null,
+    "currency": "USD",
+    "exchange": "NMS",
+    "market_time_ms": 1740000000000,
+    "fetched_at_ms": 1740000000000,
+    "source_url": "https://example.invalid/yahoo/WARN"
+  },
+  "raw_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "latest_filing_end": "2025-12-31",
+  "annual_rows": [
+    {
+      "label": "FY2025",
+      "period_end": "2025-12-31",
+      "revenue": "1000000000",
+      "gross_profit": "400000000",
+      "gross_margin_pct": "40",
+      "ebit": "-50000000",
+      "nopat": "-39500000",
+      "invested_capital": "-100000000",
+      "roic_pct": null,
+      "roic_note": "net_cash_exceeds_book_capital",
+      "roic_total_capital_pct": "-9.875",
+      "ocf": "20000000",
+      "capex": "80000000",
+      "fcf": "-60000000",
+      "sbc": null,
+      "strict_owner_earnings": null,
+      "sbc_to_ocf_pct": null,
+      "buybacks": "0",
+      "cash_and_st": "500000000",
+      "total_debt": "100000000",
+      "net_debt": "-400000000",
+      "equity": "300000000",
+      "diluted_shares": "100000000"
+    }
+  ],
+  "ttm_row": null,
+  "latest_ytd": null,
+  "roic_5y_avg_pct": null,
+  "roic_5y_stddev_pct": null,
+  "gross_margin_5y_avg_pct": null,
+  "gross_margin_5y_stddev_pct": null,
+  "share_change_3y_pct": null,
+  "share_change_5y_pct": null,
+  "net_debt": "-400000000",
+  "net_debt_to_owner_earnings": null,
+  "fy_valuation": {
+    "basis_label": "FY",
+    "period_end": "2025-12-31",
+    "strict_owner_earnings": null,
+    "shares_basis": "100000000",
+    "owner_earnings_per_share": null,
+    "market_cap": "2500000000",
+    "enterprise_value": "2100000000",
+    "strict_fcf_yield_mcap_pct": null,
+    "strict_fcf_yield_ev_pct": null,
+    "fair_value_low": null,
+    "fair_value_high": null,
+    "strike_price": null,
+    "distance_to_strike_pct": null,
+    "implied_growth_for_target_pct": null,
+    "expected_total_return_pct": null
+  },
+  "ttm_valuation": null,
+  "warnings": [
+    {
+      "code": "DATA_UNAVAILABLE",
+      "severity": "info",
+      "title": "部分 XBRL 科目缺失",
+      "detail": "最新财报未提取到 SBC 标签，相关比率按不可用处理"
+    }
+  ],
+  "status": "wait",
+  "provenance_summary": [
+    {
+      "field": "sbc",
+      "source_tag": "absent",
+      "filed": null,
+      "period_end": "2025-12-31",
+      "note": "sbc_not_reported"
+    }
+  ]
+}

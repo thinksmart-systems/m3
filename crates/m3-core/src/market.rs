@@ -209,13 +209,8 @@ pub(crate) fn persist_price_snapshot_if_newer_status(
         }
     }
 
-    let tmp = store::atomic_temp_path(cache_path);
     let payload = serde_json::to_vec_pretty(snapshot)?;
-    if let Err(err) = fs::write(&tmp, payload).and_then(|_| fs::rename(&tmp, cache_path)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.into());
-    }
-
+    store::write_atomic(cache_path, &payload)?;
     Ok((snapshot.clone(), true))
 }
 
@@ -315,6 +310,7 @@ pub fn parse_yahoo_chart_bytes(
     })
 }
 
+#[tracing::instrument(skip(client, cache_path), fields(symbol = %symbol, interval = %interval, range = %range))]
 pub fn fetch_price_history(
     client: &Client,
     symbol: &str,
@@ -342,16 +338,8 @@ pub fn fetch_price_history(
 
     let snapshot = parse_yahoo_history_bytes(&bytes, symbol, interval, range, &url, fetched_at_ms)?;
 
-    if let Some(parent) = cache_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = store::atomic_temp_path(cache_path);
     let payload = serde_json::to_vec_pretty(&snapshot)?;
-    if let Err(err) = fs::write(&tmp, payload).and_then(|_| fs::rename(&tmp, cache_path)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.into());
-    }
-
+    store::write_atomic(cache_path, &payload)?;
     Ok(snapshot)
 }
 

@@ -3590,6 +3590,7 @@ fn build_portfolio_context_preamble(paths: &WorkspacePaths, lang: UiLang) -> Str
 }
 
 /// Builds and boots Project-M3's isolated Alan V2 instance.
+#[tracing::instrument(skip(paths, fs, llm))]
 pub async fn boot_m3_embedded(
     paths: WorkspacePaths,
     fs: Arc<M3WorkbenchFs>,
@@ -4165,6 +4166,7 @@ pub fn ask_scoped_blocking_with_llm(
     let started = Instant::now();
     let norm_scope = scope.normalized();
     let scope_key = norm_scope.scope_key();
+    let _span = tracing::info_span!("alan_ask_scoped", scope = %scope_key).entered();
     let default_ticker = match &norm_scope {
         AlanScope::Company(t) => t.as_str(),
         _ => "",
@@ -4179,10 +4181,8 @@ pub fn ask_scoped_blocking_with_llm(
     let session_path = alan_session::alan_session_path(paths, &norm_scope);
     let full_prompt =
         compose_scoped_prompt_with_history(paths, &norm_scope, lang, &session.messages, trimmed_q);
-
     let handle = M3InterrogatorHandle::start_with_llm(paths.clone(), llm);
     handle.submit_prompt(trimmed_q, full_prompt);
-
     let mut active_submission_id: Option<String> = None;
     let mut raw_prose = String::new();
     let mut turing_tape: Vec<TuringTapeEntry> = Vec::new();

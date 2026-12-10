@@ -43,10 +43,11 @@ deny:
 unused-deps:
     cargo machete
 
-# Type-check all workspace targets and run governance self-tests
+# Type-check all workspace targets, run governance self-tests, and verify XBRL Decimal math
 check:
     cargo check --workspace --locked --all-targets
     ./scripts/test-governance-scripts.sh
+    python3 scripts/verify-xbrl-decimal.py
 
 # Canonical non-mutating quality gate
 quality: fmt-check lint source-size arch governance-test

@@ -16,12 +16,12 @@ crates/m3-cli/src/mcp.rs 3616
 crates/m3-core/src/alan_connection.rs 1722
 crates/m3-core/src/alan_interrogator.rs 6260
 crates/m3-core/src/calculator.rs 1939
-crates/m3-core/src/edgar.rs 6583
-crates/m3-core/src/events.rs 3499
-crates/m3-core/src/lake.rs 10293
+crates/m3-core/src/edgar.rs 6569
+crates/m3-core/src/events.rs 3481
+crates/m3-core/src/lake.rs 10291
 crates/m3-core/src/lake_l1.rs 2140
 crates/m3-core/src/latent.rs 1719
 crates/m3-core/src/proactive.rs 2386
-crates/m3-core/src/research.rs 2195
+crates/m3-core/src/research.rs 2185
 crates/m3-core/src/store.rs 4238
-crates/m3-core/src/universe.rs 7612
+crates/m3-core/src/universe.rs 7603
