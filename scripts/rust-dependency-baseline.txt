@@ -1,0 +1,4 @@
+# Exact normal M3 workspace-crate dependencies. Keep packages and dependencies sorted.
+m3-cli|m3-core
+m3-core|
+m3-nsh|m3-cli m3-core

@@ -38,47 +38,46 @@ jobs:
           cache-bin: false
           workspaces: "."
 
-      - name: Check formatting and Clippy
+      - name: Check formatting and Clippy (AST-enforced zero production unwrap/expect/panic)
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --locked --all-targets -- -D warnings
 
-      - name: Enforce zero production unwrap/expect
+      - name: Run governance ratchets and self-tests
         run: |
-          python3 - <<'PY'
-          import pathlib, re, sys
-
-          prod_files = []
-          for root in [
-              *sorted(pathlib.Path("crates").glob("*/src")),
-              *sorted(pathlib.Path("apps").glob("*/src")),
-          ]:
-              for p in sorted(root.rglob("*.rs")):
-                  if p.name == "tests.rs":
-                      continue
-                  prod_files.append(p)
-
-          hits = []
-          for p in prod_files:
-              text = p.read_text(encoding="utf-8")
-              # Strip inline #[cfg(test)] mod tests { ... } tail if present.
-              idx = text.find("#[cfg(test)]")
-              head = text if idx == -1 else text[:idx]
-              for lineno, line in enumerate(head.splitlines(), 1):
-                  if re.search(r"\.(unwrap|expect)\s*\(", line):
-                      hits.append(f"{p}:{lineno}: {line.strip()}")
-
-          if hits:
-              print("\n".join(hits), file=sys.stderr)
-              sys.exit(1)
-          print(f"Verified 0 production unwrap/expect calls across {len(prod_files)} files")
-          PY
+          ./scripts/check-rust-source-size.sh
+          ./scripts/check-rust-architecture.sh
+          ./scripts/test-governance-scripts.sh
 
       - name: Run unit tests
         run: cargo test --workspace --locked -j 4
 
       - name: Check release scripts and Python manifest generator
         run: |
-          bash -n scripts/assemble-macos-release.sh scripts/install.sh scripts/release.sh apps/m3-nsh/build.sh apps/m3-nsh/m3
+          bash -n scripts/assemble-macos-release.sh scripts/install.sh scripts/release.sh scripts/check-rust-source-size.sh scripts/check-rust-architecture.sh scripts/test-governance-scripts.sh apps/m3-nsh/build.sh apps/m3-nsh/m3
           /usr/bin/plutil -lint apps/m3-nsh/Info.plist
           python3 scripts/generate-release-manifest.py --help >/dev/null
+
+  core-cli-linux:
+    name: Core & CLI Portability (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: "."
+
+      - name: Check m3-core and m3-cli without macOS/UI dependencies
+        run: cargo check -p m3-core -p m3-cli --locked
+
+      - name: Test m3-core and m3-cli on Linux
+        run: cargo test -p m3-core -p m3-cli --locked -j 4
