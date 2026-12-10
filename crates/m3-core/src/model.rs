@@ -1,3 +1,5 @@
+#![deny(clippy::float_arithmetic)]
+
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 

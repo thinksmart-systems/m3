@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 1. Block direct commits to main unless explicitly overridden.
+branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+if [[ "$branch" == "main" && "${ALLOW_MAIN_COMMIT:-0}" != "1" ]]; then
+  echo "error: direct commits to 'main' are blocked. Use a feature branch or set ALLOW_MAIN_COMMIT=1 to override." >&2
+  exit 1
+fi
+
+# 2. Fast staged rustfmt check for modified/added Rust files.
+staged_rs=()
+while IFS= read -r -d '' file; do
+  staged_rs+=("$file")
+done < <(git diff --cached --name-only --diff-filter=ACM -z -- '*.rs')
+
+if (( ${#staged_rs[@]} > 0 )); then
+  if ! rustfmt --edition 2024 --check "${staged_rs[@]}"; then
+    echo "error: staged Rust files are not formatted. Run 'just fmt' and re-stage." >&2
+    exit 1
+  fi
+fi
+
+# 3. Enforce Rust source-file size ratchet (<= 1,500 lines for new files).
+./scripts/check-rust-source-size.sh
+
+# 4. Enforce workspace crate-DAG ratchet and Staged Safety Gate.
+./scripts/check-rust-architecture.sh

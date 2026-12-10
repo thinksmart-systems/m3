@@ -25,7 +25,6 @@ use anyhow::{Context, Result};
 use chrono::{Datelike, NaiveDate, TimeZone, Utc};
 use duckdb::{Connection, OptionalExt, ToSql, params, params_from_iter};
 use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 
 use crate::alan_connection;
@@ -56,7 +55,7 @@ CREATE TABLE IF NOT EXISTS signal_triage (
     fallback_no_metrics_warning BOOLEAN NOT NULL,
     model_used TEXT NOT NULL,
     tokens_used UBIGINT NOT NULL,
-    cost_usd DOUBLE NOT NULL,
+    cost_usd DECIMAL(18, 6) NOT NULL,
     created_at_ms UBIGINT NOT NULL
 );
 
@@ -69,7 +68,7 @@ CREATE TABLE IF NOT EXISTS circle_briefings (
     headline TEXT NOT NULL,
     executive_summary TEXT,
     summary_tokens_used UBIGINT NOT NULL,
-    summary_cost_usd DOUBLE NOT NULL,
+    summary_cost_usd DECIMAL(18, 6) NOT NULL,
     payload_json TEXT NOT NULL
 );
 ";
@@ -272,6 +271,36 @@ pub struct CircleBriefing {
 pub fn ensure_proactive_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(PROACTIVE_SCHEMA_SQL)
         .context("failed to initialize proactive DuckDB tables")?;
+    migrate_legacy_double_cost_column(conn, "signal_triage", "cost_usd")?;
+    migrate_legacy_double_cost_column(conn, "circle_briefings", "summary_cost_usd")?;
+    Ok(())
+}
+
+fn migrate_legacy_double_cost_column(
+    conn: &Connection,
+    table_name: &str,
+    column_name: &str,
+) -> Result<()> {
+    let data_type: Option<String> = conn
+        .query_row(
+            "SELECT data_type
+             FROM information_schema.columns
+             WHERE table_name = ? AND column_name = ?",
+            [table_name, column_name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(dt) = data_type
+        && dt.eq_ignore_ascii_case("DOUBLE")
+    {
+        conn.execute(
+            &format!("ALTER TABLE {table_name} ALTER COLUMN {column_name} TYPE DECIMAL(18, 6)"),
+            [],
+        )
+        .with_context(|| {
+            format!("failed to migrate {table_name}.{column_name} from DOUBLE to DECIMAL(18, 6)")
+        })?;
+    }
     Ok(())
 }
 
@@ -289,18 +318,11 @@ pub fn has_proactive_tables(conn: &Connection) -> Result<bool> {
     Ok(table_exists(conn, "signal_triage")? && table_exists(conn, "circle_briefings")?)
 }
 
-fn decimal_to_f64(value: Decimal) -> f64 {
-    value.to_f64().unwrap_or(0.0)
-}
-
-fn f64_to_decimal(value: f64) -> Decimal {
-    if !value.is_finite() || value <= 0.0 {
+fn normalize_usd_cost(value: Decimal) -> Decimal {
+    if value <= Decimal::ZERO {
         return Decimal::ZERO;
     }
-    Decimal::from_f64_retain(value)
-        .unwrap_or(Decimal::ZERO)
-        .round_dp(6)
-        .normalize()
+    value.round_dp(6).normalize()
 }
 
 /// Inserts or replaces a [`SignalTriageRecord`] into `signal_triage`.
@@ -311,7 +333,7 @@ pub fn upsert_signal_triage(conn: &Connection, record: &SignalTriageRecord) -> R
     let matched_json = serde_json::to_string(&record.matched_metrics)?;
     let suggested_json = serde_json::to_string(&record.suggested_metrics)?;
     let quotes_json = serde_json::to_string(&record.quotes)?;
-    let cost_f64 = decimal_to_f64(record.cost_usd);
+    let cost_usd = normalize_usd_cost(record.cost_usd);
 
     conn.execute(
         "INSERT OR REPLACE INTO signal_triage (
@@ -331,7 +353,7 @@ pub fn upsert_signal_triage(conn: &Connection, record: &SignalTriageRecord) -> R
             record.fallback_no_metrics_warning,
             record.model_used,
             record.tokens_used,
-            cost_f64,
+            cost_usd,
             record.created_at_ms,
         ],
     )
@@ -369,7 +391,8 @@ pub fn list_signal_triages(
     let sql = format!(
         "SELECT signal_id, ticker, verdict, headline, rationale,
                 matched_metrics_json, suggested_metrics_json, quotes_json,
-                fallback_no_metrics_warning, model_used, tokens_used, cost_usd, created_at_ms
+                fallback_no_metrics_warning, model_used, tokens_used,
+                CAST(cost_usd AS DECIMAL(18, 6)), created_at_ms
          FROM signal_triage
          {where_sql}
          ORDER BY created_at_ms DESC, signal_id ASC
@@ -390,7 +413,8 @@ pub fn get_signal_triage(conn: &Connection, signal_id: &str) -> Result<Option<Si
     conn.query_row(
         "SELECT signal_id, ticker, verdict, headline, rationale,
                 matched_metrics_json, suggested_metrics_json, quotes_json,
-                fallback_no_metrics_warning, model_used, tokens_used, cost_usd, created_at_ms
+                fallback_no_metrics_warning, model_used, tokens_used,
+                CAST(cost_usd AS DECIMAL(18, 6)), created_at_ms
          FROM signal_triage
          WHERE signal_id = ?
          LIMIT 1",
@@ -420,11 +444,12 @@ pub fn count_triages_since(conn: &Connection, since_ms: u64) -> Result<usize> {
 /// Sums proactive tokens and USD cost across `signal_triage` and `circle_briefings` since `month_start_ms`.
 pub fn monthly_proactive_usage(conn: &Connection, month_start_ms: u64) -> Result<(u64, Decimal)> {
     let mut total_tokens = 0u64;
-    let mut total_cost_f64 = 0.0f64;
+    let mut total_cost = Decimal::ZERO;
 
     if table_exists(conn, "signal_triage")? {
-        let (tok_sum, usd_sum): (Option<i128>, Option<f64>) = conn.query_row(
-            "SELECT COALESCE(SUM(CAST(tokens_used AS HUGEINT)), 0), COALESCE(SUM(cost_usd), 0.0)
+        let (tok_sum, usd_sum): (Option<i128>, Option<Decimal>) = conn.query_row(
+            "SELECT COALESCE(SUM(CAST(tokens_used AS HUGEINT)), 0),
+                    COALESCE(SUM(CAST(cost_usd AS DECIMAL(18, 6))), CAST(0 AS DECIMAL(18, 6)))
              FROM signal_triage
              WHERE created_at_ms >= ?",
             [month_start_ms],
@@ -435,17 +460,16 @@ pub fn monthly_proactive_usage(conn: &Connection, month_start_ms: u64) -> Result
             .unwrap_or(0);
         total_tokens = total_tokens.saturating_add(tok_u64);
         if let Some(usd) = usd_sum
-            && usd.is_finite()
-            && usd > 0.0
+            && usd > Decimal::ZERO
         {
-            total_cost_f64 += usd;
+            total_cost += usd;
         }
     }
 
     if table_exists(conn, "circle_briefings")? {
-        let (tok_sum, usd_sum): (Option<i128>, Option<f64>) = conn.query_row(
+        let (tok_sum, usd_sum): (Option<i128>, Option<Decimal>) = conn.query_row(
             "SELECT COALESCE(SUM(CAST(summary_tokens_used AS HUGEINT)), 0),
-                    COALESCE(SUM(summary_cost_usd), 0.0)
+                    COALESCE(SUM(CAST(summary_cost_usd AS DECIMAL(18, 6))), CAST(0 AS DECIMAL(18, 6)))
              FROM circle_briefings
              WHERE generated_at_ms >= ?",
             [month_start_ms],
@@ -456,14 +480,13 @@ pub fn monthly_proactive_usage(conn: &Connection, month_start_ms: u64) -> Result
             .unwrap_or(0);
         total_tokens = total_tokens.saturating_add(tok_u64);
         if let Some(usd) = usd_sum
-            && usd.is_finite()
-            && usd > 0.0
+            && usd > Decimal::ZERO
         {
-            total_cost_f64 += usd;
+            total_cost += usd;
         }
     }
 
-    Ok((total_tokens, f64_to_decimal(total_cost_f64)))
+    Ok((total_tokens, normalize_usd_cost(total_cost)))
 }
 
 /// Inserts or replaces a [`CircleBriefing`] into `circle_briefings`.
@@ -472,7 +495,7 @@ pub fn upsert_circle_briefing(conn: &Connection, briefing: &CircleBriefing) -> R
         ensure_proactive_schema(conn)?;
     }
     let payload_json = serde_json::to_string(briefing)?;
-    let cost_f64 = decimal_to_f64(briefing.summary_cost_usd);
+    let summary_cost_usd = normalize_usd_cost(briefing.summary_cost_usd);
 
     conn.execute(
         "INSERT OR REPLACE INTO circle_briefings (
@@ -488,7 +511,7 @@ pub fn upsert_circle_briefing(conn: &Connection, briefing: &CircleBriefing) -> R
             briefing.headline,
             briefing.executive_summary,
             briefing.summary_tokens_used,
-            cost_f64,
+            summary_cost_usd,
             payload_json,
         ],
     )
@@ -516,7 +539,8 @@ pub fn list_circle_briefings(
 
     let sql = format!(
         "SELECT briefing_id, period, period_key, generated_at_ms, is_quiet,
-                headline, executive_summary, summary_tokens_used, summary_cost_usd, payload_json
+                headline, executive_summary, summary_tokens_used,
+                CAST(summary_cost_usd AS DECIMAL(18, 6)), payload_json
          FROM circle_briefings
          {where_sql}
          ORDER BY generated_at_ms DESC, briefing_id DESC
@@ -567,7 +591,7 @@ fn read_signal_triage_row(row: &duckdb::Row<'_>) -> duckdb::Result<SignalTriageR
     let fallback_no_metrics_warning: bool = row.get(8)?;
     let model_used: String = row.get(9)?;
     let tokens_used: u64 = row.get(10)?;
-    let cost_f64: f64 = row.get(11)?;
+    let cost_usd: Decimal = row.get(11)?;
     let created_at_ms: u64 = row.get(12)?;
 
     Ok(SignalTriageRecord {
@@ -582,7 +606,7 @@ fn read_signal_triage_row(row: &duckdb::Row<'_>) -> duckdb::Result<SignalTriageR
         fallback_no_metrics_warning,
         model_used,
         tokens_used,
-        cost_usd: f64_to_decimal(cost_f64),
+        cost_usd: normalize_usd_cost(cost_usd),
         created_at_ms,
     })
 }
@@ -596,7 +620,7 @@ fn read_circle_briefing_row(row: &duckdb::Row<'_>) -> duckdb::Result<CircleBrief
     let headline: String = row.get(5)?;
     let executive_summary: Option<String> = row.get(6)?;
     let summary_tokens_used: u64 = row.get(7)?;
-    let summary_cost_f64: f64 = row.get(8)?;
+    let summary_cost_usd: Decimal = row.get(8)?;
     let payload_json: String = row.get(9)?;
 
     if let Ok(mut parsed) = serde_json::from_str::<CircleBriefing>(&payload_json) {
@@ -608,7 +632,7 @@ fn read_circle_briefing_row(row: &duckdb::Row<'_>) -> duckdb::Result<CircleBrief
         parsed.headline = headline;
         parsed.executive_summary = executive_summary;
         parsed.summary_tokens_used = summary_tokens_used;
-        parsed.summary_cost_usd = f64_to_decimal(summary_cost_f64);
+        parsed.summary_cost_usd = normalize_usd_cost(summary_cost_usd);
         return Ok(parsed);
     }
 
@@ -622,7 +646,7 @@ fn read_circle_briefing_row(row: &duckdb::Row<'_>) -> duckdb::Result<CircleBrief
         headline,
         executive_summary,
         summary_tokens_used,
-        summary_cost_usd: f64_to_decimal(summary_cost_f64),
+        summary_cost_usd: normalize_usd_cost(summary_cost_usd),
         strike_radar: Vec::new(),
         filing_deltas: Vec::new(),
         watchdog_hits: Vec::new(),

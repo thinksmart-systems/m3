@@ -1,3 +1,5 @@
+#![deny(clippy::float_arithmetic)]
+
 use crate::{
     model::{
         AnnualFinancials, FieldProvenance, RawCompanyFactsSummary, TtmFinancials,

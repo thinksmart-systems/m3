@@ -18,3 +18,6 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 m3-core = { path = "../m3-core" }
 rust_decimal = "1"
 serde_json = { version = "1", features = ["raw_value"] }
+
+[lints]
+workspace = true

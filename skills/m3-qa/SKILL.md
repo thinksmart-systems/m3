@@ -20,7 +20,7 @@ Use this playbook to verify a real build of Project M3 end-to-end across `m3` CL
 Build the CLI binary and inspect pre-QA git state:
 
 ```bash
-REPO="/Users/morris/Developer/github.com/Project-M3/Money-Making-Machine"
+REPO="$(git rev-parse --show-toplevel)"
 QA_WS="/tmp/m3-qa-$(date +%s)"
 git -C "$REPO" status --short
 cargo build --manifest-path "$REPO/Cargo.toml" -p m3-cli

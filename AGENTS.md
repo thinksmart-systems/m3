@@ -2,12 +2,12 @@
 
 ## 1. 项目阶段与定位
 
-Project M3 当前处于 **`v0.4.x` 芒格价值研究工作台已交付，迈向 `v0.5 → v1.0` 自主投研与受控程序化交易闭环** 的演进阶段。桌面界面使用 Longbridge NSH `0.7.0`（`apps/m3-nsh`），确定性内核位于 `crates/m3-core`（macOS 主力 + iOS-ready `M3Paths` 抽象，零 UI 框架依赖），命令行入口位于 `crates/m3-cli`（`m3`）。
+Project M3 当前处于 **`v0.6.5` 统一 Alan 芒格价值研究工作台已交付，迈向 `v0.7 → v1.0` 自主投研与受控程序化交易闭环** 的演进阶段。桌面界面使用 Longbridge NSH `0.8.0`（`apps/m3-nsh`），确定性内核位于 `crates/m3-core`（macOS 主力 + iOS-ready `M3Paths` 抽象，零 UI 框架依赖），命令行入口位于 `crates/m3-cli`（`m3`）。
 
 - 先读 [README.md](README.md)、[ROADMAP.md](ROADMAP.md)、[CONTEXT.md](CONTEXT.md)、[docs/architecture.md](docs/architecture.md)、[docs/v2-architecture.md](docs/v2-architecture.md) 与 [docs/munger-workflow.md](docs/munger-workflow.md)。
 - 区分已核验的一手财报事实（`data/munger/`）、AI 跨学科草稿（`dossier.draft_source`）、用户确认的判断（`dossier.human_judgment`）与决策账本记录（`workbench/journal.json`）。
 - 原量化原型 `spikes/nautilus-trend/` 与 `docs/research/*` 作为**已归档的否定证据**完整保留，不再继续开发、修改或启动 `m3-paper`。
-- 当前已交付基线（`v0.4.x`）仅运行本地研究与模拟决策账本（`PAPER RESEARCH`），**不连接券商或发起真实交易**；后续 `v0.7 → v1.0` 演进路线见 [ROADMAP.md](ROADMAP.md)。
+- 当前已交付基线（`v0.6.5`）仅运行本地研究与模拟决策账本（`PAPER RESEARCH`），**不连接券商或发起真实交易**；后续 `v0.7 → v1.0` 演进路线见 [ROADMAP.md](ROADMAP.md)。
 
 ## 2. 算术与 LLM 严格隔离（核心原则）
 
@@ -17,7 +17,7 @@ Project M3 当前处于 **`v0.4.x` 芒格价值研究工作台已交付，迈向
 
 ## 3. 工程质量与最小实现
 
-- 全 Rust 栈 + Longbridge NSH `0.7.0`（`apps/m3-nsh`、`crates/m3-core`、`crates/m3-cli`），复用已有稳定 crate（`rust_decimal`、`serde`、`serde_json`、`sha2`、`reqwest`），保持 `crates/m3-core` 纯净（零 `nsh` 依赖、iOS-ready 路径抽象）、桌面平台桥接隔离在 `apps/m3-nsh/src/platform_desktop.rs`。
+- 全 Rust 栈 + Longbridge NSH `0.8.0`（`apps/m3-nsh`、`crates/m3-core`、`crates/m3-cli`），复用已有稳定 crate（`rust_decimal`、`serde`、`serde_json`、`sha2`、`reqwest`），保持 `crates/m3-core` 纯净（零 `nsh` 依赖、iOS-ready 路径抽象）、桌面平台桥接隔离在 `apps/m3-nsh/src/platform_desktop.rs`。
 - 所有金额、价格、股本、比率及估值计算使用 `rust_decimal::Decimal`；若在统计辅助中出现精度/舍入边界，必须显式文档化。
 - 执行链路**不得依赖 `unwrap()` / `expect()`**；网络请求（SEC EDGAR / Yahoo Finance）必须设置明确超时、Fair Access `User-Agent` 与请求节流，失败时保留既有本地缓存并输出可诊断错误，不得写入空值覆盖历史快照。
 - 文件写入采用“写临时文件 + 原子重命名”，确保损坏风险最小化。
@@ -28,10 +28,18 @@ Project M3 当前处于 **`v0.4.x` 芒格价值研究工作台已交付，迈向
 - 密钥不得进入源码、日志或版本库；保持 `.gitignore` 对 `data/`、`.env`、密钥和日志的隔离。
 - 遵守外部数据源访问条款与 Fair Access 频率限制（SEC EDGAR 请求须带合规 `User-Agent` 并限制并发与频率；遇到 403/429/451 不绕过限制，如实诊断报错）。
 - **分阶段交易安全门控（Staged Safety Gate）**：
-  - `v0.4.x – v0.6`：仅限研究与模拟账本（`PAPER RESEARCH`），严禁引入券商密钥或实盘下单。
+  - `v0.4.x – v0.6.5`：仅限研究与模拟账本（`PAPER RESEARCH`），严禁引入券商密钥或实盘下单。
   - `v0.7`：落地策略引擎、基于本地湖仓的防前视回测与零门槛内置 `Paper Broker`。
   - `v0.8 – v1.0`：按 [ROADMAP.md](ROADMAP.md) 接入可选 `BrokerAdapter`（Longbridge / Alpaca）及自主组合管理，所有订单意图必须经过硬编码的确定性 Rust `RiskEngine`（资金池上限、单标上限、禁用裸杠杆、限价保护带、回撤熔断、审计账本、一键 Kill Switch），且必须以人类明确授权的 Mandate 与通过风控门禁测试为前提。
 
 ## 5. 决策记录不变性
 
 - 研究中发现的否定结果、`Too Hard` 拒绝案例与预设决策账本均永久保留，不得为美化记录而事后删改。
+
+## 6. 变更影响门禁（Change Impact Gate）与运行态声明（Operated Runtime）
+
+- **Change Impact Gate**：提交前须通过 `just quality`、`just check` 与 `just test`（必要时运行 `just deny` 与 `just unused-deps`）：
+  - **源文件体量棘轮（`scripts/check-rust-source-size.sh`）**：新增 `.rs` 文件不得超过 `1,500` 行；`scripts/rust-source-size-baseline.txt` 中的既有大文件只允许缩减（并同步收紧基线），禁止增长。
+  - **Crate 依赖图棘轮与交易安全门控（`scripts/check-rust-architecture.sh`）**：通过 `cargo tree --locked` 与 `scripts/rust-dependency-baseline.txt` 机械强制 `m3-core` 零 UI/`nsh` 依赖、`m3-cli` 仅依赖 `m3-core`，以及全 workspace 零券商 SDK 依赖（Staged Safety Gate）。
+  - **治理脚本自测（`scripts/test-governance-scripts.sh`）**：在干净状态与合成违规场景下验证上述门禁脚本均有效。
+- **Operated runtime**：每次 PR 描述与交付总结必须显式声明 `Operated runtime:`，写明本次实际验证过的运行态与命令（如 macOS workspace tests、治理脚本自测、`cargo deny`、桌面构建等），以及未运行项与原因，禁止用推测替代实测。
