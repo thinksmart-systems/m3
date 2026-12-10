@@ -585,7 +585,7 @@ pub(crate) fn last_5_years_consecutive(rows: &[AnnualMetricRow]) -> bool {
     are_consecutive_fiscal_rows(&slice)
 }
 
-fn from_annual(a: &AnnualFinancials) -> AnnualMetricRow {
+pub(crate) fn from_annual(a: &AnnualFinancials) -> AnnualMetricRow {
     let cash_unavailable =
         a.cash_and_st.is_none() || has_absent_provenance(&a.provenance, &["cash_and_st"]);
     compute_row(RowInputs {

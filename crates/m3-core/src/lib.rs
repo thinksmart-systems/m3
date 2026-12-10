@@ -18,6 +18,8 @@ pub mod feynman;
 pub mod i18n;
 pub mod industry;
 pub mod industry_research;
+#[cfg(kani)]
+mod kani_proofs;
 pub mod lake;
 pub mod lake_l1;
 pub mod lake_l2;

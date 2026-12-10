@@ -1,0 +1,66 @@
+name: Weekly Mutation Testing
+
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      mutate_file:
+        description: "Optional path to a specific Rust file to mutate (defaults to crates/m3-core/src/calculator.rs)"
+        required: false
+        type: string
+        default: "crates/m3-core/src/calculator.rs"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  M3_NO_UPDATE_CHECK: "1"
+
+jobs:
+  mutants:
+    name: Mutation Testing (m3-core)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: "."
+
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@cargo-mutants
+
+      - name: Run cargo mutants on target file
+        env:
+          MUTATE_FILE: ${{ inputs.mutate_file || 'crates/m3-core/src/calculator.rs' }}
+        run: |
+          echo "Running cargo-mutants on: ${MUTATE_FILE}"
+          cargo mutants \
+            --package m3-core \
+            --file "${MUTATE_FILE}" \
+            --timeout 120 \
+            -- --lib --locked
+
+      - name: Upload mutants.out report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: mutants-out
+          path: mutants.out
+          retention-days: 14
+          if-no-files-found: warn
