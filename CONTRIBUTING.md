@@ -28,7 +28,7 @@ Thank you for your interest in contributing to **M3**.
 
 ## Local Verification (Run Before Opening a PR)
 
-Use the canonical `just` targets matching `.github/workflows/ci.yml` (see [AGENTS.md](./AGENTS.md) and the org-wide `thinksmart-workflow` / `nsh-desktop` skills for the full verification ladder and `Operated runtime:` reporting rules):
+Use the canonical `just` targets matching `.github/workflows/ci.yml` (see [AGENTS.md](./AGENTS.md) and the org-wide `tm` / `nsh-desktop` skills for the full verification ladder and `Operated runtime:` reporting rules):
 
 ```bash
 # 1. Quality gate (fmt, clippy, source-size, crate-DAG arch, governance self-tests)
