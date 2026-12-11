@@ -1,0 +1,1011 @@
+#![deny(clippy::float_arithmetic)]
+
+//! Zero-cost domain newtypes and type-level human sovereignty boundaries for `m3-core`.
+//!
+//! All domain newtypes (`Ticker`, `Cik`, `Currency`) use `#[serde(transparent)]` so serialized
+//! JSON remains 100% backwards-compatible with existing dossiers, watchlists, journals, and
+//! snapshots.
+//!
+//! Human sovereignty over `Dossier.human_judgment` is enforced structurally via
+//! [`DossierDraftUpdate`] (which cannot carry `human_judgment`) and [`HumanJudgmentConfirmation`]
+//! (which requires explicit human sign-off), paired with [`save_ai_draft`] and
+//! [`save_human_judgment`].
+
+use std::borrow::Borrow;
+use std::collections::HashSet;
+use std::fmt;
+use std::ops::Deref;
+use std::str::FromStr;
+
+use anyhow::Result;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Deserializer, Serialize, de};
+
+use crate::model::{Dossier, HumanJudgment, Latticework, serde_decimal};
+use crate::store::{self, WorkspacePaths};
+
+/// Validation and arithmetic errors for strongly-typed M3 domain primitives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DomainTypeError {
+    /// Ticker symbol is empty or contains disallowed path/whitespace/control characters.
+    InvalidTicker(String),
+    /// SEC CIK must be 1..=10 ASCII digits and not all zeros.
+    InvalidCik(String),
+    /// ISO-4217 currency code must be 3 ASCII letters (e.g. `USD`, `HKD`, `CNY`).
+    InvalidCurrency(String),
+    /// Attempted arithmetic between two [`Money`] values with different currencies.
+    CurrencyMismatch { lhs: Currency, rhs: Currency },
+    /// Decimal overflow during [`Money`] arithmetic.
+    MoneyOverflow,
+    /// Human confirmation timestamp is missing or blank.
+    MissingConfirmationTimestamp,
+}
+
+impl fmt::Display for DomainTypeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DomainTypeError::InvalidTicker(raw) => {
+                write!(f, "invalid ticker symbol: {raw:?}")
+            }
+            DomainTypeError::InvalidCik(raw) => {
+                write!(
+                    f,
+                    "invalid SEC CIK (expected 1..=10 non-zero digits): {raw:?}"
+                )
+            }
+            DomainTypeError::InvalidCurrency(raw) => {
+                write!(
+                    f,
+                    "invalid ISO-4217 currency code (expected 3 ASCII letters): {raw:?}"
+                )
+            }
+            DomainTypeError::CurrencyMismatch { lhs, rhs } => {
+                write!(f, "currency mismatch: cannot combine {lhs} with {rhs}")
+            }
+            DomainTypeError::MoneyOverflow => write!(f, "decimal overflow in money arithmetic"),
+            DomainTypeError::MissingConfirmationTimestamp => {
+                write!(
+                    f,
+                    "human judgment confirmation requires a non-empty timestamp"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for DomainTypeError {}
+
+/// Canonical uppercase stock ticker symbol (e.g. `AAPL`, `BRK.B`, `0700.HK`).
+///
+/// Serializes transparently as a JSON string (`#[serde(transparent)]`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct Ticker(String);
+
+impl<'de> Deserialize<'de> for Ticker {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(de::Error::custom)
+    }
+}
+
+impl Ticker {
+    /// Parses, trims, uppercases, and validates a ticker symbol.
+    ///
+    /// Rejects empty strings, path traversal segments (`.`, `..`), path separators (`/`, `\`),
+    /// whitespace, and ASCII control characters.
+    pub fn parse(raw: &str) -> std::result::Result<Self, DomainTypeError> {
+        let upper = raw.trim().to_ascii_uppercase();
+        if upper.is_empty()
+            || upper == "."
+            || upper == ".."
+            || upper.contains('/')
+            || upper.contains('\\')
+            || upper.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(DomainTypeError::InvalidTicker(raw.to_owned()));
+        }
+        Ok(Self(upper))
+    }
+
+    /// Returns the canonical uppercase ticker as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consumes the wrapper and returns the inner `String`.
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl fmt::Display for Ticker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for Ticker {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for Ticker {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Deref for Ticker {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl FromStr for Ticker {
+    type Err = DomainTypeError;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl TryFrom<&str> for Ticker {
+    type Error = DomainTypeError;
+
+    fn try_from(value: &str) -> std::result::Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl TryFrom<String> for Ticker {
+    type Error = DomainTypeError;
+
+    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<Ticker> for String {
+    fn from(value: Ticker) -> Self {
+        value.0
+    }
+}
+
+impl PartialEq<str> for Ticker {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for Ticker {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<String> for Ticker {
+    fn eq(&self, other: &String) -> bool {
+        self.0 == *other
+    }
+}
+
+/// Canonical zero-padded 10-digit SEC Central Index Key (e.g. `0000320193` for Apple Inc.).
+///
+/// Serializes transparently as a JSON string (`#[serde(transparent)]`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct Cik(String);
+
+impl<'de> Deserialize<'de> for Cik {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(de::Error::custom)
+    }
+}
+
+impl Cik {
+    /// Parses and normalizes an SEC CIK to its canonical 10-digit zero-padded form.
+    ///
+    /// Accepts 1 to 10 ASCII digits (with optional surrounding whitespace) and rejects all-zero
+    /// inputs.
+    pub fn parse(raw: &str) -> std::result::Result<Self, DomainTypeError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 10
+            || !trimmed.bytes().all(|b| b.is_ascii_digit())
+            || trimmed.bytes().all(|b| b == b'0')
+        {
+            return Err(DomainTypeError::InvalidCik(raw.to_owned()));
+        }
+        Ok(Self(format!("{trimmed:0>10}")))
+    }
+
+    /// Returns the 10-digit zero-padded CIK string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns the CIK with leading zeros stripped (e.g. `"320193"`).
+    pub fn unpadded(&self) -> &str {
+        self.0.trim_start_matches('0')
+    }
+
+    /// Consumes the wrapper and returns the inner `String`.
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl fmt::Display for Cik {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for Cik {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for Cik {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Deref for Cik {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl FromStr for Cik {
+    type Err = DomainTypeError;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl TryFrom<&str> for Cik {
+    type Error = DomainTypeError;
+
+    fn try_from(value: &str) -> std::result::Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl TryFrom<String> for Cik {
+    type Error = DomainTypeError;
+
+    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<Cik> for String {
+    fn from(value: Cik) -> Self {
+        value.0
+    }
+}
+
+impl PartialEq<str> for Cik {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for Cik {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<String> for Cik {
+    fn eq(&self, other: &String) -> bool {
+        self.0 == *other
+    }
+}
+
+/// Canonical 3-letter uppercase ISO-4217 currency code (e.g. `USD`, `HKD`, `CNY`).
+///
+/// Serializes transparently as a JSON string (`#[serde(transparent)]`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct Currency(String);
+
+impl<'de> Deserialize<'de> for Currency {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(de::Error::custom)
+    }
+}
+
+impl Currency {
+    /// Parses, trims, uppercases, and validates a 3-letter ISO-4217 currency code.
+    pub fn parse(raw: &str) -> std::result::Result<Self, DomainTypeError> {
+        let upper = raw.trim().to_ascii_uppercase();
+        if upper.len() != 3 || !upper.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return Err(DomainTypeError::InvalidCurrency(raw.to_owned()));
+        }
+        Ok(Self(upper))
+    }
+
+    /// Convenience constructor for `USD`.
+    pub fn usd() -> Self {
+        Self("USD".to_owned())
+    }
+
+    /// Returns the 3-letter uppercase currency code.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consumes the wrapper and returns the inner `String`.
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl fmt::Display for Currency {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for Currency {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for Currency {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Deref for Currency {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl FromStr for Currency {
+    type Err = DomainTypeError;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl TryFrom<&str> for Currency {
+    type Error = DomainTypeError;
+
+    fn try_from(value: &str) -> std::result::Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl TryFrom<String> for Currency {
+    type Error = DomainTypeError;
+
+    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<Currency> for String {
+    fn from(value: Currency) -> Self {
+        value.0
+    }
+}
+
+impl PartialEq<str> for Currency {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for Currency {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<String> for Currency {
+    fn eq(&self, other: &String) -> bool {
+        self.0 == *other
+    }
+}
+
+/// Currency-tagged exact [`Decimal`] monetary amount.
+///
+/// Prevents accidental cross-currency addition or subtraction at runtime while keeping all
+/// arithmetic strictly deterministic (`rust_decimal::Decimal`, zero floating point).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Money {
+    #[serde(with = "serde_decimal")]
+    amount: Decimal,
+    currency: Currency,
+}
+
+impl Money {
+    /// Creates a new [`Money`] value from a [`Decimal`] amount and validated [`Currency`].
+    pub fn new(amount: Decimal, currency: Currency) -> Self {
+        Self { amount, currency }
+    }
+
+    /// Returns the exact [`Decimal`] amount.
+    pub fn amount(&self) -> Decimal {
+        self.amount
+    }
+
+    /// Returns the associated [`Currency`].
+    pub fn currency(&self) -> &Currency {
+        &self.currency
+    }
+
+    /// Adds two [`Money`] values after verifying they share the same currency.
+    pub fn checked_add(&self, rhs: &Self) -> std::result::Result<Self, DomainTypeError> {
+        if self.currency != rhs.currency {
+            return Err(DomainTypeError::CurrencyMismatch {
+                lhs: self.currency.clone(),
+                rhs: rhs.currency.clone(),
+            });
+        }
+        let amount = self
+            .amount
+            .checked_add(rhs.amount)
+            .ok_or(DomainTypeError::MoneyOverflow)?;
+        Ok(Self {
+            amount,
+            currency: self.currency.clone(),
+        })
+    }
+
+    /// Subtracts `rhs` from `self` after verifying they share the same currency.
+    pub fn checked_sub(&self, rhs: &Self) -> std::result::Result<Self, DomainTypeError> {
+        if self.currency != rhs.currency {
+            return Err(DomainTypeError::CurrencyMismatch {
+                lhs: self.currency.clone(),
+                rhs: rhs.currency.clone(),
+            });
+        }
+        let amount = self
+            .amount
+            .checked_sub(rhs.amount)
+            .ok_or(DomainTypeError::MoneyOverflow)?;
+        Ok(Self {
+            amount,
+            currency: self.currency.clone(),
+        })
+    }
+
+    /// Multiplies the amount by a dimensionless [`Decimal`] factor, preserving currency.
+    pub fn checked_scale(&self, factor: Decimal) -> std::result::Result<Self, DomainTypeError> {
+        let amount = self
+            .amount
+            .checked_mul(factor)
+            .ok_or(DomainTypeError::MoneyOverflow)?;
+        Ok(Self {
+            amount,
+            currency: self.currency.clone(),
+        })
+    }
+
+    /// Returns `true` when the amount is zero.
+    pub fn is_zero(&self) -> bool {
+        self.amount.is_zero()
+    }
+
+    /// Returns `true` when the amount is strictly positive.
+    pub fn is_positive(&self) -> bool {
+        self.amount.is_sign_positive() && !self.amount.is_zero()
+    }
+
+    /// Returns `true` when the amount is strictly negative.
+    pub fn is_negative(&self) -> bool {
+        self.amount.is_sign_negative() && !self.amount.is_zero()
+    }
+}
+
+impl fmt::Display for Money {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.currency, self.amount.normalize())
+    }
+}
+
+/// AI-editable draft fields of a [`Dossier`].
+///
+/// By construction this type omits `human_judgment`: AI / Alan interrogation workflows can only
+/// submit a `DossierDraftUpdate` and can never fabricate or overwrite `Dossier.human_judgment`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DossierDraftUpdate {
+    pub ticker: Ticker,
+    #[serde(default)]
+    pub name: Option<String>,
+    pub draft_source: String,
+    pub three_sentence_business: String,
+    pub latticework: Latticework,
+    pub premortem: Vec<String>,
+    pub open_questions: Vec<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+impl DossierDraftUpdate {
+    /// Applies this AI draft update to an optional existing [`Dossier`], preserving
+    /// `existing.human_judgment` verbatim.
+    ///
+    /// When no prior dossier exists, initializes `human_judgment` in the unreviewed pending state
+    /// (`pending_human_review: true`, all human fields empty).
+    pub fn apply_to(&self, existing: Option<Dossier>) -> Dossier {
+        let updated_at = self
+            .updated_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(store::civil_today_iso);
+
+        let existing_name = existing
+            .as_ref()
+            .map(|d| d.name.clone())
+            .filter(|n| !n.trim().is_empty());
+
+        let name = self
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or(existing_name)
+            .unwrap_or_else(|| self.ticker.as_str().to_owned());
+
+        let preserved_human_judgment = existing
+            .as_ref()
+            .map(|d| d.human_judgment.clone())
+            .unwrap_or(HumanJudgment {
+                pending_human_review: true,
+                my_stance: None,
+                weight_rationale: None,
+                falsification_metrics: Vec::new(),
+                feynman_checked_at: None,
+            });
+
+        let schema_version = existing.as_ref().map(|d| d.schema_version).unwrap_or(1);
+
+        Dossier {
+            schema_version,
+            ticker: self.ticker.as_str().to_owned(),
+            name,
+            updated_at,
+            draft_source: self.draft_source.clone(),
+            three_sentence_business: self.three_sentence_business.clone(),
+            latticework: self.latticework.clone(),
+            premortem: self.premortem.clone(),
+            open_questions: self.open_questions.clone(),
+            human_judgment: preserved_human_judgment,
+        }
+    }
+}
+
+/// Explicit, auditable human-confirmed payload required to mutate [`Dossier::human_judgment`].
+///
+/// Fields are private so callers must explicitly construct a human confirmation via
+/// [`HumanJudgmentConfirmation::confirm_by_human`] or
+/// [`HumanJudgmentConfirmation::feynman_sign_off`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HumanJudgmentConfirmation {
+    confirmed_at: String,
+    judgment: HumanJudgment,
+}
+
+impl HumanJudgmentConfirmation {
+    /// Constructs a human-confirmed judgment update with an explicit non-empty confirmation
+    /// timestamp.
+    pub fn confirm_by_human(
+        mut judgment: HumanJudgment,
+        confirmed_at: impl Into<String>,
+    ) -> std::result::Result<Self, DomainTypeError> {
+        let confirmed_at = confirmed_at.into().trim().to_owned();
+        if confirmed_at.is_empty() {
+            return Err(DomainTypeError::MissingConfirmationTimestamp);
+        }
+        judgment.my_stance = judgment
+            .my_stance
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        judgment.weight_rationale = judgment
+            .weight_rationale
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        judgment.falsification_metrics = normalize_metrics(judgment.falsification_metrics);
+        judgment.feynman_checked_at = judgment
+            .feynman_checked_at
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        Ok(Self {
+            confirmed_at,
+            judgment,
+        })
+    }
+
+    /// Constructs a completed Feynman sign-off confirmation (`pending_human_review = false`).
+    pub fn feynman_sign_off(
+        my_stance: Option<String>,
+        weight_rationale: Option<String>,
+        falsification_metrics: Vec<String>,
+        feynman_checked_at: impl Into<String>,
+    ) -> std::result::Result<Self, DomainTypeError> {
+        let checked_at = feynman_checked_at.into().trim().to_owned();
+        if checked_at.is_empty() {
+            return Err(DomainTypeError::MissingConfirmationTimestamp);
+        }
+        let judgment = HumanJudgment {
+            pending_human_review: false,
+            my_stance,
+            weight_rationale,
+            falsification_metrics,
+            feynman_checked_at: Some(checked_at.clone()),
+        };
+        Self::confirm_by_human(judgment, checked_at)
+    }
+
+    /// Returns the human confirmation timestamp.
+    pub fn confirmed_at(&self) -> &str {
+        &self.confirmed_at
+    }
+
+    /// Returns the confirmed [`HumanJudgment`].
+    pub fn judgment(&self) -> &HumanJudgment {
+        &self.judgment
+    }
+
+    /// Consumes the confirmation and returns the inner [`HumanJudgment`].
+    pub fn into_judgment(self) -> HumanJudgment {
+        self.judgment
+    }
+}
+
+fn normalize_metrics(metrics: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in metrics {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+/// Persists an AI-authored [`DossierDraftUpdate`] atomically while preserving any existing
+/// `Dossier.human_judgment` verbatim.
+///
+/// This is the canonical write boundary for Alan / agent interrogation drafts: even if an existing
+/// dossier already has human-confirmed judgment, calling `save_ai_draft` can never alter or clear
+/// `human_judgment`.
+pub fn save_ai_draft(paths: &WorkspacePaths, draft: &DossierDraftUpdate) -> Result<Dossier> {
+    let existing = store::load_dossier(paths, draft.ticker.as_str())?;
+    let merged = draft.apply_to(existing);
+    store::save_dossier(paths, &merged)?;
+    Ok(merged)
+}
+
+/// Persists an explicitly confirmed [`HumanJudgmentConfirmation`] for `ticker` atomically without
+/// disturbing AI draft sections (`three_sentence_business`, `latticework`, `premortem`,
+/// `open_questions`).
+pub fn save_human_judgment(
+    paths: &WorkspacePaths,
+    ticker: &Ticker,
+    confirmation: &HumanJudgmentConfirmation,
+) -> Result<Dossier> {
+    let mut dossier = store::load_or_init_dossier(paths, ticker.as_str())?;
+    dossier.human_judgment = confirmation.judgment().clone();
+    dossier.updated_at = store::civil_today_iso();
+    store::save_dossier(paths, &dossier)?;
+    Ok(dossier)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn dec(raw: &str) -> Decimal {
+        Decimal::from_str_exact(raw).expect("valid decimal literal")
+    }
+
+    fn temp_workspace(label: &str) -> WorkspacePaths {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root: PathBuf = std::env::temp_dir().join(format!(
+            "m3-domain-types-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        let paths = WorkspacePaths::from_root(root);
+        let _ = std::fs::create_dir_all(paths.dossiers_dir());
+        paths
+    }
+
+    fn sample_draft(ticker: &str, source: &str, summary: &str) -> DossierDraftUpdate {
+        DossierDraftUpdate {
+            ticker: Ticker::parse(ticker).expect("valid ticker"),
+            name: Some("Apple Inc.".to_owned()),
+            draft_source: source.to_owned(),
+            three_sentence_business: summary.to_owned(),
+            latticework: Latticework {
+                microeconomics: "Ecosystem switching costs".to_owned(),
+                ecology: "Closed hardware-software loop".to_owned(),
+                psychology_incentives: "Buyback discipline".to_owned(),
+                capital_allocation: "High ROIC reinvestment + buybacks".to_owned(),
+            },
+            premortem: vec!["Platform regulation erodes services margin".to_owned()],
+            open_questions: vec!["AI hardware upgrade cycle durability?".to_owned()],
+            updated_at: Some("2026-12-11".to_owned()),
+        }
+    }
+
+    #[test]
+    fn ticker_validates_normalizes_and_serializes_transparently() {
+        let ticker = Ticker::parse("  brk.b ").expect("valid ticker");
+        assert_eq!(ticker.as_str(), "BRK.B");
+        assert_eq!(ticker, "BRK.B");
+        assert_eq!(ticker.to_string(), "BRK.B");
+
+        let json = serde_json::to_string(&ticker).expect("serialize");
+        assert_eq!(json, "\"BRK.B\"");
+        let roundtrip: Ticker = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(roundtrip, ticker);
+
+        for invalid in [
+            "", "   ", ".", "..", "AAPL/US", "AAPL\\US", "AA PL", "AA\nPL",
+        ] {
+            assert!(
+                Ticker::parse(invalid).is_err(),
+                "expected invalid ticker for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cik_zero_pads_and_serializes_transparently() {
+        let cik = Cik::parse(" 320193 ").expect("valid cik");
+        assert_eq!(cik.as_str(), "0000320193");
+        assert_eq!(cik.unpadded(), "320193");
+        assert_eq!(cik, "0000320193");
+
+        let json = serde_json::to_string(&cik).expect("serialize");
+        assert_eq!(json, "\"0000320193\"");
+        let roundtrip: Cik = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(roundtrip, cik);
+
+        for invalid in ["", "0", "0000000000", "12345678901", "32019A", "-320193"] {
+            assert!(
+                Cik::parse(invalid).is_err(),
+                "expected invalid cik for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn currency_validates_and_serializes_transparently() {
+        let usd = Currency::parse(" usd ").expect("valid currency");
+        assert_eq!(usd, Currency::usd());
+        assert_eq!(usd.as_str(), "USD");
+
+        let json = serde_json::to_string(&usd).expect("serialize");
+        assert_eq!(json, "\"USD\"");
+        let roundtrip: Currency = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(roundtrip, usd);
+
+        for invalid in ["", "US", "USDD", "U$D", "123"] {
+            assert!(
+                Currency::parse(invalid).is_err(),
+                "expected invalid currency for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn money_enforces_currency_safety_and_exact_decimal_math() {
+        let usd_100 = Money::new(dec("100.25"), Currency::usd());
+        let usd_50 = Money::new(dec("50.75"), Currency::usd());
+        let hkd_50 = Money::new(dec("50.00"), Currency::parse("HKD").expect("HKD"));
+
+        let sum = usd_100.checked_add(&usd_50).expect("same currency add");
+        assert_eq!(sum.amount(), dec("151.00"));
+        assert_eq!(sum.currency().as_str(), "USD");
+        assert_eq!(sum.to_string(), "USD 151");
+
+        let diff = usd_100.checked_sub(&usd_50).expect("same currency sub");
+        assert_eq!(diff.amount(), dec("49.50"));
+        assert!(diff.is_positive());
+
+        let scaled = usd_50.checked_scale(dec("2")).expect("scale");
+        assert_eq!(scaled.amount(), dec("101.50"));
+
+        let err = usd_100
+            .checked_add(&hkd_50)
+            .expect_err("cross-currency add must fail");
+        assert_eq!(
+            err,
+            DomainTypeError::CurrencyMismatch {
+                lhs: Currency::usd(),
+                rhs: Currency::parse("HKD").expect("HKD"),
+            }
+        );
+
+        let json = serde_json::to_string(&usd_100).expect("serialize money");
+        let parsed: Money = serde_json::from_str(&json).expect("deserialize money");
+        assert_eq!(parsed, usd_100);
+    }
+
+    #[test]
+    fn ai_draft_update_never_mutates_existing_human_judgment() {
+        let paths = temp_workspace("sovereignty");
+        let ticker = Ticker::parse("AAPL").expect("valid ticker");
+
+        // 1. Initial AI draft creates dossier with pending_human_review = true.
+        let draft_v1 = sample_draft("aapl", "alan_interrogator_v1", "First AI summary");
+        let saved_v1 = save_ai_draft(&paths, &draft_v1).expect("save draft v1");
+        assert!(saved_v1.human_judgment.pending_human_review);
+        assert_eq!(saved_v1.human_judgment.my_stance, None);
+        assert_eq!(saved_v1.human_judgment.feynman_checked_at, None);
+
+        // 2. Human explicitly signs off via HumanJudgmentConfirmation.
+        let confirmation = HumanJudgmentConfirmation::feynman_sign_off(
+            Some("  Inside circle of competence; wait for 20x owner earnings  ".to_owned()),
+            Some("  Max 15% position weight  ".to_owned()),
+            vec![
+                "Services gross margin < 65%".to_owned(),
+                "  Services gross margin < 65%  ".to_owned(),
+                "   ".to_owned(),
+                "Active installed base declines YoY".to_owned(),
+            ],
+            "2026-12-11",
+        )
+        .expect("valid confirmation");
+
+        let after_human =
+            save_human_judgment(&paths, &ticker, &confirmation).expect("save human judgment");
+        let expected_judgment = HumanJudgment {
+            pending_human_review: false,
+            my_stance: Some("Inside circle of competence; wait for 20x owner earnings".to_owned()),
+            weight_rationale: Some("Max 15% position weight".to_owned()),
+            falsification_metrics: vec![
+                "Services gross margin < 65%".to_owned(),
+                "Active installed base declines YoY".to_owned(),
+            ],
+            feynman_checked_at: Some("2026-12-11".to_owned()),
+        };
+        assert_eq!(after_human.human_judgment, expected_judgment);
+        assert_eq!(after_human.three_sentence_business, "First AI summary");
+
+        // 3. Subsequent AI draft re-writes AI fields, but human_judgment stays 100% intact.
+        let draft_v2 = sample_draft(
+            "AAPL",
+            "alan_interrogator_v2",
+            "Updated AI summary after Q4 10-K",
+        );
+        let after_ai_v2 = save_ai_draft(&paths, &draft_v2).expect("save draft v2");
+        assert_eq!(
+            after_ai_v2.three_sentence_business,
+            "Updated AI summary after Q4 10-K"
+        );
+        assert_eq!(after_ai_v2.draft_source, "alan_interrogator_v2");
+        assert_eq!(
+            after_ai_v2.human_judgment, expected_judgment,
+            "AI draft must never mutate human_judgment"
+        );
+
+        // 4. Reload from disk to verify persistence preserves human_judgment verbatim.
+        let reloaded = store::load_dossier(&paths, "AAPL")
+            .expect("load dossier")
+            .expect("dossier exists");
+        assert_eq!(reloaded.human_judgment, expected_judgment);
+        assert_eq!(
+            reloaded.three_sentence_business,
+            "Updated AI summary after Q4 10-K"
+        );
+
+        let _ = std::fs::remove_dir_all(&paths.repo_root);
+    }
+
+    #[test]
+    fn human_judgment_confirmation_rejects_empty_timestamp() {
+        let err = HumanJudgmentConfirmation::feynman_sign_off(
+            Some("Watch".to_owned()),
+            None,
+            vec!["ROIC < 15%".to_owned()],
+            "   ",
+        )
+        .expect_err("blank timestamp must be rejected");
+        assert_eq!(err, DomainTypeError::MissingConfirmationTimestamp);
+    }
+
+    #[test]
+    fn deserializing_domain_types_validates_and_normalizes_and_preserves_human_judgment() {
+        // Lowercase / unpadded JSON inputs normalize during deserialization.
+        let ticker: Ticker = serde_json::from_str("\"  aapl \"").expect("valid ticker json");
+        assert_eq!(ticker.as_str(), "AAPL");
+
+        let cik: Cik = serde_json::from_str("\"320193\"").expect("valid cik json");
+        assert_eq!(cik.as_str(), "0000320193");
+
+        let currency: Currency = serde_json::from_str("\"usd\"").expect("valid currency json");
+        assert_eq!(currency.as_str(), "USD");
+
+        // Invalid JSON inputs fail deserialization instead of bypassing invariants.
+        assert!(serde_json::from_str::<Ticker>("\"../AAPL\"").is_err());
+        assert!(serde_json::from_str::<Cik>("\"0000000000\"").is_err());
+        assert!(serde_json::from_str::<Currency>("\"US\"").is_err());
+
+        // Regression test: deserializing a lowercase JSON DossierDraftUpdate against an
+        // existing uppercase AAPL dossier preserves human_judgment verbatim even on
+        // case-sensitive filesystems.
+        let paths = temp_workspace("lowercase-json-sovereignty");
+        let canonical = Ticker::parse("AAPL").expect("valid ticker");
+        let confirmation = HumanJudgmentConfirmation::feynman_sign_off(
+            Some("Confirmed human thesis".to_owned()),
+            Some("10% max".to_owned()),
+            vec!["Gross margin < 40%".to_owned()],
+            "2026-12-11",
+        )
+        .expect("valid confirmation");
+        let saved_human =
+            save_human_judgment(&paths, &canonical, &confirmation).expect("save human judgment");
+
+        let lowercase_draft_json = r#"{
+            "ticker": "aapl",
+            "name": "Apple Inc.",
+            "draft_source": "alan_json_draft",
+            "three_sentence_business": "Deserialized AI summary",
+            "latticework": {
+                "microeconomics": "Moat",
+                "ecology": "Ecosystem",
+                "psychology_incentives": "Aligned",
+                "capital_allocation": "Buybacks"
+            },
+            "premortem": ["Risk"],
+            "open_questions": ["Question"],
+            "updated_at": "2026-12-11"
+        }"#;
+        let draft: DossierDraftUpdate =
+            serde_json::from_str(lowercase_draft_json).expect("deserialize draft");
+        assert_eq!(draft.ticker.as_str(), "AAPL");
+
+        let merged = save_ai_draft(&paths, &draft).expect("save deserialized ai draft");
+        assert_eq!(merged.ticker, "AAPL");
+        assert_eq!(merged.three_sentence_business, "Deserialized AI summary");
+        assert_eq!(
+            merged.human_judgment, saved_human.human_judgment,
+            "lowercase JSON draft must never erase existing uppercase dossier human_judgment"
+        );
+
+        let _ = std::fs::remove_dir_all(&paths.repo_root);
+    }
+}

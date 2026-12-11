@@ -652,7 +652,7 @@ pub struct MungerReport {
     pub provenance_summary: Vec<FieldProvenance>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Latticework {
     pub microeconomics: String,
     pub ecology: String,
@@ -660,7 +660,7 @@ pub struct Latticework {
     pub capital_allocation: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HumanJudgment {
     pub pending_human_review: bool,
     #[serde(default)]

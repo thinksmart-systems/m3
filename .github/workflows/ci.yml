@@ -49,6 +49,16 @@ jobs:
           ./scripts/check-rust-architecture.sh
           ./scripts/test-governance-scripts.sh
 
+      - name: Install cargo-deny and cargo-machete
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-machete
+
+      - name: Check dependency licenses, bans, sources, and unused dependencies
+        run: |
+          cargo deny check licenses bans sources
+          cargo machete
+
       - name: Run unit tests
         run: cargo test --workspace --locked -j 4
 

@@ -12,6 +12,7 @@ pub mod app_control;
 pub(crate) mod atomic_io;
 pub mod budget;
 pub mod calculator;
+pub mod domain_types;
 pub mod edgar;
 pub mod events;
 pub mod feynman;
@@ -35,5 +36,9 @@ pub mod universe;
 pub mod update;
 
 pub use app_config::{AppConfig, M3Paths};
+pub use domain_types::{
+    Cik, Currency, DomainTypeError, DossierDraftUpdate, HumanJudgmentConfirmation, Money, Ticker,
+    save_ai_draft, save_human_judgment,
+};
 pub use i18n::UiLang;
 pub use store::WorkspacePaths;
