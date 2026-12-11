@@ -5,7 +5,7 @@ description: Step-by-step live end-to-end QA playbook for Project M3 v0.6.5 (CLI
 
 # Project M3 Live QA Playbook (`v0.6.5`)
 
-Use this playbook to verify a real build of Project M3 end-to-end across live Alan LLM calls, `/mnt/m3` virtual filesystem tools, and `M3.app` desktop control IPC. Follow `thinksmart-workflow` (for `Operated runtime:` reporting) and `nsh-desktop` (for macOS desktop verification).
+Use this playbook to verify a real build of Project M3 end-to-end across live Alan LLM calls, `/mnt/m3` virtual filesystem tools, and `M3.app` desktop control IPC. Follow `tm` (for `Operated runtime:` reporting) and `nsh-desktop` (for macOS desktop verification).
 
 > **Automated Baseline (Steps 2 & 4)**: Offline CLI JSON contracts (`m3 doctor`, `m3 research status`, `m3 status`) and full vs. `--read-only` `m3 mcp` JSON-RPC 2.0 contracts (40 tools vs. 24 read-only tools, `-32602` rejection, human-sovereignty preservation, zero stdout pollution) are **automated** in `crates/m3-cli/tests/qa_cli_mcp.rs`. Run:
 >

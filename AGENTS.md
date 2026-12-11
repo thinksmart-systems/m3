@@ -4,8 +4,8 @@
 
 本仓库遵循 ThinkSmart Systems 统一工程规范，通用流程不在此重复展开，请按当前阶段按需加载以下组织级 skill：
 
-- **`thinksmart-workflow`**（`~/.agents/skills/thinksmart-workflow/SKILL.md`）：分支/Worktree 生命周期、PR 与 Squash Merge、7 层验证阶梯、Change Impact Gate、`Operated runtime:` 声明、Rust 护栏（lints/ratchets/property/fuzz/mutation/formal）与 OpenSpec 协作纪律。
-- **`nsh-desktop`**（`~/.agents/skills/nsh-desktop/SKILL.md`）：Longbridge NSH `0.8.0` + `nsh-ui-sdk` 桌面架构与测试规范（core 零 UI 隔离、macOS/ObjC FFI 隔离、薄视图层、原子持久化、headless/实窗验证）。
+- **`tm`**（`thinksmart-systems/.agents/skills/tm/SKILL.md`）：分支/Worktree 生命周期、PR 与 Squash Merge、7 层验证阶梯、Change Impact Gate、`Operated runtime:` 声明、Rust 护栏（lints/ratchets/property/fuzz/mutation/formal）与 OpenSpec 协作纪律。
+- **`nsh-desktop`**（`thinksmart-systems/.agents/skills/nsh-desktop/SKILL.md`）：Longbridge NSH `0.8.0` + `nsh-ui-sdk` 桌面架构与测试规范（core 零 UI 隔离、macOS/ObjC FFI 隔离、薄视图层、原子持久化、headless/实窗验证）。
 
 ## 1. 项目阶段与定位
 
@@ -45,7 +45,7 @@ Project M3 当前处于 **`v0.6.5` 统一 Alan 芒格价值研究工作台已交
 
 ## 6. M3 专属门禁与验证命令
 
-完整验证阶梯、Change Impact Gate 流程与 `Operated runtime:` 报告规范见 **`thinksmart-workflow`**。本仓库对应的 `just` 入口与 M3 专属棘轮参数：
+完整验证阶梯、Change Impact Gate 流程与 `Operated runtime:` 报告规范见 **`tm`**。本仓库对应的 `just` 入口与 M3 专属棘轮参数：
 
 - **常用门禁**：`just quality`（`fmt-check` + `lint` + `source-size` + `arch` + `governance-test`）、`just check`（含 `scripts/verify-xbrl-decimal.py`）、`just test`、`just deny`、`just unused-deps`、`just formal-check`（`formal/risk_engine.qnt` 与 `formal/backtest_pit.qnt`）。
 - **源文件体量棘轮**：`scripts/check-rust-source-size.sh` 限制新增 `.rs` ≤ `1,500` 行；`scripts/rust-source-size-baseline.txt` 只允许缩减。
