@@ -19,7 +19,7 @@ use std::str::FromStr;
 
 use anyhow::Result;
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 
 use crate::model::{Dossier, HumanJudgment, Latticework, serde_decimal};
 use crate::store::{self, WorkspacePaths};
@@ -78,9 +78,19 @@ impl std::error::Error for DomainTypeError {}
 /// Canonical uppercase stock ticker symbol (e.g. `AAPL`, `BRK.B`, `0700.HK`).
 ///
 /// Serializes transparently as a JSON string (`#[serde(transparent)]`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct Ticker(String);
+
+impl<'de> Deserialize<'de> for Ticker {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(de::Error::custom)
+    }
+}
 
 impl Ticker {
     /// Parses, trims, uppercases, and validates a ticker symbol.
@@ -189,9 +199,19 @@ impl PartialEq<String> for Ticker {
 /// Canonical zero-padded 10-digit SEC Central Index Key (e.g. `0000320193` for Apple Inc.).
 ///
 /// Serializes transparently as a JSON string (`#[serde(transparent)]`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct Cik(String);
+
+impl<'de> Deserialize<'de> for Cik {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(de::Error::custom)
+    }
+}
 
 impl Cik {
     /// Parses and normalizes an SEC CIK to its canonical 10-digit zero-padded form.
@@ -303,9 +323,19 @@ impl PartialEq<String> for Cik {
 /// Canonical 3-letter uppercase ISO-4217 currency code (e.g. `USD`, `HKD`, `CNY`).
 ///
 /// Serializes transparently as a JSON string (`#[serde(transparent)]`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct Currency(String);
+
+impl<'de> Deserialize<'de> for Currency {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(de::Error::custom)
+    }
+}
 
 impl Currency {
     /// Parses, trims, uppercases, and validates a 3-letter ISO-4217 currency code.
@@ -915,5 +945,67 @@ mod tests {
         )
         .expect_err("blank timestamp must be rejected");
         assert_eq!(err, DomainTypeError::MissingConfirmationTimestamp);
+    }
+
+    #[test]
+    fn deserializing_domain_types_validates_and_normalizes_and_preserves_human_judgment() {
+        // Lowercase / unpadded JSON inputs normalize during deserialization.
+        let ticker: Ticker = serde_json::from_str("\"  aapl \"").expect("valid ticker json");
+        assert_eq!(ticker.as_str(), "AAPL");
+
+        let cik: Cik = serde_json::from_str("\"320193\"").expect("valid cik json");
+        assert_eq!(cik.as_str(), "0000320193");
+
+        let currency: Currency = serde_json::from_str("\"usd\"").expect("valid currency json");
+        assert_eq!(currency.as_str(), "USD");
+
+        // Invalid JSON inputs fail deserialization instead of bypassing invariants.
+        assert!(serde_json::from_str::<Ticker>("\"../AAPL\"").is_err());
+        assert!(serde_json::from_str::<Cik>("\"0000000000\"").is_err());
+        assert!(serde_json::from_str::<Currency>("\"US\"").is_err());
+
+        // Regression test: deserializing a lowercase JSON DossierDraftUpdate against an
+        // existing uppercase AAPL dossier preserves human_judgment verbatim even on
+        // case-sensitive filesystems.
+        let paths = temp_workspace("lowercase-json-sovereignty");
+        let canonical = Ticker::parse("AAPL").expect("valid ticker");
+        let confirmation = HumanJudgmentConfirmation::feynman_sign_off(
+            Some("Confirmed human thesis".to_owned()),
+            Some("10% max".to_owned()),
+            vec!["Gross margin < 40%".to_owned()],
+            "2026-12-11",
+        )
+        .expect("valid confirmation");
+        let saved_human =
+            save_human_judgment(&paths, &canonical, &confirmation).expect("save human judgment");
+
+        let lowercase_draft_json = r#"{
+            "ticker": "aapl",
+            "name": "Apple Inc.",
+            "draft_source": "alan_json_draft",
+            "three_sentence_business": "Deserialized AI summary",
+            "latticework": {
+                "microeconomics": "Moat",
+                "ecology": "Ecosystem",
+                "psychology_incentives": "Aligned",
+                "capital_allocation": "Buybacks"
+            },
+            "premortem": ["Risk"],
+            "open_questions": ["Question"],
+            "updated_at": "2026-12-11"
+        }"#;
+        let draft: DossierDraftUpdate =
+            serde_json::from_str(lowercase_draft_json).expect("deserialize draft");
+        assert_eq!(draft.ticker.as_str(), "AAPL");
+
+        let merged = save_ai_draft(&paths, &draft).expect("save deserialized ai draft");
+        assert_eq!(merged.ticker, "AAPL");
+        assert_eq!(merged.three_sentence_business, "Deserialized AI summary");
+        assert_eq!(
+            merged.human_judgment, saved_human.human_judgment,
+            "lowercase JSON draft must never erase existing uppercase dossier human_judgment"
+        );
+
+        let _ = std::fs::remove_dir_all(&paths.repo_root);
     }
 }
