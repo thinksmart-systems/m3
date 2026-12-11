@@ -46,10 +46,10 @@ module risk_engine {
       limit_p * BPS_DENOM <= ref_p * (BPS_DENOM + COLLAR_BPS),
     }
 
-  pure def drawdown_exceeded(peak: int, eq: int): bool =
+  pure def drawdown_exceeded(peak: int, equity: int): bool =
     and {
       peak > 0,
-      (peak - eq) * BPS_DENOM > peak * MAX_DRAWDOWN_BPS,
+      (peak - equity) * BPS_DENOM > peak * MAX_DRAWDOWN_BPS,
     }
 
   // ---- Initial state ----
