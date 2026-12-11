@@ -21,7 +21,9 @@ use anyhow::Result;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize, de};
 
-use crate::model::{Dossier, HumanJudgment, Latticework, serde_decimal};
+use crate::model::{
+    Dossier, HumanJudgment, Latticework, MungerReport, PriceSnapshot, serde_decimal,
+};
 use crate::store::{self, WorkspacePaths};
 
 /// Validation and arithmetic errors for strongly-typed M3 domain primitives.
@@ -725,6 +727,29 @@ pub fn save_human_judgment(
     dossier.updated_at = store::civil_today_iso();
     store::save_dossier(paths, &dossier)?;
     Ok(dossier)
+}
+
+/// Loads an existing dossier for a validated [`Ticker`].
+pub fn load_dossier_by_ticker(paths: &WorkspacePaths, ticker: &Ticker) -> Result<Option<Dossier>> {
+    store::load_dossier(paths, ticker.as_str())
+}
+
+/// Loads or initializes a dossier for a validated [`Ticker`].
+pub fn load_or_init_dossier_by_ticker(paths: &WorkspacePaths, ticker: &Ticker) -> Result<Dossier> {
+    store::load_or_init_dossier(paths, ticker.as_str())
+}
+
+/// Loads a cached [`PriceSnapshot`] for a validated [`Ticker`].
+pub fn load_cached_price_by_ticker(
+    paths: &WorkspacePaths,
+    ticker: &Ticker,
+) -> Option<PriceSnapshot> {
+    store::load_cached_price(paths, ticker.as_str())
+}
+
+/// Recomputes a deterministic [`MungerReport`] for a validated [`Ticker`].
+pub fn recompute_by_ticker(paths: &WorkspacePaths, ticker: &Ticker) -> Result<MungerReport> {
+    store::recompute_ticker(paths, ticker.as_str())
 }
 
 #[cfg(test)]

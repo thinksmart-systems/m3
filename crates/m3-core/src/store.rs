@@ -1,5 +1,7 @@
 use crate::{
-    calculator, edgar, market,
+    calculator,
+    domain_types::{HumanJudgmentConfirmation, Ticker, save_human_judgment},
+    edgar, market,
     model::{
         Bucket, CompanyEntry, DataSource, DecisionJournal, Dossier, HumanJudgment, JournalAction,
         JournalEntry, Latticework, MungerReport, PriceHistorySnapshot, PriceSnapshot,
@@ -375,17 +377,15 @@ pub fn load_dossier(paths: &WorkspacePaths, ticker: &str) -> Result<Option<Dossi
     read_json(&path).map(Some)
 }
 
+pub use crate::domain_types::{
+    load_cached_price_by_ticker, load_dossier_by_ticker, load_or_init_dossier_by_ticker,
+    recompute_by_ticker,
+};
+
 fn normalize_dossier_ticker(raw: &str) -> Result<String> {
-    let upper = raw.trim().to_ascii_uppercase();
-    anyhow::ensure!(
-        !upper.is_empty()
-            && upper != "."
-            && upper != ".."
-            && !upper.contains('/')
-            && !upper.contains('\\'),
-        "公司代码不能为空或包含非法路径字符"
-    );
-    Ok(upper)
+    Ticker::parse(raw)
+        .map(Ticker::into_inner)
+        .map_err(|_| anyhow::anyhow!("公司代码不能为空或包含非法路径字符"))
 }
 
 fn normalize_falsification_metrics(metrics: Vec<String>) -> Vec<String> {
@@ -509,22 +509,21 @@ pub fn apply_feynman_sign_off(
     falsification_metrics: Vec<String>,
     checked_at_iso: String,
 ) -> Result<Dossier> {
-    let mut dossier = load_or_init_dossier(paths, ticker)?;
-    let stance_trimmed = my_stance.trim().to_owned();
-    dossier.human_judgment.my_stance = (!stance_trimmed.is_empty()).then_some(stance_trimmed);
-    dossier.human_judgment.falsification_metrics =
-        normalize_falsification_metrics(falsification_metrics);
-    let checked_trimmed = checked_at_iso.trim();
-    let checked = if checked_trimmed.is_empty() {
+    let typed_ticker =
+        Ticker::parse(ticker).map_err(|_| anyhow::anyhow!("公司代码不能为空或包含非法路径字符"))?;
+    let existing = load_or_init_dossier_by_ticker(paths, &typed_ticker)?;
+    let checked = if checked_at_iso.trim().is_empty() {
         civil_today_iso()
     } else {
-        checked_trimmed.to_owned()
+        checked_at_iso
     };
-    dossier.human_judgment.feynman_checked_at = Some(checked);
-    dossier.human_judgment.pending_human_review = false;
-    dossier.updated_at = civil_today_iso();
-    save_dossier(paths, &dossier)?;
-    Ok(dossier)
+    let confirmation = HumanJudgmentConfirmation::feynman_sign_off(
+        Some(my_stance),
+        existing.human_judgment.weight_rationale,
+        falsification_metrics,
+        checked,
+    )?;
+    save_human_judgment(paths, &typed_ticker, &confirmation)
 }
 
 pub fn load_cached_price(paths: &WorkspacePaths, symbol: &str) -> Option<PriceSnapshot> {

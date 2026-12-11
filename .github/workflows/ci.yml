@@ -54,13 +54,24 @@ jobs:
         with:
           tool: cargo-deny,cargo-machete
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Setup Native Shell (nsh)
+        uses: native-shell/setup-nsh@1c198b17b9d7af36855917cf8c1934652c70e54c
+        with:
+          version: "0.8.0"
+
+      - name: Verify nsh CLI installation
+        run: nsh --version
+
       - name: Check dependency licenses, bans, sources, and unused dependencies
         run: |
           cargo deny check licenses bans sources
           cargo machete
 
-      - name: Run unit tests
-        run: cargo test --workspace --locked -j 4
+      - name: Run unit tests (cargo-nextest)
+        run: cargo nextest run --workspace --locked --test-threads 4
 
       - name: Check release scripts and Python manifest generator
         run: |
@@ -87,8 +98,34 @@ jobs:
           cache-bin: false
           workspaces: "."
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
       - name: Check m3-core and m3-cli without macOS/UI dependencies
         run: cargo check -p m3-core -p m3-cli --locked
 
-      - name: Test m3-core and m3-cli on Linux
-        run: cargo test -p m3-core -p m3-cli --locked -j 4
+      - name: Test m3-core and m3-cli on Linux (cargo-nextest)
+        run: cargo nextest run -p m3-core -p m3-cli --locked --test-threads 4
+
+  formal-verification:
+    name: Quint Formal Verification (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install just
+        uses: taiki-e/install-action@just
+
+      - name: Install Quint CLI
+        run: npm install -g @informalsystems/quint
+
+      - name: Verify Quint formal specifications
+        run: |
+          command -v quint >/dev/null 2>&1
+          just formal-check

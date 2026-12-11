@@ -1,5 +1,6 @@
 #![deny(clippy::float_arithmetic)]
 
+use crate::domain_types::{Cik, Currency, DomainTypeError, Money, Ticker};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -296,6 +297,23 @@ pub struct CompanyEntry {
     pub assumptions: ValuationAssumptions,
 }
 
+impl CompanyEntry {
+    /// Parses the company's ticker into a validated [`Ticker`] newtype.
+    pub fn typed_ticker(&self) -> Result<Ticker, DomainTypeError> {
+        Ticker::parse(&self.ticker)
+    }
+
+    /// Parses the company's optional SEC CIK into a validated 10-digit [`Cik`] newtype.
+    pub fn typed_cik(&self) -> Result<Option<Cik>, DomainTypeError> {
+        self.cik.as_deref().map(Cik::parse).transpose()
+    }
+
+    /// Parses the company's ISO-4217 currency code into a validated [`Currency`] newtype.
+    pub fn typed_currency(&self) -> Result<Currency, DomainTypeError> {
+        Currency::parse(&self.currency)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchlistFile {
     pub schema_version: u32,
@@ -439,6 +457,18 @@ pub struct RawCompanyFactsSummary {
     pub manual_note: Option<String>,
 }
 
+impl RawCompanyFactsSummary {
+    /// Parses the summary's ticker into a validated [`Ticker`] newtype.
+    pub fn typed_ticker(&self) -> Result<Ticker, DomainTypeError> {
+        Ticker::parse(&self.ticker)
+    }
+
+    /// Parses the summary's SEC CIK into a validated 10-digit [`Cik`] newtype.
+    pub fn typed_cik(&self) -> Result<Cik, DomainTypeError> {
+        Cik::parse(&self.cik)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PriceSnapshot {
     pub schema_version: u32,
@@ -453,6 +483,29 @@ pub struct PriceSnapshot {
     pub market_time_ms: Option<u64>,
     pub fetched_at_ms: u64,
     pub source_url: String,
+}
+
+impl PriceSnapshot {
+    /// Parses the snapshot's symbol into a validated [`Ticker`] newtype.
+    pub fn typed_symbol(&self) -> Result<Ticker, DomainTypeError> {
+        Ticker::parse(&self.symbol)
+    }
+
+    /// Parses the snapshot's ISO-4217 currency code into a validated [`Currency`] newtype.
+    pub fn typed_currency(&self) -> Result<Currency, DomainTypeError> {
+        Currency::parse(&self.currency)
+    }
+
+    /// Returns the snapshot price as a currency-tagged [`Money`] value.
+    pub fn price_money(&self) -> Result<Money, DomainTypeError> {
+        Ok(Money::new(self.price, self.typed_currency()?))
+    }
+
+    /// Returns the optional previous close price as a currency-tagged [`Money`] value.
+    pub fn previous_close_money(&self) -> Result<Option<Money>, DomainTypeError> {
+        let currency = self.typed_currency()?;
+        Ok(self.previous_close.map(|p| Money::new(p, currency)))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -652,6 +705,29 @@ pub struct MungerReport {
     pub provenance_summary: Vec<FieldProvenance>,
 }
 
+impl MungerReport {
+    /// Parses the report's ticker into a validated [`Ticker`] newtype.
+    pub fn typed_ticker(&self) -> Result<Ticker, DomainTypeError> {
+        Ticker::parse(&self.ticker)
+    }
+
+    /// Parses the report's optional SEC CIK into a validated 10-digit [`Cik`] newtype.
+    pub fn typed_cik(&self) -> Result<Option<Cik>, DomainTypeError> {
+        self.cik.as_deref().map(Cik::parse).transpose()
+    }
+
+    /// Parses the report's ISO-4217 currency code into a validated [`Currency`] newtype.
+    pub fn typed_currency(&self) -> Result<Currency, DomainTypeError> {
+        Currency::parse(&self.currency)
+    }
+
+    /// Returns the optional net debt as a currency-tagged [`Money`] value.
+    pub fn net_debt_money(&self) -> Result<Option<Money>, DomainTypeError> {
+        let currency = self.typed_currency()?;
+        Ok(self.net_debt.map(|d| Money::new(d, currency)))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Latticework {
     pub microeconomics: String,
@@ -685,6 +761,13 @@ pub struct Dossier {
     pub premortem: Vec<String>,
     pub open_questions: Vec<String>,
     pub human_judgment: HumanJudgment,
+}
+
+impl Dossier {
+    /// Parses the dossier's ticker into a validated [`Ticker`] newtype.
+    pub fn typed_ticker(&self) -> Result<Ticker, DomainTypeError> {
+        Ticker::parse(&self.ticker)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -751,6 +834,23 @@ pub struct DecisionJournal {
     pub benchmark_start_price: Option<Decimal>,
     pub positions: Vec<PaperPosition>,
     pub entries: Vec<JournalEntry>,
+}
+
+impl DecisionJournal {
+    /// Parses the journal's ISO-4217 currency code into a validated [`Currency`] newtype.
+    pub fn typed_currency(&self) -> Result<Currency, DomainTypeError> {
+        Currency::parse(&self.currency)
+    }
+
+    /// Returns the journal's starting cash as a currency-tagged [`Money`] value.
+    pub fn starting_cash_money(&self) -> Result<Money, DomainTypeError> {
+        Ok(Money::new(self.starting_cash, self.typed_currency()?))
+    }
+
+    /// Returns the journal's current cash balance as a currency-tagged [`Money`] value.
+    pub fn cash_balance_money(&self) -> Result<Money, DomainTypeError> {
+        Ok(Money::new(self.cash_balance, self.typed_currency()?))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -845,5 +945,75 @@ mod tests {
         assert!(parse_decimal_token("1e-29").is_err());
         assert!(parse_decimal_token("1e30").is_err());
         assert!(parse_decimal_token("NaN").is_err());
+    }
+
+    #[test]
+    fn model_typed_domain_boundaries_validate_and_preserve_json_wire_format() {
+        let company = CompanyEntry {
+            ticker: "brk.b".to_owned(),
+            name: "Berkshire Hathaway".to_owned(),
+            bucket: Bucket::Core,
+            source: DataSource::SecEdgar,
+            cik: Some("1067983".to_owned()),
+            currency: "usd".to_owned(),
+            circle: "Insurance / Capital Allocation".to_owned(),
+            too_hard_reason: None,
+            assumptions: ValuationAssumptions {
+                multiple_low: Decimal::from(15),
+                multiple_high: Decimal::from(20),
+                target_return_pct: Decimal::from(15),
+                expected_growth_pct: Decimal::from(8),
+                strike_price_override: None,
+            },
+        };
+        assert_eq!(company.typed_ticker().expect("ticker"), "BRK.B");
+        assert_eq!(
+            company.typed_cik().expect("cik").expect("some"),
+            "0001067983"
+        );
+        assert_eq!(company.typed_currency().expect("currency"), "USD");
+
+        let snap = PriceSnapshot {
+            schema_version: 1,
+            symbol: "aapl".to_owned(),
+            price: Decimal::from_str_exact("212.50").expect("dec"),
+            previous_close: Some(Decimal::from_str_exact("210.00").expect("dec")),
+            currency: "USD".to_owned(),
+            exchange: "Nasdaq".to_owned(),
+            market_time_ms: None,
+            fetched_at_ms: 1,
+            source_url: "https://example.com".to_owned(),
+        };
+        assert_eq!(snap.typed_symbol().expect("sym"), "AAPL");
+        let price = snap.price_money().expect("price money");
+        let prev = snap
+            .previous_close_money()
+            .expect("prev money")
+            .expect("some");
+        assert_eq!(
+            price.checked_sub(&prev).expect("diff").amount(),
+            Decimal::from_str_exact("2.50").expect("dec")
+        );
+
+        let journal = DecisionJournal {
+            schema_version: 1,
+            account_note: "PAPER RESEARCH".to_owned(),
+            currency: "usd".to_owned(),
+            starting_cash: Decimal::from(100_000),
+            cash_balance: Decimal::from(85_000),
+            benchmark_symbol: "^GSPC".to_owned(),
+            benchmark_start_price: None,
+            positions: Vec::new(),
+            entries: Vec::new(),
+        };
+        assert_eq!(journal.typed_currency().expect("curr"), "USD");
+        assert_eq!(
+            journal.starting_cash_money().expect("start").amount(),
+            Decimal::from(100_000)
+        );
+        assert_eq!(
+            journal.cash_balance_money().expect("cash").amount(),
+            Decimal::from(85_000)
+        );
     }
 }

@@ -1,0 +1,10 @@
+# Nextest configuration for Project M3.
+# Timing-sensitive latency assertions run exclusively so parallel test workers do not
+# cause false CPU-contention failures on shared CI runners.
+
+[profile.default]
+fail-fast = false
+
+[[profile.default.overrides]]
+filter = 'test(=lake::tests::watermarks_parquet_roundtrip_screening_and_peers_work_under_100ms)'
+threads-required = 'num-test-threads'
