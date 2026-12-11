@@ -5,7 +5,15 @@ description: Step-by-step live end-to-end QA playbook for Project M3 v0.6.5 (CLI
 
 # Project M3 Live QA Playbook (`v0.6.5`)
 
-Use this playbook to verify a real build of Project M3 end-to-end across `m3` CLI, live Alan LLM calls, `/mnt/m3` virtual filesystem tools, `m3 mcp` (full + `--read-only`), and `M3.app` desktop control IPC.
+Use this playbook to verify a real build of Project M3 end-to-end across live Alan LLM calls, `/mnt/m3` virtual filesystem tools, and `M3.app` desktop control IPC. Follow `thinksmart-workflow` (for `Operated runtime:` reporting) and `nsh-desktop` (for macOS desktop verification).
+
+> **Automated Baseline (Steps 2 & 4)**: Offline CLI JSON contracts (`m3 doctor`, `m3 research status`, `m3 status`) and full vs. `--read-only` `m3 mcp` JSON-RPC 2.0 contracts (40 tools vs. 24 read-only tools, `-32602` rejection, human-sovereignty preservation, zero stdout pollution) are **automated** in `crates/m3-cli/tests/qa_cli_mcp.rs`. Run:
+>
+> ```bash
+> cargo test -p m3-cli --test qa_cli_mcp
+> ```
+>
+> Only run the manual steps below when exercising **live LLM / Alan connectivity** (Step 3) or a **live `M3.app` window** (Step 5).
 
 ## Golden Rule: Zero Contamination of Real Workspace
 
@@ -97,18 +105,17 @@ EOF
 
 ---
 
-## Step 2: Verify `m3 doctor` & Stale Research Reclamation
+## Step 2: Verify `m3 doctor` & Stale Research Reclamation (Automated)
+
+Automated by `qa_step2_cli_json_doctor_research_status_and_watchlist` in `crates/m3-cli/tests/qa_cli_mcp.rs` (verifies isolated `workspace.root`, `alan_connection` & `stale_research_runs` checks, `research status` reclamation, and `m3 --json status`).
+
+If you also want to verify a **live** configured `alan_connection` against `$QA_WS`, run:
 
 ```bash
 M3_REPO_ROOT="$QA_WS" "$M3_BIN" --json doctor
-M3_REPO_ROOT="$QA_WS" "$M3_BIN" --json research status
 ```
 
-Pass criteria:
-- `data.workspace.root` points to `$QA_WS` (never the real repo `workbench/`).
-- `checks` includes `alan_connection` (`ok: true`, non-secret `masked_hint` in `data.alan_connection`).
-- `checks` includes `stale_research_runs` (`ok: true`, `0` stale runs).
-- `research status` returns `ok: true` and `data.reclaimed_stale_runs`.
+and confirm `checks` shows `alan_connection` `ok: true` with a non-secret `masked_hint`.
 
 ---
 
@@ -138,34 +145,14 @@ Pass criteria:
 
 ---
 
-## Step 4: Verify Full-Capability `m3 mcp` vs `--read-only`
+## Step 4: Verify Full-Capability `m3 mcp` vs `--read-only` (Automated)
 
-Probe both server modes over stdio JSON-RPC 2.0:
+Automated by `qa_step4_mcp_full_capability_and_read_only_contracts` in `crates/m3-cli/tests/qa_cli_mcp.rs`:
+- Default mode: 40 tools (24 `readOnlyHint: true`, 16 `readOnlyHint: false`, all `destructiveHint: false`), `m3_alan_status` / `m3_alan_session_show` / `m3_falsification_update` succeed while preserving `human_judgment.feynman_checked_at: null` and `my_stance`.
+- `--read-only` mode: 24 tools (`readOnlyHint: true` only) and JSON-RPC `-32602` rejection on write/action tools.
+- Pure JSON-RPC 2.0 lines on `stdout` (zero diagnostic pollution).
 
-```bash
-# 1. Default full-capability mode (expect 40 tools: 24 readOnlyHint=true, 16 readOnlyHint=false, all destructiveHint=false)
-printf '%s\n' \
-  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}' \
-  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"m3_alan_status","arguments":{}}}' \
-  '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"m3_alan_session_show","arguments":{"scope":"company:COST"}}}' \
-  '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"m3_falsification_update","arguments":{"ticker":"COST","action":"add","metric":"US/Canada renewal rate < 88%"}}}' \
-| M3_REPO_ROOT="$QA_WS" "$M3_BIN" mcp --workspace "$QA_WS"
-
-# 2. --read-only mode (expect 24 tools in tools/list, and -32602 rejection on action tools)
-printf '%s\n' \
-  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}' \
-  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"m3_watchlist_add","arguments":{"ticker":"MCO","bucket":"watch"}}}' \
-| M3_REPO_ROOT="$QA_WS" "$M3_BIN" mcp --workspace "$QA_WS" --read-only
-```
-
-Pass criteria:
-- Default mode: `id: 2` lists **40** tools; `id: 3`, `4`, `5` return `"isError": false`; `COST.json` in `$QA_WS` preserves `feynman_checked_at: null` and `my_stance`.
-- `--read-only` mode: `id: 2` lists **24** tools (every tool has `annotations.readOnlyHint == true`); `id: 3` returns JSON-RPC `"error": {"code": -32602, ...}`.
-- `stdout` contains pure JSON-RPC lines only (zero diagnostic pollution).
+Run `cargo test -p m3-cli --test qa_cli_mcp` (also executed by `just test`).
 
 ---
 

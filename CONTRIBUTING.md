@@ -6,7 +6,7 @@ Thank you for your interest in contributing to **M3**.
 
 - `crates/m3-core`: Zero-UI deterministic financial engine, SEC/Yahoo sync, DuckDB/Parquet lakehouse, proactive watchdog, Feynman coach, Industry Studio, storage manager, i18n, and self-updater.
 - `crates/m3-cli`: Structured schema-v1 JSON CLI (`m3`) and 40-tool MCP server (`m3 mcp`).
-- `apps/m3-nsh`: Native macOS desktop workbench built with Longbridge NSH `0.7.0`.
+- `apps/m3-nsh`: Native macOS desktop workbench built with Longbridge NSH `0.8.0` and `nsh-ui-sdk`.
 - `website`: Public Solid 2 + Vite 8 + Cloudflare Workers site and interactive workbench showcase (`m3.thinksmart.systems`).
 - `scripts`: macOS packaging, install (`scripts/install.sh`), release, and manifest tools.
 - `docs`: Architecture specs, Munger workflow, and Agent/MCP/CLI contracts.
@@ -28,22 +28,26 @@ Thank you for your interest in contributing to **M3**.
 
 ## Local Verification (Run Before Opening a PR)
 
-Match the CI workflow (`.github/workflows/ci.yml`):
+Use the canonical `just` targets matching `.github/workflows/ci.yml` (see [AGENTS.md](./AGENTS.md) and the org-wide `thinksmart-workflow` / `nsh-desktop` skills for the full verification ladder and `Operated runtime:` reporting rules):
 
 ```bash
-# 1. Formatting and strict Clippy
-cargo fmt --all -- --check
-cargo clippy --workspace --locked --all-targets -- -D warnings
+# 1. Quality gate (fmt, clippy, source-size, crate-DAG arch, governance self-tests)
+just quality
 
-# 2. Full Rust test suite
-cargo test --workspace --locked -j 4
+# 2. Type-check, governance self-tests, XBRL Decimal cross-check, and full Rust test suite
+just check
+just test
 
-# 3. Release script syntax & plist validation
+# 3. Dependency & formal checks (when touching Cargo.toml / formal/)
+just deny
+just formal-check
+
+# 4. Release script syntax & plist validation (when touching scripts/ or Info.plist)
 bash -n scripts/assemble-macos-release.sh scripts/install.sh scripts/release.sh apps/m3-nsh/build.sh apps/m3-nsh/m3
 /usr/bin/plutil -lint apps/m3-nsh/Info.plist
 python3 scripts/generate-release-manifest.py --help >/dev/null
 
-# 4. If you touched website/
+# 5. If you touched website/
 pnpm --dir website build
 ```
 
