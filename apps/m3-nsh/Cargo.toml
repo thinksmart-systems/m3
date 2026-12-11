@@ -10,11 +10,9 @@ publish = false
 
 [dependencies]
 anyhow = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 log = "0.4"
 m3-cli = { path = "../../crates/m3-cli" }
 m3-core = { path = "../../crates/m3-core" }
-nsh-base = "0.8.0"
 nsh-core = { version = "0.8.0", features = ["svg"] }
 nsh-ui-agent = { git = "https://github.com/realmorrisliu/nsh-ui-sdk.git", tag = "v0.9.0" }
 nsh-ui-nsh = { git = "https://github.com/realmorrisliu/nsh-ui-sdk.git", tag = "v0.9.0" }
