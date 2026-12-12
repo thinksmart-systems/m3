@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+unset M3_QUALITY_BASE_REF M3_QUALITY_ROOT M3_QUALITY_GIT_DIR
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SIZE_SCRIPT="$ROOT/scripts/check-rust-source-size.sh"
 ARCH_SCRIPT="$ROOT/scripts/check-rust-architecture.sh"

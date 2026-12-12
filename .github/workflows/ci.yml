@@ -46,11 +46,9 @@ jobs:
           cargo clippy --workspace --locked --all-targets -- -D warnings
 
       - name: Run governance ratchets and self-tests
-        env:
-          M3_QUALITY_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          ./scripts/check-rust-source-size.sh
-          ./scripts/check-rust-architecture.sh
+          M3_QUALITY_BASE_REF="${{ github.event.pull_request.base.sha || github.event.before }}" ./scripts/check-rust-source-size.sh
+          M3_QUALITY_BASE_REF="${{ github.event.pull_request.base.sha || github.event.before }}" ./scripts/check-rust-architecture.sh
           ./scripts/test-governance-scripts.sh
 
       - name: Install cargo-deny and cargo-machete
