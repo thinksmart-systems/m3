@@ -270,23 +270,21 @@ pub(crate) fn is_non_common_ticker(ticker: &str, sibling_tickers: &[String]) -> 
         .collect();
 
     if norm_siblings.iter().any(|sib| {
-        sib.len() < upper.len()
-            && upper.starts_with(sib)
-            && matches!(
-                &upper[sib.len()..],
-                "W" | "WW" | "WS" | "WT" | "WU" | "WZ" | "R" | "U" | "Z"
-            )
+        matches!(
+            upper.strip_prefix(sib),
+            Some("W" | "WW" | "WS" | "WT" | "WU" | "WZ" | "R" | "U" | "Z")
+        )
     }) {
         return true;
     }
 
     if norm_siblings.iter().any(|sib| {
-        (2..=4).contains(&sib.len())
-            && !is_non_common_syntax_only(sib)
-            && sib.len() < upper.len()
-            && matches!(upper.len() - sib.len(), 1 | 2)
-            && upper.starts_with(sib)
-            && !are_verified_common_share_class_siblings(&upper, sib, &norm_siblings)
+        upper.strip_prefix(sib).is_some_and(|suffix| {
+            (2..=4).contains(&sib.len())
+                && !is_non_common_syntax_only(sib)
+                && matches!(suffix.len(), 1 | 2)
+                && !are_verified_common_share_class_siblings(&upper, sib, &norm_siblings)
+        })
     }) {
         return true;
     }
@@ -1322,6 +1320,7 @@ mod tests {
     mod row;
     mod share_classes;
     mod statistics;
+    mod ticker_classification;
     use row::annual_row;
 
     #[test]
