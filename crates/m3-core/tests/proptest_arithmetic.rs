@@ -8,6 +8,21 @@ use m3_core::{
 use proptest::prelude::*;
 use rust_decimal::Decimal;
 
+#[test]
+fn sandbox_requires_positive_earnings_for_fair_value_and_positive_price_for_yield() {
+    let sandbox = |earnings, price| {
+        evaluate_sandbox(earnings, price, Decimal::TEN, Decimal::TEN, Decimal::ONE)
+    };
+    for invalid in [None, Some(Decimal::ZERO), Some(-Decimal::ONE)] {
+        assert!(sandbox(invalid, Some(Decimal::TEN)).fair_value.is_none());
+        let no_yield = sandbox(Some(Decimal::TEN), invalid);
+        assert_eq!(no_yield.fair_value, Some(Decimal::from(100)));
+        assert!(no_yield.strict_fcf_yield_pct.is_none());
+        assert!(no_yield.implied_growth_for_target_pct.is_none());
+        assert!(no_yield.expected_total_return_pct.is_none());
+    }
+}
+
 fn arb_decimal_reasonable() -> impl Strategy<Value = Decimal> {
     (-999_999_999_999i64..=999_999_999_999i64, 0u32..=6u32)
         .prop_map(|(m, scale)| Decimal::new(m, scale))

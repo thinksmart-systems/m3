@@ -225,9 +225,5 @@ jobs:
       - name: Install Quint CLI
         run: npm install -g @informalsystems/quint@0.35.0
 
-      - name: Verify Quint formal specifications
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          command -v quint >/dev/null 2>&1
-          just formal-check
+      - name: Check Quint formal specifications
+        run: just formal-check

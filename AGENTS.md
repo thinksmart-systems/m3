@@ -48,7 +48,7 @@ Project M3 当前处于 **`v0.6.5` 统一 Alan 芒格价值研究工作台已交
 
 完整验证阶梯、Change Impact Gate 流程与 `Operated runtime:` 报告规范见 **`tm`**。本仓库对应的 `just` 入口与 M3 专属棘轮参数：
 
-- **常用门禁**：`just quality`（`fmt-check` + `lint` + `source-size` + `arch` + `governance-test`）、`just check`（含 `scripts/verify-xbrl-decimal.py`）、`just test`、`just deny`、`just unused-deps`、`just formal-check`（`formal/risk_engine.qnt` 与 `formal/backtest_pit.qnt`）。
+- **常用门禁**：`just quality`（`fmt-check` + `lint` + `source-size` + `arch` + `governance-test`）、`just check`（含 `scripts/verify-xbrl-decimal.py`）、`just test`、`just deny`、`just unused-deps`、`just formal-check`（`formal/` 下模型的类型检查、固定轨迹和有界模拟）。
 - **源文件体量棘轮**：`scripts/check-rust-source-size.sh` 限制新增 `.rs` ≤ `1,500` 行；`scripts/rust-source-size-baseline.txt` 只允许缩减。
 - **Crate DAG 与安全门控棘轮**：`scripts/check-rust-architecture.sh` + `scripts/rust-dependency-baseline.txt` 强制 `m3-core` 零 UI/`nsh` 依赖、`m3-cli` 仅依赖 `m3-core`，以及全 workspace 零券商 SDK 依赖（Staged Safety Gate）。
 - 保持 `CLAUDE.md` 为指向 `AGENTS.md` 的符号链接。
