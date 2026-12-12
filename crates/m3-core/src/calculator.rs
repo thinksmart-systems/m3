@@ -545,10 +545,7 @@ pub(crate) fn guards_from_provenance(
     }
 }
 
-pub(crate) fn are_consecutive_fiscal_rows(rows_asc: &[&AnnualMetricRow]) -> bool {
-    if rows_asc.len() <= 1 {
-        return true;
-    }
+fn are_consecutive_fiscal_rows(rows_asc: &[AnnualMetricRow]) -> bool {
     for pair in rows_asc.windows(2) {
         let (Ok(d0), Ok(d1)) = (
             edgar::parse_date_days(&pair[0].period_end),
@@ -563,12 +560,11 @@ pub(crate) fn are_consecutive_fiscal_rows(rows_asc: &[&AnnualMetricRow]) -> bool
     true
 }
 
-pub(crate) fn last_5_years_consecutive(rows: &[AnnualMetricRow]) -> bool {
-    if rows.len() < 5 {
-        return false;
-    }
-    let slice: Vec<&AnnualMetricRow> = rows[rows.len() - 5..].iter().collect();
-    are_consecutive_fiscal_rows(&slice)
+pub(crate) fn last_consecutive_five_years(
+    rows: &[AnnualMetricRow],
+) -> Option<&[AnnualMetricRow; 5]> {
+    rows.last_chunk::<5>()
+        .filter(|last_five| are_consecutive_fiscal_rows(last_five.as_slice()))
 }
 
 pub(crate) fn from_annual(a: &AnnualFinancials) -> AnnualMetricRow {
@@ -892,40 +888,18 @@ fn build_report_from_metrics_with_basis(
     let ttm_row = inputs.ttm.as_ref().map(|t| t.row.clone());
     let latest_ytd = inputs.ttm.as_ref().map(|t| t.latest_ytd.clone());
 
-    let last5_asc: Vec<&AnnualMetricRow> = annual_rows
-        .iter()
-        .rev()
-        .take(5)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    let consecutive_5y = last5_asc.len() == 5 && are_consecutive_fiscal_rows(&last5_asc);
-    let roic_vals: Vec<Decimal> = last5_asc.iter().filter_map(|r| r.roic_pct).collect();
-    let (roic_5y_avg_pct, roic_5y_stddev_pct) = if consecutive_5y && roic_vals.len() == 5 {
-        mean_and_stddev(&roic_vals)
-            .map(|(m, s)| (Some(m), Some(s)))
-            .unwrap_or((None, None))
-    } else {
-        (None, None)
+    let last_five = last_consecutive_five_years(&annual_rows);
+    let stats = |metric: fn(&AnnualMetricRow) -> Option<Decimal>| {
+        last_five
+            .and_then(|rows| rows.iter().map(metric).collect::<Option<Vec<_>>>())
+            .and_then(|values| mean_and_stddev(&values))
+            .map_or((None, None), |(mean, spread)| (Some(mean), Some(spread)))
     };
-
-    let gm_vals: Vec<Decimal> = last5_asc
-        .iter()
-        .filter_map(|r| r.gross_margin_pct)
-        .collect();
-    let (gross_margin_5y_avg_pct, gross_margin_5y_stddev_pct) =
-        if consecutive_5y && gm_vals.len() == 5 {
-            mean_and_stddev(&gm_vals)
-                .map(|(m, s)| (Some(m), Some(s)))
-                .unwrap_or((None, None))
-        } else {
-            (None, None)
-        };
+    let (roic_5y_avg_pct, roic_5y_stddev_pct) = stats(|row| row.roic_pct);
+    let (gross_margin_5y_avg_pct, gross_margin_5y_stddev_pct) = stats(|row| row.gross_margin_pct);
 
     let share_span_ok = |start_idx: usize, end_idx: usize, min_days: i64, max_days: i64| -> bool {
-        let slice: Vec<&AnnualMetricRow> = annual_rows[start_idx..=end_idx].iter().collect();
-        if !are_consecutive_fiscal_rows(&slice) {
+        if !are_consecutive_fiscal_rows(&annual_rows[start_idx..=end_idx]) {
             return false;
         }
         let (Ok(d0), Ok(d1)) = (

@@ -731,24 +731,12 @@ pub(crate) fn build_parsed_universe_row_with_latest_prov(
             .warnings
             .iter()
             .any(|w| w.code == "SHARE_BASIS_MISMATCH");
-    let consecutive_5y =
-        report.annual_rows.len() >= 5 && calculator::last_5_years_consecutive(&report.annual_rows);
+    let last_five = calculator::last_consecutive_five_years(&report.annual_rows);
+    let consecutive_5y = last_five.is_some();
     let stale_financials = report.annual_rows.is_empty()
         || is_filing_stale(report.latest_filing_end.as_deref(), now_ms);
-    let has_5y_roic = consecutive_5y
-        && report
-            .annual_rows
-            .iter()
-            .rev()
-            .take(5)
-            .all(|r| r.roic_pct.is_some());
-    let has_5y_gm = consecutive_5y
-        && report
-            .annual_rows
-            .iter()
-            .rev()
-            .take(5)
-            .all(|r| r.gross_margin_pct.is_some());
+    let has_5y_roic = last_five.is_some_and(|rows| rows.iter().all(|r| r.roic_pct.is_some()));
+    let has_5y_gm = last_five.is_some_and(|rows| rows.iter().all(|r| r.gross_margin_pct.is_some()));
 
     let mut warnings = report.warnings.clone();
     if share_basis_mismatch && !warnings.iter().any(|w| w.code == "SHARE_BASIS_MISMATCH") {
