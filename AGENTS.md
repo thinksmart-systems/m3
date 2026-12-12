@@ -5,11 +5,11 @@
 本仓库遵循 ThinkSmart Systems 统一工程规范，通用流程不在此重复展开，请按当前阶段按需加载以下组织级 skill：
 
 - **`tm`**（`thinksmart-systems/.agents/skills/tm/SKILL.md`）：分支/Worktree 生命周期、PR 与 Squash Merge、7 层验证阶梯、Change Impact Gate、`Operated runtime:` 声明、Rust 护栏（lints/ratchets/property/fuzz/mutation/formal）与 OpenSpec 协作纪律。
-- **`nsh-desktop`**（`thinksmart-systems/.agents/skills/nsh-desktop/SKILL.md`）：Longbridge NSH `0.8.0` + `nsh-ui-sdk` 桌面架构与测试规范（core 零 UI 隔离、macOS/ObjC FFI 隔离、薄视图层、原子持久化、headless/实窗验证）。
+- **`nsh-desktop`**（`thinksmart-systems/.agents/skills/nsh-desktop/SKILL.md`）：Longbridge NSH `0.9.0` + `nsh-ui-sdk` 桌面架构与测试规范（core 零 UI 隔离、macOS/ObjC FFI 隔离、薄视图层、原子持久化、headless/实窗验证）。
 
 ## 1. 项目阶段与定位
 
-Project M3 当前处于 **`v0.6.5` 统一 Alan 芒格价值研究工作台已交付，迈向 `v0.7 → v1.0` 自主投研与受控程序化交易闭环** 的演进阶段。桌面界面使用 Longbridge NSH `0.8.0` + `nsh-ui-sdk`（`apps/m3-nsh`），确定性内核位于 `crates/m3-core`（macOS 主力 + iOS-ready `M3Paths` 抽象，零 UI 框架依赖），命令行入口位于 `crates/m3-cli`（`m3`）。
+Project M3 当前处于 **`v0.6.5` 统一 Alan 芒格价值研究工作台已交付，迈向 `v0.7 → v1.0` 自主投研与受控程序化交易闭环** 的演进阶段。桌面界面使用 Longbridge NSH `0.9.0` + `nsh-ui-sdk`（`apps/m3-nsh`），确定性内核位于 `crates/m3-core`（macOS 主力 + iOS-ready `M3Paths` 抽象，零 UI 框架依赖），命令行入口位于 `crates/m3-cli`（`m3`）。
 
 - 先读 [README.md](README.md)、[ROADMAP.md](ROADMAP.md)、[CONTEXT.md](CONTEXT.md)、[docs/architecture.md](docs/architecture.md)、[docs/v2-architecture.md](docs/v2-architecture.md) 与 [docs/munger-workflow.md](docs/munger-workflow.md)。
 - 区分已核验的一手财报事实（`data/munger/`）、AI 跨学科草稿（`dossier.draft_source`）、用户确认的判断（`dossier.human_judgment`）与决策账本记录（`workbench/journal.json`）。

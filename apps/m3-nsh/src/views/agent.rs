@@ -35,7 +35,7 @@ pub fn register_alan_controls(store: AppStore) {
     use crate::control_ipc::{
         format_alan_scope, parse_alan_scope, set_alan_scope_preserving_closed,
     };
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         ActionOutcome, AgentItem, AgentScope, ComboboxPartsConfig, InputPartsConfig,
         SwitchPartsConfig, TabsPartsConfig, use_combobox_parts, use_input_parts, use_switch_parts,
         use_tabs_parts, with_agent_scope,
@@ -228,7 +228,7 @@ fn render_alan_canvas_topbar(store: AppStore) -> View {
             let scope_txt = scope_pill_label(store, &scope, l);
 
             let alan_pin =
-                nsh_ui_nsh::use_part::<nsh_ui_nsh::SwitchParts>(crate::agent_bridge::ids::ALAN_PIN);
+                nsh_ui_sdk::use_part::<nsh_ui_sdk::SwitchParts>(crate::agent_bridge::ids::ALAN_PIN);
             let pin_btn = view()
                 .px(px(6.0))
                 .py(px(4.0))
@@ -326,7 +326,7 @@ fn render_alan_canvas_topbar(store: AppStore) -> View {
                 .child(dynamic(move || {
                     let l = store.lang.get();
                     let active_tab = store.alan_canvas_tab.get();
-                    if let Some(ref canvas_tabs) = nsh_ui_nsh::use_part::<nsh_ui_nsh::TabsParts>(
+                    if let Some(ref canvas_tabs) = nsh_ui_sdk::use_part::<nsh_ui_sdk::TabsParts>(
                         crate::agent_bridge::ids::ALAN_CANVAS_TAB,
                     ) {
                         canvas_tabs.bind_list(seg_group()).children(
@@ -339,7 +339,7 @@ fn render_alan_canvas_topbar(store: AppStore) -> View {
                                         Some((VIOLET_FG, VIOLET_BG)),
                                         false,
                                     ),
-                                    nsh_ui_nsh::AgentChoice::to_wire(&tab),
+                                    nsh_ui_sdk::AgentChoice::to_wire(&tab),
                                     label,
                                 )
                             }),

@@ -1,12 +1,12 @@
-//! Thin `nsh-agent/0.3` coordinator for Project M3 (`apps/m3-nsh`), powered by `nsh-ui-sdk v0.9.0`.
+//! Thin `nsh-agent/0.3` coordinator for Project M3 (`apps/m3-nsh`), powered by `nsh-ui-sdk`.
 //!
 //! All 22 semantic controls live in their owning view modules via `use_*_parts`,
 //! `use_part`, and `use_revealed_scope_unit`, leaving this file as a pure
 //! coordinator + IPC dispatcher with zero manual shadow registration.
 
 use crate::stores::AppStore;
-use nsh_ui_agent::{IpcRequest, IpcResponse};
-use nsh_ui_nsh::{AgentRegistry, dispatch_ipc_request, fail_closed_confirm_policy, use_agent_root};
+use nsh_ui_sdk::nsh_ui_agent::{IpcRequest, IpcResponse};
+use nsh_ui_sdk::{AgentRegistry, dispatch_ipc_request, fail_closed_confirm_policy, use_agent_root};
 
 /// Stable semantic control identifiers preserved for agents and scripts.
 pub mod ids {
@@ -38,7 +38,7 @@ pub mod ids {
     pub const GOV_REMOVE_FROM_CIRCLE: &str = "m3.governance.remove_from_circle";
 }
 
-/// Ensures an ambient [`AgentRegistry`] & [`nsh_ui_nsh::AgentLayerStack`] exist on
+/// Ensures an ambient [`AgentRegistry`] & [`nsh_ui_sdk::AgentLayerStack`] exist on
 /// the root owner and mounts M3's declarative semantic Parts from their owning views.
 pub fn install_agent_bridge(store: AppStore) -> AgentRegistry {
     let registry = use_agent_root();

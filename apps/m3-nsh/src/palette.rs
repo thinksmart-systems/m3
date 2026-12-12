@@ -1054,7 +1054,7 @@ pub fn morphing_topbar_command_box(store: AppStore, breadcrumb: Memo<String>) ->
                                             )
                                             .child({
                                                 let palette_parts =
-                                                    nsh_ui_nsh::use_part::<nsh_ui_nsh::InputParts>(
+                                                    nsh_ui_sdk::use_part::<nsh_ui_sdk::InputParts>(
                                                         crate::agent_bridge::ids::WORKSPACE_PALETTE_QUERY,
                                                     );
                                                 let palette_set = palette_parts.clone();

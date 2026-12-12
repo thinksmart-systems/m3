@@ -30,7 +30,7 @@ fn render_settings_tabs_control(store: AppStore) -> View {
             (SettingsTab::Ai, Some((VIOLET_FG, VIOLET_BG))),
             (SettingsTab::Data, Some((SKY_FG, SKY_BG))),
         ];
-        if let Some(ref tabs_parts) = nsh_ui_nsh::use_part::<nsh_ui_nsh::TabsParts>(
+        if let Some(ref tabs_parts) = nsh_ui_sdk::use_part::<nsh_ui_sdk::TabsParts>(
             crate::agent_bridge::ids::PREFS_SETTINGS_TAB,
         ) {
             tabs_parts
@@ -38,7 +38,7 @@ fn render_settings_tabs_control(store: AppStore) -> View {
                 .children(items.into_iter().map(|(tab, accent)| {
                     tabs_parts.bind_trigger(
                         seg_tab_view(tab.label_for(l), cur == tab, accent, false),
-                        nsh_ui_nsh::AgentChoice::to_wire(&tab),
+                        nsh_ui_sdk::AgentChoice::to_wire(&tab),
                         tab.label_for(l),
                     )
                 }))
@@ -83,7 +83,7 @@ fn render_settings_tab_body(store: AppStore, ver_for_body: String) -> View {
 }
 
 fn mount_preferences_parts(store: AppStore) {
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         AgentItem, AgentScope, InputPartsConfig, SelectPartsConfig, TabsPartsConfig,
         use_input_parts, use_select_parts, use_tabs_parts, with_agent_scope,
     };
@@ -138,12 +138,12 @@ fn mount_preferences_parts(store: AppStore) {
     );
 }
 
-/// Registers the cold-start `Settings Modal` [`nsh_ui_nsh::DialogParts`] disclosure
-/// layer paired with [`nsh_ui_nsh::use_revealed_scope_unit`] so Preferences parts mount
+/// Registers the cold-start `Settings Modal` [`nsh_ui_sdk::DialogParts`] disclosure
+/// layer paired with [`nsh_ui_sdk::use_revealed_scope_unit`] so Preferences parts mount
 /// reactively on open and flush synchronously on Agent auto-reveal.
 pub fn register_settings_controls(store: AppStore) {
     use crate::components::animate_shell_spring;
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         AgentChoice, AgentItem, DialogPartsConfig, OffPageDescriptor, use_dialog_parts,
         use_revealed_scope_unit,
     };
@@ -196,7 +196,7 @@ pub fn register_settings_controls(store: AppStore) {
 
 /// Renders Preferences & Guardrails (`⌘,`) as a centered Obsidian modal dialog over the workspace.
 pub fn settings_modal_overlay(store: AppStore) -> impl IntoElement {
-    let settings_dialog = nsh_ui_nsh::use_part::<nsh_ui_nsh::DialogParts>(
+    let settings_dialog = nsh_ui_sdk::use_part::<nsh_ui_sdk::DialogParts>(
         crate::agent_bridge::ids::PREFS_SETTINGS_OPEN,
     );
 
@@ -399,7 +399,7 @@ pub fn settings_view(store: AppStore) -> impl IntoElement {
 
 fn render_language_card(store: AppStore) -> View {
     let lang_parts =
-        nsh_ui_nsh::use_part::<nsh_ui_nsh::SelectParts>(crate::agent_bridge::ids::PREFS_LANGUAGE);
+        nsh_ui_sdk::use_part::<nsh_ui_sdk::SelectParts>(crate::agent_bridge::ids::PREFS_LANGUAGE);
     section_block(
         move || {
             store
@@ -1531,8 +1531,8 @@ pub(crate) fn render_alan_connection_card(store: AppStore) -> View {
                                         )
                                         .masked(true)
                                         .w_full();
-                                        let bound_key = if let Some(ref ip) = nsh_ui_nsh::use_part::<
-                                            nsh_ui_nsh::InputParts,
+                                        let bound_key = if let Some(ref ip) = nsh_ui_sdk::use_part::<
+                                            nsh_ui_sdk::InputParts,
                                         >(
                                             crate::agent_bridge::ids::PREFS_ALAN_API_KEY,
                                         ) {
@@ -1800,8 +1800,8 @@ pub(crate) fn render_alan_connection_card(store: AppStore) -> View {
                                     )
                                     .masked(true)
                                     .w_full();
-                                    let bound_express = if let Some(ref ip) = nsh_ui_nsh::use_part::<
-                                        nsh_ui_nsh::InputParts,
+                                    let bound_express = if let Some(ref ip) = nsh_ui_sdk::use_part::<
+                                        nsh_ui_sdk::InputParts,
                                     >(
                                         crate::agent_bridge::ids::PREFS_ALAN_API_KEY,
                                     ) {

@@ -6,7 +6,7 @@ Thank you for your interest in contributing to **M3**.
 
 - `crates/m3-core`: Zero-UI deterministic financial engine, SEC/Yahoo sync, DuckDB/Parquet lakehouse, proactive watchdog, Feynman coach, Industry Studio, storage manager, i18n, and self-updater.
 - `crates/m3-cli`: Structured schema-v1 JSON CLI (`m3`) and 40-tool MCP server (`m3 mcp`).
-- `apps/m3-nsh`: Native macOS desktop workbench built with Longbridge NSH `0.8.0` and `nsh-ui-sdk`.
+- `apps/m3-nsh`: Native macOS desktop workbench built with Longbridge NSH `0.9.0` and `nsh-ui-sdk`.
 - `website`: Public Solid 2 + Vite 8 + Cloudflare Workers site and interactive workbench showcase (`m3.thinksmart.systems`).
 - `scripts`: macOS packaging, install (`scripts/install.sh`), release, and manifest tools.
 - `docs`: Architecture specs, Munger workflow, and Agent/MCP/CLI contracts.

@@ -22,13 +22,13 @@ use m3_core::lake::{UniverseDrawerDetails, UniverseRow};
 use m3_core::lake_l1::{SignalEvidence, SignalInboxRow, SignalStatus};
 use m3_core::model::{Bucket, WarningSeverity};
 use nsh_core::prelude::*;
-use nsh_ui_nsh::AgentChoice;
+use nsh_ui_sdk::AgentChoice;
 use rust_decimal::Decimal;
 use std::collections::HashMap;
 
 /// Renders the Event-Driven L1 Briefing Inbox (`⌘1`).
 pub fn inbox_view(store: AppStore) -> impl IntoElement {
-    use nsh_ui_nsh::{AgentScope, TabsPartsConfig, use_tabs_parts, with_agent_scope};
+    use nsh_ui_sdk::{AgentScope, TabsPartsConfig, use_tabs_parts, with_agent_scope};
 
     let filter_tabs = with_agent_scope(
         AgentScope::section("Workspace")
@@ -251,7 +251,7 @@ fn kpi_stat_inline(label: &str, value: String, color: u32) -> View {
         )
 }
 
-fn render_inbox_filter_bar(store: AppStore, filter_tabs: nsh_ui_nsh::TabsParts) -> View {
+fn render_inbox_filter_bar(store: AppStore, filter_tabs: nsh_ui_sdk::TabsParts) -> View {
     view_filter_strip()
         .child(dynamic(move || {
             let l = store.lang.get();

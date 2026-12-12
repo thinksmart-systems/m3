@@ -34,7 +34,7 @@ use rust_decimal::Decimal;
 pub fn register_company_controls(store: AppStore) {
     use std::collections::BTreeMap;
 
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         ActionOutcome, AgentItem, AgentScope, ComboboxPartsConfig, SwitchPartsConfig,
         TabsPartsConfig, use_combobox_parts, use_switch_parts, use_tabs_parts, with_agent_scope,
     };
@@ -696,7 +696,7 @@ fn rich_top_bar(store: AppStore) -> View {
                     },
                 ));
 
-                let company_basis = nsh_ui_nsh::use_part::<nsh_ui_nsh::SwitchParts>(
+                let company_basis = nsh_ui_sdk::use_part::<nsh_ui_sdk::SwitchParts>(
                     crate::agent_bridge::ids::COMPANY_BASIS,
                 );
                 let basis_ttm = company_basis.clone();
@@ -732,7 +732,7 @@ fn rich_top_bar(store: AppStore) -> View {
                 );
             }
 
-            let company_tabs = nsh_ui_nsh::use_part::<nsh_ui_nsh::TabsParts>(
+            let company_tabs = nsh_ui_sdk::use_part::<nsh_ui_sdk::TabsParts>(
                 crate::agent_bridge::ids::COMPANY_TABS,
             );
             let memo_label = l.t("1 财报与活研报", "1 Financials & Memo");
@@ -746,7 +746,7 @@ fn rich_top_bar(store: AppStore) -> View {
                             None,
                             false,
                         ),
-                        nsh_ui_nsh::AgentChoice::to_wire(&CompanyViewTab::FinancialsMemo),
+                        nsh_ui_sdk::AgentChoice::to_wire(&CompanyViewTab::FinancialsMemo),
                         memo_label,
                     ))
                     .child(ct.bind_trigger(
@@ -756,7 +756,7 @@ fn rich_top_bar(store: AppStore) -> View {
                             None,
                             false,
                         ),
-                        nsh_ui_nsh::AgentChoice::to_wire(&CompanyViewTab::XbrlInspector),
+                        nsh_ui_sdk::AgentChoice::to_wire(&CompanyViewTab::XbrlInspector),
                         xbrl_label,
                     ))
             } else {

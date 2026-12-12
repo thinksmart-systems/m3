@@ -638,7 +638,7 @@ pub fn build_app_menus(lang: UiLang, channel: ReleaseChannel, store: AppStore) -
 
 /// Copies `text` to the system clipboard and shows a toast notice.
 pub fn copy_text_with_notice(store: AppStore, text: String, label: &str) {
-    drop(set_clipboard(text.clone()));
+    drop(set_clipboard_text(text.clone()));
     let l = store.lang.get_untracked();
     store.set_info_notice(format!("{} ({label}): {text}", l.t("已复制", "Copied")));
 }
@@ -646,7 +646,7 @@ pub fn copy_text_with_notice(store: AppStore, text: String, label: &str) {
 /// Reads the system clipboard asynchronously and delivers the text to `on_read`.
 pub fn read_clipboard_async(on_read: impl FnOnce(String) + 'static) {
     crate::stores::async_bridge::spawn_detached(async move {
-        let s = clipboard_string().await;
+        let s = clipboard_text().await;
         on_read(s);
     });
 }
