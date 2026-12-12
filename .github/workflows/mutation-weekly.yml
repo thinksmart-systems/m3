@@ -82,3 +82,39 @@ jobs:
           path: mutants.out
           retention-days: 14
           if-no-files-found: warn
+
+  verify-results:
+    name: Verify complete mutation results
+    needs: mutants
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: mutants-out-shard-*
+          path: reports
+
+      - name: Reject incomplete or empty mutation runs
+        run: |
+          caught_total=0
+          for shard in 0 1 2 3; do
+            report="reports/mutants-out-shard-$shard"
+            expected=$(jq -er 'if type == "array" then length else error("invalid mutant list") end' "$report/mutants.json")
+            # Round-robin shards may be empty when a focused run has fewer than four candidates.
+            if [ "$expected" -eq 0 ]; then
+              continue
+            fi
+            if ! caught=$(jq -er --argjson expected "$expected" '
+              select(.outcomes[0].scenario == "Baseline" and .outcomes[0].summary == "Success"
+                and .total_mutants == $expected and .missed == 0 and .timeout == 0
+                and (.caught + .unviable) == $expected)
+              | .caught
+            ' "$report/outcomes.json"); then
+              echo "::error::Incomplete mutation results in shard $shard"
+              exit 1
+            fi
+            caught_total=$((caught_total + caught))
+          done
+          if [ "$caught_total" -eq 0 ]; then
+            echo "::error::No mutants were caught across the four shards"
+            exit 1
+          fi
