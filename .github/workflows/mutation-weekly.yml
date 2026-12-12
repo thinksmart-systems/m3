@@ -25,9 +25,13 @@ env:
 
 jobs:
   mutants:
-    name: Mutation Testing (m3-core)
+    name: Mutation Testing (m3-core, shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@v7
 
@@ -43,34 +47,38 @@ jobs:
           workspaces: "."
 
       - name: Install cargo-mutants
-        uses: taiki-e/install-action@cargo-mutants
+        uses: taiki-e/install-action@v2
+        with:
+          # Every shard must enumerate mutants with the same version.
+          tool: cargo-mutants@27.1.0
 
       - name: Run cargo mutants on target file
         env:
           MUTATE_FILE: ${{ inputs.mutate_file || 'crates/m3-core/src/calculator.rs' }}
+          MUTATION_SHARD: ${{ matrix.shard }}/4
         run: |
-          echo "Running cargo-mutants on: ${MUTATE_FILE}"
+          echo "Running cargo-mutants on ${MUTATE_FILE} (shard ${MUTATION_SHARD})"
           if [ "${MUTATE_FILE}" = "crates/m3-core/src/calculator.rs" ]; then
-            cargo mutants \
-              --package m3-core \
-              --file "${MUTATE_FILE}" \
-              --timeout 30 \
-              --no-shuffle \
-              -- --lib calculator:: --locked
+            test_args=(--lib calculator:: --locked)
+            timeout=30
           else
-            cargo mutants \
-              --package m3-core \
-              --file "${MUTATE_FILE}" \
-              --timeout 60 \
-              --no-shuffle \
-              -- --lib --locked
+            test_args=(--lib --locked)
+            timeout=60
           fi
+          cargo mutants \
+            --package m3-core \
+            --file "${MUTATE_FILE}" \
+            --timeout "$timeout" \
+            --shard "$MUTATION_SHARD" \
+            --sharding round-robin \
+            --no-shuffle \
+            -- "${test_args[@]}"
 
       - name: Upload mutants.out report
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: mutants-out
+          name: mutants-out-shard-${{ matrix.shard }}
           path: mutants.out
           retention-days: 14
           if-no-files-found: warn
