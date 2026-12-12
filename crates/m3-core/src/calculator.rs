@@ -431,6 +431,15 @@ struct RowInputs {
     cash_unavailable: bool,
 }
 
+pub(crate) fn cash_flow_metrics(
+    ocf: Decimal,
+    capex: Decimal,
+    sbc: Option<Decimal>,
+) -> (Decimal, Option<Decimal>) {
+    let fcf = ocf - capex;
+    (fcf, sbc.map(|amount| fcf - amount))
+}
+
 fn compute_row(inp: RowInputs) -> AnnualMetricRow {
     let gross_margin_pct = if inp.revenue > Decimal::ZERO {
         Some((inp.gross_profit / inp.revenue) * hundred())
@@ -468,8 +477,8 @@ fn compute_row(inp: RowInputs) -> AnnualMetricRow {
             None
         };
 
-    let fcf = inp.ocf - inp.capex;
-    let strict_oe_val = inp.ocf - inp.capex - inp.sbc;
+    let sbc = (!inp.sbc_unavailable).then_some(inp.sbc);
+    let (fcf, strict_owner_earnings) = cash_flow_metrics(inp.ocf, inp.capex, sbc);
     let sbc_to_ocf_pct = if !inp.sbc_unavailable && inp.ocf > Decimal::ZERO {
         Some((inp.sbc / inp.ocf) * hundred())
     } else {
@@ -493,8 +502,8 @@ fn compute_row(inp: RowInputs) -> AnnualMetricRow {
         ocf: inp.ocf,
         capex: inp.capex,
         fcf,
-        sbc: (!inp.sbc_unavailable).then_some(inp.sbc),
-        strict_owner_earnings: (!inp.sbc_unavailable).then_some(strict_oe_val),
+        sbc,
+        strict_owner_earnings,
         sbc_to_ocf_pct,
         buybacks: (!inp.buybacks_unavailable).then_some(inp.buybacks),
         cash_and_st: (!cash_unavailable).then_some(inp.cash_and_st).flatten(),
