@@ -8,6 +8,7 @@ on:
     paths:
       - "crates/m3-core/src/kani_proofs.rs"
       - "crates/m3-core/src/calculator.rs"
+      - "crates/m3-core/src/calculator/**"
       - ".github/workflows/kani-weekly.yml"
 
 permissions:

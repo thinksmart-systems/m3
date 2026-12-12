@@ -10,55 +10,15 @@ use crate::{
 };
 use rust_decimal::Decimal;
 
+mod arithmetic;
+pub(crate) use arithmetic::cash_flow_metrics;
+pub use arithmetic::decimal_sqrt;
+use arithmetic::mean_and_stddev;
+
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
 
 fn hundred() -> Decimal {
     Decimal::from(100)
-}
-
-pub fn decimal_sqrt(value: Decimal) -> Option<Decimal> {
-    if value < Decimal::ZERO {
-        return None;
-    }
-    if value.is_zero() {
-        return Some(Decimal::ZERO);
-    }
-    let two = Decimal::from(2);
-    let mut guess = if value > Decimal::ONE {
-        value / two
-    } else {
-        Decimal::ONE
-    };
-    for _ in 0..24 {
-        if guess.is_zero() {
-            return Some(Decimal::ZERO);
-        }
-        let next = (guess + value / guess) / two;
-        if (next - guess).abs() <= Decimal::new(1, 14) {
-            return Some(next);
-        }
-        guess = next;
-    }
-    Some(guess)
-}
-
-fn mean_and_stddev(values: &[Decimal]) -> Option<(Decimal, Decimal)> {
-    if values.is_empty() {
-        return None;
-    }
-    let count = Decimal::from(values.len() as u64);
-    let sum: Decimal = values.iter().copied().sum();
-    let mean = sum / count;
-    let var = values
-        .iter()
-        .map(|v| {
-            let diff = *v - mean;
-            diff * diff
-        })
-        .sum::<Decimal>()
-        / count;
-    let stddev = decimal_sqrt(var).unwrap_or(Decimal::ZERO);
-    Some((mean, stddev))
 }
 
 const COMMON_SHARE_CLASS_SUFFIXES: [&str; 4] = ["A", "B", "C", "V"];
@@ -429,15 +389,6 @@ struct RowInputs {
     buybacks_unavailable: bool,
     debt_unavailable: bool,
     cash_unavailable: bool,
-}
-
-pub(crate) fn cash_flow_metrics(
-    ocf: Decimal,
-    capex: Decimal,
-    sbc: Option<Decimal>,
-) -> (Decimal, Option<Decimal>) {
-    let fcf = ocf - capex;
-    (fcf, sbc.map(|amount| fcf - amount))
 }
 
 fn compute_row(inp: RowInputs) -> AnnualMetricRow {
