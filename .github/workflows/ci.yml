@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -34,16 +34,20 @@ jobs:
       - name: Classify changed paths
         id: filter
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" != "pull_request" ]; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            range="$BASE_SHA...$HEAD_SHA"
+          elif [[ -n "$BASE_SHA" ]] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            range="$BASE_SHA..$HEAD_SHA"
+          else
+            # Initial push or an unavailable previous tip. Validate everything.
             printf 'rust=true\nformal=true\nnsh=true\n' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          changed="$(git diff --name-only --no-renames "$BASE_SHA...$HEAD_SHA")"
+          changed="$(git diff --name-only --no-renames -z "$range" | tr '\0' '\n')"
           match() {
             if grep -Eq "$1" <<< "$changed"; then
               echo "true"
@@ -52,7 +56,7 @@ jobs:
             fi
           }
           {
-            if grep -Evq '^(docs/|openspec/|formal/|[^/]+\.md$|$)' <<< "$changed"; then
+            if grep -Evq '^(website/|\.github/workflows/website\.yml$|docs/|openspec/|formal/|[^/]+\.md$|$)' <<< "$changed"; then
               echo 'rust=true'
             else
               echo 'rust=false'
@@ -203,10 +207,8 @@ jobs:
       - name: Install Quint CLI
         run: npm install -g @informalsystems/quint@0.35.0
 
-      - name: Verify Quint formal specifications
-        run: |
-          command -v quint >/dev/null 2>&1
-          just formal-check
+      - name: Check Quint formal specifications
+        run: just formal-check
 
   rust-quality:
     # Keep the protected check name and verify the outcome of every selected job.
