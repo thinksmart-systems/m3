@@ -958,56 +958,28 @@ fn build_report_from_metrics_with_basis(
         !is_unresolved_facts_ticker(ft) && is_supplemental_security_ticker(&company.ticker, ft)
     });
     let share_basis_blocked = unresolved_facts_ticker || supplemental_to_facts;
-    let fy_guards = inputs
+    let valuation = |label: &str, row: &AnnualMetricRow, prov: &[FieldProvenance], ending| {
+        let mut guards = guards_from_provenance(&company.ticker, prov, row.diluted_shares, ending);
+        guards.cash_available &= row.cash_and_st.is_some();
+        guards.share_basis_valid &= !share_basis_blocked;
+        (
+            compute_valuation(label, row, price, &company.assumptions, guards),
+            guards.share_basis_valid,
+        )
+    };
+    let (fy_valuation, fy_valid) = inputs
         .annuals
         .last()
-        .map(|a| {
-            let mut g = guards_from_provenance(
-                &company.ticker,
-                &a.provenance,
-                a.row.diluted_shares,
-                Some(a.ending_shares),
-            );
-            g.cash_available &= a.row.cash_and_st.is_some();
-            g.share_basis_valid &= !share_basis_blocked;
-            g
-        })
-        .unwrap_or_else(|| {
-            let mut g = guards_from_provenance(&company.ticker, &[], Decimal::ZERO, None);
-            g.share_basis_valid &= !share_basis_blocked;
-            g
-        });
-    let ttm_guards = inputs
+        .map(|a| valuation("FY", &a.row, &a.provenance, Some(a.ending_shares)))
+        .unzip();
+    let (ttm_valuation, ttm_valid) = inputs
         .ttm
         .as_ref()
-        .map(|t| {
-            let mut g = guards_from_provenance(
-                &company.ticker,
-                &t.provenance,
-                t.row.diluted_shares,
-                t.ending_shares,
-            );
-            g.cash_available &= t.row.cash_and_st.is_some();
-            g.share_basis_valid &= !share_basis_blocked;
-            g
-        })
-        .unwrap_or_else(|| {
-            let mut g = guards_from_provenance(&company.ticker, &[], Decimal::ZERO, None);
-            g.share_basis_valid &= !share_basis_blocked;
-            g
-        });
-    let active_guards = if ttm_row.is_some() {
-        ttm_guards
-    } else {
-        fy_guards
-    };
-
-    let fy_valuation = annual_rows
-        .last()
-        .map(|row| compute_valuation("FY", row, price, &company.assumptions, fy_guards));
-    let ttm_valuation = ttm_row
-        .as_ref()
-        .map(|row| compute_valuation("TTM", row, price, &company.assumptions, ttm_guards));
+        .map(|t| valuation("TTM", &t.row, &t.provenance, t.ending_shares))
+        .unzip();
+    let share_basis_valid = ttm_valid.or(fy_valid).unwrap_or_else(|| {
+        !share_basis_blocked && !is_share_basis_mismatched(&company.ticker, false)
+    });
 
     let mut warnings = Vec::new();
     if let Some(row) = latest_row {
@@ -1159,7 +1131,7 @@ fn build_report_from_metrics_with_basis(
         });
     }
 
-    if !active_guards.share_basis_valid {
+    if !share_basis_valid {
         warnings.push(if unresolved_facts_ticker {
             unresolved_share_basis_warning(&company.ticker)
         } else {
@@ -1271,10 +1243,12 @@ mod tests {
         }
     }
 
+    mod financial_guards;
     mod row;
     mod share_classes;
     mod statistics;
     mod ticker_classification;
+    mod valuation;
     use row::annual_row;
 
     #[test]
@@ -1323,10 +1297,8 @@ mod tests {
         assert_eq!(report.roic_5y_avg_pct, Some(Decimal::from(24)));
     }
 
-    #[test]
-    fn capex_exceeding_ocf_in_ytd_triggers_warning_blocked() {
-        let company = sample_company();
-        let facts = RawCompanyFactsSummary {
+    fn quarterly_facts() -> RawCompanyFactsSummary {
+        RawCompanyFactsSummary {
             schema_version: 1,
             extractor_version: crate::edgar::SEC_EXTRACTOR_VERSION,
             ticker: "TEST".into(),
@@ -1372,8 +1344,12 @@ mod tests {
                 provenance: Vec::new(),
             }),
             manual_note: None,
-        };
-        let report = build_report(&company, Some(&facts), None, 3);
+        }
+    }
+
+    #[test]
+    fn capex_exceeding_ocf_in_ytd_triggers_warning_blocked() {
+        let report = build_report(&sample_company(), Some(&quarterly_facts()), None, 3);
         assert_eq!(report.status, StrikeZoneStatus::WarningBlocked);
         assert!(
             report
@@ -1656,7 +1632,7 @@ mod tests {
         let mut warrant = sample_company();
         warrant.ticker = "SBCWW".into();
         let fy = annual_row(2025, 100, 350, 50, 20);
-        let facts = RawCompanyFactsSummary {
+        let mut facts = RawCompanyFactsSummary {
             schema_version: 1,
             extractor_version: crate::edgar::SEC_EXTRACTOR_VERSION,
             ticker: "SBCWW".into(),
@@ -1678,7 +1654,7 @@ mod tests {
                 capex: Decimal::from(50),
                 sbc: Decimal::from(20),
                 buybacks: Decimal::from(10),
-                cash_and_st: None,
+                cash_and_st: Some(Decimal::from(200)),
                 total_debt: Decimal::from(400),
                 equity: Decimal::from(800),
                 diluted_shares: Decimal::from(100),
@@ -1746,6 +1722,18 @@ mod tests {
         assert_eq!(rep.ttm_row.as_ref().unwrap().cash_and_st, None);
         assert_eq!(rep.net_debt, None);
         assert_eq!(rep.net_debt_to_owner_earnings, None);
+
+        let company = sample_company();
+        facts.ticker.clone_from(&company.ticker);
+        let report = build_report(&company, Some(&facts), None, 10);
+        let strike = Some(Decimal::from(56));
+        assert_eq!(report.net_debt, None);
+        assert_eq!(report.ttm_valuation.unwrap().strike_price, strike);
+
+        facts.ttm.as_mut().unwrap().provenance.clear();
+        let report = build_report(&company, Some(&facts), None, 10);
+        assert_eq!(report.net_debt, Some(Decimal::from(200)));
+        assert_eq!(report.ttm_valuation.unwrap().strike_price, strike);
     }
 
     #[test]
