@@ -77,23 +77,12 @@ fn split_common_class_base(upper: &str) -> (&str, Option<&str>) {
 }
 
 fn is_multi_series_note_or_pref(stem: &str, sibling_tickers: &[String]) -> bool {
-    if sibling_tickers.is_empty() || stem.len() < 3 {
-        return false;
-    }
     sibling_tickers.iter().any(|s| {
         let sib = s.trim().to_ascii_uppercase();
-        sib.len() == stem.len() + 1
-            && sib.starts_with(stem)
-            && matches!(sib.as_bytes().last(), Some(b'C'..=b'J' | b'L'..=b'Z'))
-            && !matches!(
-                (stem, sib.as_str()),
-                ("LBTY", "LBTYK")
-                    | ("FWON", "FWONK")
-                    | ("BATR", "BATRK")
-                    | ("DISC", "DISCK")
-                    | ("LSXM", "LSXMK")
-                    | ("LILA", "LILAK")
-            )
+        matches!(
+            sib.strip_prefix(stem).map(str::as_bytes),
+            Some([b'C'..=b'J' | b'L'..=b'Z'])
+        )
     })
 }
 
@@ -107,17 +96,12 @@ pub(crate) fn are_verified_common_share_class_siblings(
 ) -> bool {
     let au = a.trim().to_ascii_uppercase();
     let bu = b.trim().to_ascii_uppercase();
-    if au.is_empty()
-        || bu.is_empty()
-        || au == bu
-        || au.contains('+')
-        || au.contains('/')
-        || bu.contains('+')
-        || bu.contains('/')
+    let pair = [au.as_str(), bu.as_str()];
+    if au == bu
+        || pair
+            .iter()
+            .any(|ticker| ticker.is_empty() || is_non_common_syntax_only(ticker))
     {
-        return false;
-    }
-    if is_non_common_ticker(&au, &[]) || is_non_common_ticker(&bu, &[]) {
         return false;
     }
 
@@ -126,7 +110,7 @@ pub(crate) fn are_verified_common_share_class_siblings(
     if (a_cls.is_some() || b_cls.is_some()) && a_base == b_base {
         return true;
     }
-    if au.contains('-') || au.contains('.') || bu.contains('-') || bu.contains('.') {
+    if pair.iter().any(|ticker| ticker.contains(['-', '.'])) {
         return false;
     }
 
@@ -142,9 +126,8 @@ pub(crate) fn are_verified_common_share_class_siblings(
         ("CWEN", "CWENA"),
         ("LILA", "LILAK"),
     ];
-    if DUAL_CLASS_COMMON_PAIRS
-        .iter()
-        .any(|(x, y)| (au == *x && bu == *y) || (au == *y && bu == *x))
+    if DUAL_CLASS_COMMON_PAIRS.contains(&(pair[0], pair[1]))
+        || DUAL_CLASS_COMMON_PAIRS.contains(&(pair[1], pair[0]))
     {
         return true;
     }
@@ -157,10 +140,7 @@ pub(crate) fn are_verified_common_share_class_siblings(
 }
 
 fn is_non_common_syntax_only(upper: &str) -> bool {
-    if upper.is_empty() {
-        return false;
-    }
-    if upper.contains('+') || upper.contains('/') {
+    if upper.contains(['+', '/']) {
         return true;
     }
     if let Some((_, suffix)) = upper.split_once('-') {
@@ -172,10 +152,10 @@ fn is_non_common_syntax_only(upper: &str) -> bool {
     }
     upper.is_ascii()
         && upper.len() >= 5
-        && (matches!(upper.as_bytes().last(), Some(b'W' | b'R' | b'U' | b'Z'))
-            || upper.ends_with("WW")
-            || upper.ends_with("WS")
-            || upper.ends_with("WT"))
+        && matches!(
+            upper.as_bytes(),
+            [.., b'W' | b'R' | b'U' | b'Z'] | [.., b'W', b'S' | b'T']
+        )
 }
 
 /// Returns true when a ticker aligns with `issuer_name` as a common equity symbol (word,
