@@ -845,7 +845,7 @@ pub const INDUSTRY_VALUATION_PRESETS: [IndustryValuationPreset; 4] = [
     },
 ];
 
-nsh_ui_agent::agent_choice! {
+nsh_ui_sdk::nsh_ui_agent::agent_choice! {
     SettingsTab {
         General => ("general", "General"),
         Ai => ("ai", "AI"),
@@ -853,7 +853,7 @@ nsh_ui_agent::agent_choice! {
     }
 }
 
-nsh_ui_agent::agent_choice! {
+nsh_ui_sdk::nsh_ui_agent::agent_choice! {
     InboxFilter {
         Unread => ("unread", "Unread"),
         All => ("all", "All"),
@@ -864,7 +864,7 @@ nsh_ui_agent::agent_choice! {
     }
 }
 
-nsh_ui_agent::agent_choice! {
+nsh_ui_sdk::nsh_ui_agent::agent_choice! {
     UniversePreset {
         AllQuality => ("all-quality", "All Quality"),
         HighRoicCompounders => ("high-roic", "High ROIC (>=20%)"),
@@ -873,7 +873,7 @@ nsh_ui_agent::agent_choice! {
     }
 }
 
-nsh_ui_agent::agent_choice! {
+nsh_ui_sdk::nsh_ui_agent::agent_choice! {
     CompanyViewTab {
         FinancialsMemo => ("financials_memo", "Financials & Memo"),
         DeepResearchAlan => ("deep_research_alan", "Deep Research & Alan"),
@@ -881,7 +881,7 @@ nsh_ui_agent::agent_choice! {
     }
 }
 
-nsh_ui_agent::agent_choice! {
+nsh_ui_sdk::nsh_ui_agent::agent_choice! {
     AlanStageMode {
         Closed => ("closed", "Closed"),
         Split => ("split", "Split"),
@@ -889,7 +889,7 @@ nsh_ui_agent::agent_choice! {
     }
 }
 
-nsh_ui_agent::agent_choice! {
+nsh_ui_sdk::nsh_ui_agent::agent_choice! {
     AlanCanvasTab {
         Interrogate => ("interrogate", "Interrogate"),
         Feynman => ("feynman", "Feynman"),

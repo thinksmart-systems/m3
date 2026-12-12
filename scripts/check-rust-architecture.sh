@@ -182,7 +182,7 @@ if printf '%s\n' "$core_deps" | grep -E "$ui_forbidden_regex" >/dev/null 2>&1; t
     failed=1
 fi
 
-if [[ -d crates/m3-core/src ]] && grep -rnE '\b(nsh_core|nsh_base|nsh_ui_nsh|nsh_ui_agent|nsh_platform_macos|m3_nsh)\b' crates/m3-core/src >&2; then
+if [[ -d crates/m3-core/src ]] && grep -rnE '\b(nsh_core|nsh_base|nsh_ui_sdk|nsh_ui_agent|nsh_platform_macos|m3_nsh)\b' crates/m3-core/src >&2; then
     printf 'error: m3-core source references a forbidden UI/nsh crate\n' >&2
     failed=1
 fi

@@ -6,11 +6,11 @@
 
 - 始终在独立分支/worktree 开发（禁止直推 `main`），保持小粒度单目标 PR（目标 `<400 LOC`），推送前运行 `just quality`、`just check` 与 `just test`。
 - 测试坚持行为驱动（避免凑数单测），单元测试默认 mock 付费 LLM/外部 API；PR 描述与完工汇报必须列清已检查项、未检查项、残余风险与显式 `Operated runtime:`。
-- 维护者若安装了可选的组织级 `thinksmart-systems/skills`，同时按需加载 **`tm`**（完整生命周期/7 层验证/Rust 护栏）与 **`nsh-desktop`**（NSH `0.8.0` + `nsh-ui-sdk` 桌面架构与无头测试规范）。
+- 维护者若安装了可选的组织级 `thinksmart-systems/skills`，同时按需加载 **`tm`**（完整生命周期/7 层验证/Rust 护栏）与 **`nsh-desktop`**（NSH `0.9.0` + `nsh-ui-sdk` 桌面架构与无头测试规范）。
 
 ## 1. 项目阶段与定位
 
-Project M3 当前处于 **`v0.6.5` 统一 Alan 芒格价值研究工作台已交付，迈向 `v0.7 → v1.0` 自主投研与受控程序化交易闭环** 的演进阶段。桌面界面使用 Longbridge NSH `0.8.0` + `nsh-ui-sdk`（`apps/m3-nsh`），确定性内核位于 `crates/m3-core`（macOS 主力 + iOS-ready `M3Paths` 抽象，零 UI 框架依赖），命令行入口位于 `crates/m3-cli`（`m3`）。
+Project M3 当前处于 **`v0.6.5` 统一 Alan 芒格价值研究工作台已交付，迈向 `v0.7 → v1.0` 自主投研与受控程序化交易闭环** 的演进阶段。桌面界面使用 Longbridge NSH `0.9.0` + `nsh-ui-sdk`（`apps/m3-nsh`），确定性内核位于 `crates/m3-core`（macOS 主力 + iOS-ready `M3Paths` 抽象，零 UI 框架依赖），命令行入口位于 `crates/m3-cli`（`m3`）。
 
 - 先读 [README.md](README.md)、[ROADMAP.md](ROADMAP.md)、[CONTEXT.md](CONTEXT.md)、[docs/architecture.md](docs/architecture.md)、[docs/v2-architecture.md](docs/v2-architecture.md) 与 [docs/munger-workflow.md](docs/munger-workflow.md)。
 - 区分已核验的一手财报事实（`data/munger/`）、AI 跨学科草稿（`dossier.draft_source`）、用户确认的判断（`dossier.human_judgment`）与决策账本记录（`workbench/journal.json`）。

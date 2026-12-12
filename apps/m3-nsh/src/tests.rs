@@ -252,7 +252,7 @@ fn spike_virtual_list_6000_and_canvas_bounds_do_not_panic() {
     let (owner, _) = create_root(|| {
         let rows: Signal<Vec<String>> = signal((0..6000).map(|i| format!("T{i:04}")).collect());
         let selected: Signal<Option<String>> = signal(Some("T0042".to_owned()));
-        let list = virtual_list(
+        let list = list(
             move || rows.with(|r| r.len()),
             move |pos: Position| {
                 view()
@@ -3894,7 +3894,7 @@ fn universe_split_auto_collapses_sidebar_and_promote_ticker_adds_to_watch() {
 #[test]
 fn agent_bridge_snapshot_and_query_expose_sections_items_and_guardrails() {
     use crate::agent_bridge::{ids, install_agent_bridge};
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         AgentQueryOptions, AgentSnapshotOptions, ObserveOptions, REDACTED, use_agent_registry,
     };
     use std::sync::{Arc, Mutex};
@@ -3997,7 +3997,7 @@ fn agent_bridge_snapshot_and_query_expose_sections_items_and_guardrails() {
             );
             let act_secret = registry.act(
                 &[
-                    nsh_ui_nsh::AgentStep::new("Alan Provider API Key", "setValue")
+                    nsh_ui_sdk::AgentStep::new("Alan Provider API Key", "setValue")
                         .with_arg("sk-agent-injected-secret"),
                 ],
                 None,
@@ -4083,7 +4083,7 @@ fn agent_bridge_snapshot_and_query_expose_sections_items_and_guardrails() {
 #[test]
 fn agent_bridge_act_drives_tabs_and_alan_with_synonyms_and_emits_agent_changes() {
     use crate::agent_bridge::{ids, install_agent_bridge};
-    use nsh_ui_nsh::{AgentChangeSource, AgentErrorCode, AgentStep, ObserveOptions};
+    use nsh_ui_sdk::{AgentChangeSource, AgentErrorCode, AgentStep, ObserveOptions};
     use std::sync::{Arc, Mutex};
 
     let root = temp_workspace("agent_bridge_act_synonyms");
@@ -4225,7 +4225,7 @@ fn agent_bridge_act_drives_tabs_and_alan_with_synonyms_and_emits_agent_changes()
 #[test]
 fn agent_bridge_confirm_gated_governance_fails_closed_and_succeeds_when_approved() {
     use crate::agent_bridge::{ids, install_agent_bridge};
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         AgentActionRequest, AgentChangeSource, AgentErrorCode, AgentStep, ObserveOptions,
     };
     use std::sync::{Arc, Mutex};
@@ -4347,8 +4347,8 @@ fn control_ipc_end_to_end_unix_socket_coexists_nsh_agent_and_legacy_requests() {
         handle_control_connection,
     };
     use m3_core::app_control::{AppControlRequest, send_app_control_request_at};
-    use nsh_ui_agent::ipc::IpcClient;
-    use nsh_ui_agent::{ActResult, AgentQueryResult, IpcRequest, PingResult, SnapshotResult};
+    use nsh_ui_sdk::nsh_ui_agent::{self, IpcRequest, PingResult};
+    use nsh_ui_sdk::{ActResult, AgentQueryResult, IpcClient, SnapshotResult};
     use std::time::Duration;
 
     let root = temp_workspace("control_ipc_coexist_agent");
@@ -4576,7 +4576,7 @@ fn control_ipc_end_to_end_unix_socket_coexists_nsh_agent_and_legacy_requests() {
 #[test]
 fn agent_bridge_v03_pilot_decentralized_offpage_and_two_phase_confirm() {
     use crate::agent_bridge::install_agent_bridge;
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         ActOptions, AgentErrorCode, AgentSnapshotOptions, AgentStep, AllowDecision,
         nsh_ui_behaviors::LayerDismissReason, provide_layer_stack,
     };
@@ -4614,7 +4614,7 @@ fn agent_bridge_v03_pilot_decentralized_offpage_and_two_phase_confirm() {
             let cold_api_ref = cold_api.r#ref.clone();
             assert_eq!(
                 cold_api.state.get("value"),
-                Some(&serde_json::Value::String(nsh_ui_nsh::REDACTED.to_owned()))
+                Some(&serde_json::Value::String(nsh_ui_sdk::REDACTED.to_owned()))
             );
             assert!(
                 cold_snap
@@ -4682,7 +4682,7 @@ fn agent_bridge_v03_pilot_decentralized_offpage_and_two_phase_confirm() {
             assert!(exp_res[0].ok, "expect failed: {exp_res:?}");
 
             let step_gov = AgentStep::new("Move Company Circle Tier", "setValue").with_arg("core");
-            let decider = |_: &nsh_ui_nsh::AgentActionRequest| AllowDecision::RequireConfirmation;
+            let decider = |_: &nsh_ui_sdk::AgentActionRequest| AllowDecision::RequireConfirmation;
             let req1 = registry.act_batch(
                 std::slice::from_ref(&step_gov),
                 ActOptions {
@@ -4717,7 +4717,7 @@ fn agent_bridge_v07_headless_parts_core_harness_and_parity() {
     use crate::agent_bridge::{ids, install_agent_bridge};
     use crate::stores::SettingsTab;
     use nsh_core::prelude::{view, when};
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         AgentCoreHarness, AgentSnapshotOptions, AgentStep, DialogParts, DisclosureParts,
         InputParts, SelectParts, SwitchParts, TabsParts, assert_parts_parity, use_part_in,
     };

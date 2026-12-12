@@ -155,7 +155,7 @@ jobs:
       - name: Setup Native Shell (nsh)
         uses: native-shell/setup-nsh@1c198b17b9d7af36855917cf8c1934652c70e54c
         with:
-          version: "0.8.0"
+          version: "0.9.0"
           cache: "true"
 
       - name: Verify nsh CLI and run headless UI tree test (app.test.tsx)

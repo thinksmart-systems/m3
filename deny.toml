@@ -40,5 +40,5 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
     "https://github.com/thinksmart-systems/alan.git",
-    "https://github.com/realmorrisliu/nsh-ui-sdk.git",
+
 ]

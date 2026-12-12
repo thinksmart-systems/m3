@@ -172,7 +172,7 @@ pub fn register_shell_controls(store: AppStore) {
     use crate::agent_bridge::ids;
     use crate::control_ipc::parse_workspace_tab;
     use crate::stores::InboxFilter;
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         AgentChoice, AgentItem, AgentScope, DisclosurePartsConfig, InputPartsConfig,
         OffPageDescriptor, RovingOrientation, TabsPartsConfig, use_disclosure_parts,
         use_input_parts, use_tabs_parts, with_agent_scope,
@@ -251,7 +251,7 @@ pub fn render_app_root() -> impl IntoElement {
     set_color_scheme(Appearance::Dark);
     let store = AppStore::start();
     provide_context(store);
-    let layers = nsh_ui_nsh::provide_layer_stack();
+    let layers = nsh_ui_sdk::provide_layer_stack();
     layers.register_layer(
         "m3.layer.landing_onboarding",
         store.landing_onboarding_open,
@@ -683,7 +683,7 @@ fn render_sidebar(store: AppStore) -> impl IntoElement {
     ];
 
     let workspace_tabs =
-        nsh_ui_nsh::use_part::<nsh_ui_nsh::TabsParts>(crate::agent_bridge::ids::WORKSPACE_TABS);
+        nsh_ui_sdk::use_part::<nsh_ui_sdk::TabsParts>(crate::agent_bridge::ids::WORKSPACE_TABS);
 
     view()
         .w(px(SIDEBAR_WIDTH))
@@ -1149,7 +1149,7 @@ fn render_sidebar_toggle_button(store: AppStore) -> View {
             })
         }))
         .child(cmd_kbd_bottom_corner(store, "⌘B"));
-    if let Some(sb) = nsh_ui_nsh::use_part::<nsh_ui_nsh::DisclosureParts>(
+    if let Some(sb) = nsh_ui_sdk::use_part::<nsh_ui_sdk::DisclosureParts>(
         crate::agent_bridge::ids::WORKSPACE_SIDEBAR,
     ) {
         sb.bind_trigger(btn, tip)
@@ -2028,9 +2028,9 @@ fn register_keyboard_shortcuts(store: AppStore) {
         },
         move |_| {
             store.cmd_held.set(false);
-            if let Some(layers) = nsh_ui_nsh::use_layer_stack()
+            if let Some(layers) = nsh_ui_sdk::use_layer_stack()
                 && layers
-                    .dismiss_top(nsh_ui_nsh::nsh_ui_behaviors::LayerDismissReason::EscapeKey)
+                    .dismiss_top(nsh_ui_sdk::nsh_ui_behaviors::LayerDismissReason::EscapeKey)
                     .is_some()
             {
                 return;

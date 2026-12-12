@@ -75,7 +75,7 @@ fn current_selected_bucket_value(store: AppStore) -> serde_json::Value {
 pub fn register_baskets_controls(store: AppStore) {
     use std::collections::BTreeMap;
 
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         ActionOutcome, AgentItem, AgentScope, ButtonPartsConfig, SelectPartsConfig,
         use_button_parts, use_select_parts, with_agent_scope,
     };
@@ -513,7 +513,7 @@ fn render_filter_bar(store: AppStore) -> View {
             let total_cnt = reports.len();
             let all_active = basket_filter.is_none();
 
-            let basket_parts = nsh_ui_nsh::use_part::<nsh_ui_nsh::SelectParts>(
+            let basket_parts = nsh_ui_sdk::use_part::<nsh_ui_sdk::SelectParts>(
                 crate::agent_bridge::ids::WORKSPACE_BASKET_FILTER,
             );
             let mut all_btn = view()

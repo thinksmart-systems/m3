@@ -2,7 +2,7 @@
 //! - Top Lakehouse L0/L1 telemetry strip and incremental / Full-SEC sync triggers
 //! - Munger screening presets, boolean filter chips, and IME-safe dual-mode search (`input()`)
 //! - Compact `roic_scatter_slot` (`canvas` + `Painter`) keeping table dominance
-//! - Virtualized 6,000-row screener table (`virtual_list`) with dynamic `pos.index()` bindings
+//! - Virtualized 6,000-row screener table (`list`) with dynamic `pos.index()` bindings
 //! - Right inspection drawer with Circle-gated Strike Zone status, 5Y annuals, SIC peers & actions
 
 use crate::components::{
@@ -513,7 +513,7 @@ fn render_universe_filter_strip(store: AppStore) -> View {
 
 fn preset_chip(store: AppStore, preset: UniversePreset) -> View {
     let active = move || store.universe_state.with(|s| s.preset == preset);
-    let preset_parts = nsh_ui_nsh::use_part::<nsh_ui_nsh::SelectParts>(
+    let preset_parts = nsh_ui_sdk::use_part::<nsh_ui_sdk::SelectParts>(
         crate::agent_bridge::ids::WORKSPACE_UNIVERSE_PRESET,
     );
     view()
@@ -539,7 +539,7 @@ fn preset_chip(store: AppStore, preset: UniversePreset) -> View {
         .hover(|s| s.bg(rgb(BG_HOVER)))
         .on_press(move || {
             if let Some(ref p) = preset_parts {
-                let _ = p.select(nsh_ui_nsh::AgentChoice::to_wire(&preset));
+                let _ = p.select(nsh_ui_sdk::AgentChoice::to_wire(&preset));
             } else {
                 store.apply_universe_preset(preset);
             }
@@ -624,7 +624,7 @@ fn reactive_mode_tab(store: AppStore, mode: UniverseSearchMode, accent: (u32, u3
 }
 
 fn render_universe_search_box(store: AppStore) -> View {
-    let input_parts = nsh_ui_nsh::use_part::<nsh_ui_nsh::InputParts>(
+    let input_parts = nsh_ui_sdk::use_part::<nsh_ui_sdk::InputParts>(
         crate::agent_bridge::ids::WORKSPACE_UNIVERSE_QUERY,
     );
     let clear_parts = input_parts.clone();
@@ -749,7 +749,7 @@ fn render_universe_search_box(store: AppStore) -> View {
 /// Registers `Workspace` universe controls (`Universe Radar Search` and
 /// `Universe Screening Preset`) as headless Parts on the active owner.
 pub fn register_universe_controls(store: AppStore) {
-    use nsh_ui_nsh::{
+    use nsh_ui_sdk::{
         AgentChoice, AgentScope, InputPartsConfig, SelectPartsConfig, use_input_parts,
         use_select_parts, with_agent_scope,
     };
@@ -1629,7 +1629,7 @@ fn render_universe_table_card(store: AppStore) -> View {
         )
         .child(render_universe_table_header(store))
         .child(
-            virtual_list(
+            list(
                 move || store.universe_rows.with(|r| r.len()),
                 move |pos: Position| render_universe_virtual_row(store, pos),
             )

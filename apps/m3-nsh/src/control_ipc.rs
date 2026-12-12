@@ -2,7 +2,7 @@
 //!
 //! Binds `m3_core::app_control::control_socket_path()` with `0600` permissions on a background
 //! OS thread and dispatches both legacy line-delimited [`AppControlRequest`] payloads and standard
-//! `nsh-agent/0.3` [`nsh_ui_agent::IpcRequest`] payloads onto the NSH engine thread via
+//! `nsh-agent/0.3` [`nsh_ui_sdk::nsh_ui_agent::IpcRequest`] payloads onto the NSH engine thread via
 //! [`crate::stores::async_bridge::spawn_detached`].
 
 use std::path::Path;
@@ -12,7 +12,7 @@ use crate::stores::{
     AlanCanvasTab, AlanScope, AlanStageMode, AppStore, CompanyViewTab, WorkspaceTab,
 };
 use m3_core::app_control::{AppControlRequest, AppControlResponse, AppControlState};
-use nsh_ui_agent::AgentRegistry;
+use nsh_ui_sdk::nsh_ui_agent::AgentRegistry;
 
 #[cfg(unix)]
 use std::sync::OnceLock;
@@ -28,8 +28,8 @@ pub(crate) enum ControlEnvelope {
         reply_tx: std::sync::mpsc::SyncSender<AppControlResponse>,
     },
     Agent {
-        request: nsh_ui_agent::IpcRequest,
-        reply_tx: std::sync::mpsc::SyncSender<nsh_ui_agent::IpcResponse>,
+        request: nsh_ui_sdk::nsh_ui_agent::IpcRequest,
+        reply_tx: std::sync::mpsc::SyncSender<nsh_ui_sdk::nsh_ui_agent::IpcResponse>,
     },
 }
 
@@ -38,7 +38,7 @@ pub(crate) enum ControlEnvelope {
 ///
 /// Must be called from the NSH engine thread (for example inside `app::render_app_root`).
 pub fn start_control_server(store: AppStore) {
-    start_control_server_with_agent(store, nsh_ui_nsh::use_agent_registry());
+    start_control_server_with_agent(store, nsh_ui_sdk::use_agent_registry());
 }
 
 /// Starts the desktop app control IPC server with an explicit optional [`AgentRegistry`]
@@ -95,7 +95,7 @@ pub(crate) fn dispatch_control_envelope(
         ControlEnvelope::Agent { request, reply_tx } => {
             let response = match registry {
                 Some(reg) => crate::agent_bridge::dispatch_agent_ipc_request(reg, &request),
-                None => nsh_ui_agent::IpcResponse::err(
+                None => nsh_ui_sdk::nsh_ui_agent::IpcResponse::err(
                     request.id,
                     "unavailable",
                     "AgentRegistry is not initialized",
@@ -123,7 +123,9 @@ fn run_control_listener_thread(
         }
     };
 
-    if let Err(err) = nsh_ui_agent::ipc::register_process_exit_socket_cleanup(socket_path) {
+    if let Err(err) =
+        nsh_ui_sdk::nsh_ui_agent::ipc::register_process_exit_socket_cleanup(socket_path)
+    {
         log::warn!(
             "m3-nsh failed to register exit cleanup for `{}`: {err}",
             socket_path.display()
@@ -269,7 +271,7 @@ pub(crate) fn handle_control_connection(
     tx: &tokio::sync::mpsc::UnboundedSender<ControlEnvelope>,
     registry: Option<&AgentRegistry>,
 ) {
-    use nsh_ui_agent::{
+    use nsh_ui_sdk::nsh_ui_agent::{
         IpcEvent, IpcId, IpcRequest, IpcResponse, ObserveGuard, ObserveOptions, UnobserveParams,
     };
     use std::collections::HashMap;
