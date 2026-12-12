@@ -23,19 +23,12 @@ pub fn decimal_sqrt(value: Decimal) -> Option<Decimal> {
     if value.is_zero() {
         return Some(Decimal::ZERO);
     }
-    let two = Decimal::from(2);
-    let mut guess = if value > Decimal::ONE {
-        value / two
-    } else {
-        Decimal::ONE
-    };
-    for _ in 0..24 {
-        if guess.is_zero() {
-            return Some(Decimal::ZERO);
-        }
-        let next = (guess + value / guess) / two;
-        if (next - guess).abs() <= Decimal::new(1, 14) {
-            return Some(next);
+    let mut guess = value.max(Decimal::TWO) / Decimal::TWO;
+    // Extreme decimal magnitudes can take nearly 47 halvings to reach the root's scale.
+    for _ in 0..64 {
+        let next = (guess + value / guess) / Decimal::TWO;
+        if next == guess {
+            break;
         }
         guess = next;
     }
@@ -1333,6 +1326,7 @@ mod tests {
     }
 
     mod row;
+    mod statistics;
     use row::annual_row;
 
     #[test]
