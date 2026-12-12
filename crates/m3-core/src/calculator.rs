@@ -428,7 +428,6 @@ struct RowInputs {
     sbc_unavailable: bool,
     buybacks_unavailable: bool,
     debt_unavailable: bool,
-    cash_unavailable: bool,
 }
 
 fn compute_row(inp: RowInputs) -> AnnualMetricRow {
@@ -444,7 +443,7 @@ fn compute_row(inp: RowInputs) -> AnnualMetricRow {
         Decimal::new(21, 2)
     };
 
-    let cash_unavailable = inp.cash_unavailable || inp.cash_and_st.is_none();
+    let cash_unavailable = inp.cash_and_st.is_none();
     let cash_val = inp.cash_and_st.unwrap_or(Decimal::ZERO);
     let nopat_val = inp.ebit * (Decimal::ONE - effective_tax_rate);
     let invested_capital_val = inp.total_debt + inp.equity - cash_val;
@@ -497,7 +496,7 @@ fn compute_row(inp: RowInputs) -> AnnualMetricRow {
         strict_owner_earnings: (!inp.sbc_unavailable).then_some(strict_oe_val),
         sbc_to_ocf_pct,
         buybacks: (!inp.buybacks_unavailable).then_some(inp.buybacks),
-        cash_and_st: (!cash_unavailable).then_some(inp.cash_and_st).flatten(),
+        cash_and_st: inp.cash_and_st,
         total_debt: (!inp.debt_unavailable).then_some(inp.total_debt),
         net_debt: (!inp.debt_unavailable && !cash_unavailable).then_some(net_debt_val),
         equity: inp.equity,
@@ -586,8 +585,7 @@ pub(crate) fn last_5_years_consecutive(rows: &[AnnualMetricRow]) -> bool {
 }
 
 pub(crate) fn from_annual(a: &AnnualFinancials) -> AnnualMetricRow {
-    let cash_unavailable =
-        a.cash_and_st.is_none() || has_absent_provenance(&a.provenance, &["cash_and_st"]);
+    let cash_unavailable = has_absent_provenance(&a.provenance, &["cash_and_st"]);
     compute_row(RowInputs {
         label: format!("FY{}", a.fiscal_year),
         period_end: a.period_end.clone(),
@@ -608,13 +606,12 @@ pub(crate) fn from_annual(a: &AnnualFinancials) -> AnnualMetricRow {
         sbc_unavailable: has_absent_provenance(&a.provenance, &["sbc"]),
         buybacks_unavailable: has_absent_provenance(&a.provenance, &["buybacks"]),
         debt_unavailable: has_absent_provenance(&a.provenance, &["total_debt"]),
-        cash_unavailable,
     })
 }
 
 fn from_ttm(t: &TtmFinancials) -> AnnualMetricRow {
-    let cash_unavailable = t.cash_and_st.is_none()
-        || has_absent_provenance(&t.provenance, &["ttm_cash_and_st", "cash_and_st"]);
+    let cash_unavailable =
+        has_absent_provenance(&t.provenance, &["ttm_cash_and_st", "cash_and_st"]);
     compute_row(RowInputs {
         label: t.label.clone(),
         period_end: t.as_of_end.clone(),
@@ -635,7 +632,6 @@ fn from_ttm(t: &TtmFinancials) -> AnnualMetricRow {
         sbc_unavailable: has_absent_provenance(&t.provenance, &["ttm_sbc", "sbc"]),
         buybacks_unavailable: has_absent_provenance(&t.provenance, &["ttm_buybacks", "buybacks"]),
         debt_unavailable: has_absent_provenance(&t.provenance, &["ttm_total_debt", "total_debt"]),
-        cash_unavailable,
     })
 }
 
@@ -1336,28 +1332,8 @@ mod tests {
         }
     }
 
-    fn annual_row(yr: i32, shares: i64, ocf: i64, capex: i64, sbc: i64) -> AnnualFinancials {
-        AnnualFinancials {
-            fiscal_year: yr,
-            period_end: format!("{yr}-12-31"),
-            filed: None,
-            revenue: Decimal::from(1000),
-            gross_profit: Decimal::from(700),
-            ebit: Decimal::from(300),
-            tax_expense: Decimal::from(60),
-            pretax_income: Decimal::from(300),
-            ocf: Decimal::from(ocf),
-            capex: Decimal::from(capex),
-            sbc: Decimal::from(sbc),
-            buybacks: Decimal::from(50),
-            cash_and_st: Some(Decimal::from(200)),
-            total_debt: Decimal::from(400),
-            equity: Decimal::from(800),
-            diluted_shares: Decimal::from(shares),
-            ending_shares: Decimal::from(shares),
-            provenance: Vec::new(),
-        }
-    }
+    mod row;
+    use row::annual_row;
 
     #[test]
     fn calculates_strict_oe_roic_strike_and_warnings() {
