@@ -15,7 +15,7 @@ crates/m3-cli/src/lib.rs 5770
 crates/m3-cli/src/mcp.rs 3616
 crates/m3-core/src/alan_connection.rs 1722
 crates/m3-core/src/alan_interrogator.rs 6260
-crates/m3-core/src/calculator.rs 1904
+crates/m3-core/src/calculator.rs 1842
 crates/m3-core/src/events.rs 3481
 crates/m3-core/src/lake.rs 10114
 crates/m3-core/src/lake_l1.rs 2140
