@@ -19,71 +19,131 @@ env:
   M3_NO_UPDATE_CHECK: "1"
 
 jobs:
-  rust-quality:
-    name: Rust Quality & Tests (macos-latest)
-    runs-on: macos-latest
-    timeout-minutes: 45
+  changes:
+    name: Detect Changed Paths
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      formal: ${{ steps.filter.outputs.formal }}
+      nsh: ${{ steps.filter.outputs.nsh }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Install Rust toolchain
+      - name: Classify changed paths
+        id: filter
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            printf 'rust=true\nformal=true\nnsh=true\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}")"
+          match() {
+            if printf '%s\n' "$changed" | grep -Eq "$1"; then
+              echo "true"
+            else
+              echo "false"
+            fi
+          }
+          {
+            echo "rust=$(match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|clippy\.toml|rustfmt\.toml|crates/|apps/|fuzz/|scripts/|\.github/workflows/ci\.yml)')"
+            echo "formal=$(match '^(formal/|\.github/workflows/ci\.yml)')"
+            echo "nsh=$(match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|apps/m3-nsh/|crates/m3-core/|crates/m3-cli/|\.github/workflows/ci\.yml)')"
+          } >> "$GITHUB_OUTPUT"
+
+  rust-quality:
+    name: Rust Quality & Tests (macos-latest)
+    needs: [changes]
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - if: needs.changes.outputs.rust == 'true'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - if: needs.changes.outputs.rust == 'true'
+        name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.98.1"
           components: clippy, rustfmt
 
-      - name: Cache Cargo dependencies
+      - if: needs.changes.outputs.rust == 'true'
+        name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           cache-bin: false
           workspaces: "."
 
-      - name: Check formatting and Clippy (AST-enforced zero production unwrap/expect/panic)
+      - if: needs.changes.outputs.rust == 'true'
+        name: Check formatting and Clippy (AST-enforced zero production unwrap/expect/panic)
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --locked --all-targets -- -D warnings
 
-      - name: Run governance ratchets and self-tests
+      - if: needs.changes.outputs.rust == 'true'
+        name: Run governance ratchets and self-tests
         run: |
           M3_QUALITY_BASE_REF="${{ github.event.pull_request.base.sha || github.event.before }}" ./scripts/check-rust-source-size.sh
           M3_QUALITY_BASE_REF="${{ github.event.pull_request.base.sha || github.event.before }}" ./scripts/check-rust-architecture.sh
           ./scripts/test-governance-scripts.sh
 
-      - name: Install cargo-deny and cargo-machete
+      - if: needs.changes.outputs.rust == 'true'
+        name: Install cargo-deny and cargo-machete
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny,cargo-machete
 
-      - name: Install cargo-nextest
+      - if: needs.changes.outputs.rust == 'true'
+        name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
 
-      - name: Setup Native Shell (nsh)
+      - if: needs.changes.outputs.nsh == 'true'
+        name: Setup Native Shell (nsh)
         uses: native-shell/setup-nsh@1c198b17b9d7af36855917cf8c1934652c70e54c
         with:
           version: "0.8.0"
+          cache: "true"
 
-      - name: Verify nsh CLI installation
-        run: nsh --version
+      - if: needs.changes.outputs.nsh == 'true'
+        name: Verify nsh CLI and run headless UI tree test (app.test.tsx)
+        working-directory: apps/m3-nsh
+        run: |
+          set -euo pipefail
+          nsh --version
+          support_dir="$(mktemp -d)"
+          trap 'rm -rf "$support_dir"' EXIT
+          M3_APP_SUPPORT_DIR="$support_dir" M3_NO_UPDATE_CHECK=1 nsh test app.test.tsx
 
-      - name: Check dependency advisories, licenses, bans, sources, and unused dependencies
+      - if: needs.changes.outputs.rust == 'true'
+        name: Check dependency advisories, licenses, bans, sources, and unused dependencies
         run: |
           cargo deny check
           cargo machete
 
-      - name: Run unit tests (cargo-nextest)
+      - if: needs.changes.outputs.rust == 'true'
+        name: Run unit tests (cargo-nextest)
         run: cargo nextest run --workspace --locked --test-threads 4
 
-      - name: Check release scripts and Python manifest generator
+      - if: needs.changes.outputs.rust == 'true'
+        name: Check release scripts and Python manifest generator
         run: |
           bash -n scripts/assemble-macos-release.sh scripts/install.sh scripts/release.sh scripts/check-rust-source-size.sh scripts/check-rust-architecture.sh scripts/test-governance-scripts.sh apps/m3-nsh/build.sh apps/m3-nsh/m3
           /usr/bin/plutil -lint apps/m3-nsh/Info.plist
           python3 scripts/generate-release-manifest.py --help >/dev/null
           python3 scripts/verify-xbrl-decimal.py
 
+      - if: needs.changes.outputs.rust != 'true'
+        name: Skip Rust quality & tests on non-Rust PR
+        run: echo "No Rust/script changes; skipping Rust Quality & Tests."
+
   core-cli-linux:
     name: Core & CLI Portability (ubuntu-latest)
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -114,6 +174,8 @@ jobs:
 
   formal-verification:
     name: Quint Formal Verification (ubuntu-latest)
+    needs: [changes]
+    if: needs.changes.outputs.formal == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -131,6 +193,8 @@ jobs:
         run: npm install -g @informalsystems/quint@0.35.0
 
       - name: Verify Quint formal specifications
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           command -v quint >/dev/null 2>&1
           just formal-check
