@@ -50,11 +50,21 @@ jobs:
           MUTATE_FILE: ${{ inputs.mutate_file || 'crates/m3-core/src/calculator.rs' }}
         run: |
           echo "Running cargo-mutants on: ${MUTATE_FILE}"
-          cargo mutants \
-            --package m3-core \
-            --file "${MUTATE_FILE}" \
-            --timeout 120 \
-            -- --lib --locked
+          if [ "${MUTATE_FILE}" = "crates/m3-core/src/calculator.rs" ]; then
+            cargo mutants \
+              --package m3-core \
+              --file "${MUTATE_FILE}" \
+              --timeout 30 \
+              --no-shuffle \
+              -- --lib calculator:: --locked
+          else
+            cargo mutants \
+              --package m3-core \
+              --file "${MUTATE_FILE}" \
+              --timeout 60 \
+              --no-shuffle \
+              -- --lib --locked
+          fi
 
       - name: Upload mutants.out report
         if: always()

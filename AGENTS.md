@@ -1,11 +1,12 @@
 # AGENTS.md — 协作与工程约束
 
-## 0. 组织级工作流与桌面技能（必读路由）
+## 0. 贡献者基线与组织级技能（单仓自足）
 
-本仓库遵循 ThinkSmart Systems 统一工程规范，通用流程不在此重复展开，请按当前阶段按需加载以下组织级 skill：
+本仓库对独立 clone 保持自足（所有门禁均可由 `just --list` 发现）：
 
-- **`tm`**（`thinksmart-systems/.agents/skills/tm/SKILL.md`）：分支/Worktree 生命周期、PR 与 Squash Merge、7 层验证阶梯、Change Impact Gate、`Operated runtime:` 声明、Rust 护栏（lints/ratchets/property/fuzz/mutation/formal）与 OpenSpec 协作纪律。
-- **`nsh-desktop`**（`thinksmart-systems/.agents/skills/nsh-desktop/SKILL.md`）：Longbridge NSH `0.8.0` + `nsh-ui-sdk` 桌面架构与测试规范（core 零 UI 隔离、macOS/ObjC FFI 隔离、薄视图层、原子持久化、headless/实窗验证）。
+- 始终在独立分支/worktree 开发（禁止直推 `main`），保持小粒度单目标 PR（目标 `<400 LOC`），推送前运行 `just quality`、`just check` 与 `just test`。
+- 测试坚持行为驱动（避免凑数单测），单元测试默认 mock 付费 LLM/外部 API；PR 描述与完工汇报必须列清已检查项、未检查项、残余风险与显式 `Operated runtime:`。
+- 维护者若安装了可选的组织级 `thinksmart-systems/skills`，同时按需加载 **`tm`**（完整生命周期/7 层验证/Rust 护栏）与 **`nsh-desktop`**（NSH `0.8.0` + `nsh-ui-sdk` 桌面架构与无头测试规范）。
 
 ## 1. 项目阶段与定位
 
