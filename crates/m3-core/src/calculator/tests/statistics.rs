@@ -1,4 +1,54 @@
-use super::{Decimal, decimal_sqrt, mean_and_stddev};
+use super::{
+    Decimal, build_report_from_metrics, decimal_sqrt, mean_and_stddev, row::annual_history,
+    sample_company,
+};
+
+#[test]
+fn annual_quality_warnings_use_strict_roic_and_margin_spread_thresholds() {
+    for (roic, drop, margin_spread, low_roic, unstable_margin) in [
+        (14, 9, Decimal::new(36, 1), true, false),
+        (15, 10, Decimal::from(4), false, false),
+        (16, 11, Decimal::new(44, 1), false, true),
+    ] {
+        let mut inputs = annual_history();
+        for annual in &mut inputs.annuals {
+            annual.row.roic_pct = Some(Decimal::from(roic));
+            annual.row.gross_margin_pct = Some(Decimal::from(50));
+        }
+        inputs.annuals.last_mut().unwrap().row.gross_margin_pct = Some(Decimal::from(50 - drop));
+        let report = build_report_from_metrics(&sample_company(), &inputs, None, 1);
+        assert_eq!(report.roic_5y_avg_pct, Some(Decimal::from(roic)));
+        assert_eq!(report.gross_margin_5y_stddev_pct, Some(margin_spread));
+        assert_eq!(
+            report.warnings.iter().any(|w| w.code == "LOW_ROIC"),
+            low_roic
+        );
+        assert_eq!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.code == "UNSTABLE_GROSS_MARGIN"),
+            unstable_margin
+        );
+    }
+}
+
+#[test]
+fn annual_quality_uses_only_the_latest_five_consecutive_rows() {
+    let mut inputs = annual_history();
+    inputs.annuals[0].row.period_end = "2010-12-31".into();
+    inputs.annuals[0].row.roic_pct = None;
+    inputs.annuals[0].row.gross_margin_pct = None;
+    let company = sample_company();
+    let report = build_report_from_metrics(&company, &inputs, None, 1);
+    assert_eq!(report.roic_5y_avg_pct, Some(Decimal::from(24)));
+    assert_eq!(report.gross_margin_5y_stddev_pct, Some(Decimal::ZERO));
+
+    inputs.annuals.remove(2);
+    let report = build_report_from_metrics(&company, &inputs, None, 1);
+    assert_eq!(report.roic_5y_avg_pct, None);
+    assert_eq!(report.gross_margin_5y_stddev_pct, None);
+}
 
 #[test]
 fn square_root_resolves_exact_squares_at_both_decimal_scales() {
