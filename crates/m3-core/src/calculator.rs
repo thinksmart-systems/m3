@@ -1319,6 +1319,7 @@ mod tests {
         }
     }
 
+    mod financial_guards;
     mod row;
     mod share_classes;
     mod statistics;
@@ -1455,69 +1456,6 @@ mod tests {
         let report = build_report(&company, None, None, 10);
         assert_eq!(report.bucket, Bucket::Out);
         assert_eq!(report.status, StrikeZoneStatus::Out);
-    }
-
-    #[test]
-    fn absent_sbc_or_debt_suppresses_dependent_metrics_and_strike() {
-        let company = sample_company();
-        let mut ann = annual_row(2025, 100, 350, 50, 20);
-        ann.provenance = vec![
-            FieldProvenance {
-                field: "sbc".to_owned(),
-                source_tag: "absent".to_owned(),
-                filed: None,
-                period_end: "2025-12-31".to_owned(),
-                note: None,
-            },
-            FieldProvenance {
-                field: "total_debt".to_owned(),
-                source_tag: "absent".to_owned(),
-                filed: None,
-                period_end: "2025-12-31".to_owned(),
-                note: None,
-            },
-        ];
-        let facts = RawCompanyFactsSummary {
-            schema_version: 1,
-            extractor_version: crate::edgar::SEC_EXTRACTOR_VERSION,
-            ticker: "AIT".into(),
-            entity_name: "Test Co".into(),
-            cik: "0000109563".into(),
-            source_url: "https://sec.test".into(),
-            raw_sha256: "abc".into(),
-            fetched_at_ms: 1,
-            annuals: vec![ann],
-            ttm: None,
-            manual_note: None,
-        };
-        let price = PriceSnapshot {
-            schema_version: 1,
-            symbol: "AIT".into(),
-            price: Decimal::from(50),
-            previous_close: None,
-            currency: "USD".into(),
-            exchange: "NYQ".into(),
-            market_time_ms: Some(1_760_000_000_000),
-            fetched_at_ms: 10,
-            source_url: "https://price.test".into(),
-        };
-        let report = build_report(&company, Some(&facts), Some(&price), 10);
-        assert!(report.annual_rows[0].roic_pct.is_none());
-        assert_eq!(
-            report.annual_rows[0].roic_note.as_deref(),
-            Some("total_debt_unavailable")
-        );
-        assert!(report.annual_rows[0].roic_total_capital_pct.is_none());
-        assert!(report.annual_rows[0].sbc.is_none());
-        assert!(report.annual_rows[0].strict_owner_earnings.is_none());
-        assert!(report.annual_rows[0].total_debt.is_none());
-        assert!(report.annual_rows[0].net_debt.is_none());
-        assert!(report.annual_rows[0].invested_capital.is_none());
-        assert!(report.roic_5y_avg_pct.is_none());
-        let fy = report.fy_valuation.unwrap();
-        assert!(fy.strict_owner_earnings.is_none());
-        assert!(fy.strike_price.is_none());
-        assert!(fy.strict_fcf_yield_mcap_pct.is_none());
     }
 
     #[test]
