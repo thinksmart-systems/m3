@@ -60,10 +60,10 @@ formal-check:
         exit 1; \
     fi; \
     echo "Typechecking and simulating Quint models..."; \
-    quint typecheck formal/risk_engine.qnt; \
-    quint run --max-steps=50 --max-samples=200 --invariant=safety_invariant formal/risk_engine.qnt; \
+    quint typecheck formal/human_sovereignty.qnt; \
+    quint run --max-steps=50 --max-samples=500 --invariant=safety_invariant formal/human_sovereignty.qnt; \
     quint typecheck formal/backtest_pit.qnt; \
-    quint run --max-steps=50 --max-samples=200 --invariant=safety_invariant formal/backtest_pit.qnt
+    quint run --max-steps=50 --max-samples=500 --invariant=safety_invariant formal/backtest_pit.qnt
 
 # Canonical non-mutating quality gate
 quality: fmt-check lint source-size arch governance-test
