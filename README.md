@@ -152,7 +152,8 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md) for full CI checks and contribution sta
 | `v0.5` | Onboarding & MCP | In-app 5-provider Alan setup, starter workspace, progressive L0 bootstrap, `m3 mcp` & Agent Skill | **Shipped** |
 | `v0.6.0` | Proactive Alan | L1.5 Circle Filing Watchdog, calm daily/weekly briefings, Menu Bar keep-alive, 3-round Feynman coach | **Shipped** |
 | `v0.6.5` | Unified Alan & 40-Tool MCP | Dual-canvas Alan shell, pinned context, inline evidence cards, `m3 alan` / `m3 app` CLI, `control.sock` IPC, 40-tool `m3 mcp` | **Shipped** |
-| `v0.7` | Strategy Engine & Paper Broker | Declarative value strategies, point-in-time DuckDB/Parquet backtesting, built-in local Paper Broker | **Next** |
+| `v0.6.6` | Personal Operating Manual | 10Y exit-multiple compression math, cash-flow-matched index Gap, one-page `manual.json` (runway, freedom months, ruin checks, Core/Conviction caps), Crash Letter sell cooldown | **Next** |
+| `v0.7` | Strategy Engine & Paper Broker | Declarative value strategies, point-in-time DuckDB/Parquet backtesting, built-in `Core + Conviction` Paper Broker | **Planned** |
 | `v0.7.5` | Multi-Market & HKEX | Hong Kong (`HKEX`) filing ingestion and multi-currency deterministic accounting | **Planned** |
 | `v0.8 – v1.0` | Guarded Execution | Hardcoded Rust `RiskEngine`, opt-in Longbridge / Alpaca adapters, owner-mandated portfolio sleeves | **Planned** |
 
@@ -164,7 +165,7 @@ Full milestone details and safety invariants live in [ROADMAP.md](./ROADMAP.md).
 
 - [Roadmap (`v0.5 → v1.0`)](./ROADMAP.md) · [Changelog](./CHANGELOG.md)
 - [MCP Server Reference (`40` Tools)](./docs/mcp-server.md) · [Agent & CLI Contract](./docs/agent-interface.md)
-- [System Architecture](./docs/architecture.md) · [Munger Human-Agent Workflow](./docs/munger-workflow.md)
+- [System Architecture](./docs/architecture.md) · [Munger Human-Agent Workflow](./docs/munger-workflow.md) · [Personal Operating Manual (`v0.6.6` Spec)](./docs/v0.6.6-personal-operating-manual.md)
 - [Pre-Registered Strategy Reviews (Abandoned Short-Horizon Experiments)](./docs/research)
 - [Desktop Bundle Guide](./apps/m3-nsh/README.md) · [Contributing](./CONTRIBUTING.md) · [Security Policy](./SECURITY.md)
 

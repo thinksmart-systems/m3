@@ -152,7 +152,8 @@ pnpm --dir website install && pnpm --dir website build
 | `v0.5` | 零门槛上手与 MCP | 应用内 5 家模型配置、入门工作区、渐进式 L0 初始化、`m3 mcp` 与 Agent Skill | **已交付** |
 | `v0.6.0` | 主动的 Alan | L1.5 能力圈财报哨兵、平静的日报/周报、菜单栏常驻、三轮苏格拉底费曼答辩教练 | **已交付** |
 | `v0.6.5` | 统一 Alan 与 40 工具 MCP | 双画布 Alan 工作区、上下文锁定、内联证据卡、`m3 alan` / `m3 app` CLI、`control.sock` IPC、40 工具 `m3 mcp` | **已交付** |
-| `v0.7` | 策略引擎与本地模拟盘 | 声明式价值策略、基于 DuckDB/Parquet 的防前视历史回测、内置本地 Paper Broker | **下一步** |
+| `v0.6.6` | 个人操作手册与估值/基准补盲 | 10 年退出倍数回归测算、同日现金流镜像指数 Gap、一页 `manual.json`（跑道/自由月数/归零审查/Core+Conviction 上限）与崩盘信冷静闸 | **下一步** |
+| `v0.7` | 策略引擎与本地模拟盘 | 声明式价值策略、基于 DuckDB/Parquet 的防前视历史回测、支持 `Core + Conviction` 双池的内置 Paper Broker | **规划中** |
 | `v0.7.5` | 港股与多市场扩展 | 港交所（`HKEX`）财报接入与多币种确定性会计核算 | **规划中** |
 | `v0.8 – v1.0` | 受控风控执行 | 硬编码 Rust `RiskEngine` 风控闸门、可选接入长桥 / Alpaca 接口与授权资金池执行 | **规划中** |
 
@@ -164,7 +165,7 @@ pnpm --dir website install && pnpm --dir website build
 
 - [演进路线图（`v0.5 → v1.0`）](./ROADMAP.md) · [更新日志](./CHANGELOG.md)
 - [MCP 服务手册（`40` 工具）](./docs/mcp-server.md) · [Agent 与 CLI 数据契约](./docs/agent-interface.md)
-- [系统架构说明](./docs/architecture.md) · [芒格人机审讯工作流](./docs/munger-workflow.md)
+- [系统架构说明](./docs/architecture.md) · [芒格人机审讯工作流](./docs/munger-workflow.md) · [个人操作手册设计规范（`v0.6.6`）](./docs/v0.6.6-personal-operating-manual.md)
 - [预登记短线策略复盘（已放弃实验档案）](./docs/research)
 - [桌面打包指南](./apps/m3-nsh/README.md) · [贡献指南](./CONTRIBUTING.md) · [安全策略](./SECURITY.md)
 
