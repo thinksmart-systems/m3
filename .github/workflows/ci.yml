@@ -101,23 +101,6 @@ jobs:
         name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
 
-      - if: needs.changes.outputs.nsh == 'true'
-        name: Setup Native Shell (nsh)
-        uses: native-shell/setup-nsh@1c198b17b9d7af36855917cf8c1934652c70e54c
-        with:
-          version: "0.8.0"
-          cache: "true"
-
-      - if: needs.changes.outputs.nsh == 'true'
-        name: Verify nsh CLI and run headless UI tree test (app.test.tsx)
-        working-directory: apps/m3-nsh
-        run: |
-          set -euo pipefail
-          nsh --version
-          support_dir="$(mktemp -d)"
-          trap 'rm -rf "$support_dir"' EXIT
-          M3_APP_SUPPORT_DIR="$support_dir" M3_NO_UPDATE_CHECK=1 nsh test app.test.tsx
-
       - if: needs.changes.outputs.rust == 'true'
         name: Check dependency advisories, licenses, bans, sources, and unused dependencies
         run: |
@@ -139,6 +122,43 @@ jobs:
       - if: needs.changes.outputs.rust != 'true'
         name: Skip Rust quality & tests on non-Rust PR
         run: echo "No Rust/script changes; skipping Rust Quality & Tests."
+
+  nsh-test:
+    name: Headless NSH UI Tree Test (macos-latest)
+    needs: [changes]
+    if: needs.changes.outputs.nsh == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: "."
+
+      - name: Setup Native Shell (nsh)
+        uses: native-shell/setup-nsh@1c198b17b9d7af36855917cf8c1934652c70e54c
+        with:
+          version: "0.8.0"
+          cache: "true"
+
+      - name: Verify nsh CLI and run headless UI tree test (app.test.tsx)
+        working-directory: apps/m3-nsh
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          set -euo pipefail
+          nsh --version
+          support_dir="$(mktemp -d)"
+          trap 'rm -rf "$support_dir"' EXIT
+          M3_APP_SUPPORT_DIR="$support_dir" M3_NO_UPDATE_CHECK=1 nsh test app.test.tsx
 
   core-cli-linux:
     name: Core & CLI Portability (ubuntu-latest)
