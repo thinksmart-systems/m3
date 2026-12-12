@@ -55,15 +55,16 @@ check:
 
 # Check Quint formal specifications under formal/ (requires quint CLI)
 formal-check:
-    @if ! command -v quint >/dev/null 2>&1; then \
-        echo "error: quint is not installed (install with: npm install -g @informalsystems/quint@0.35.0)" >&2; \
-        exit 1; \
-    fi; \
-    echo "Typechecking and simulating Quint models..."; \
-    quint typecheck formal/human_sovereignty.qnt; \
-    quint run --max-steps=50 --max-samples=500 --invariant=safety_invariant formal/human_sovereignty.qnt; \
-    quint typecheck formal/backtest_pit.qnt; \
-    quint run --max-steps=50 --max-samples=500 --invariant=safety_invariant formal/backtest_pit.qnt
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! command -v quint >/dev/null 2>&1; then
+        echo "error: quint is not installed (install with: npm install -g @informalsystems/quint@0.35.0)" >&2
+        exit 1
+    fi
+    for spec in formal/human_sovereignty.qnt formal/backtest_pit.qnt; do
+        quint typecheck "$spec"
+        quint run --backend=typescript --max-steps=50 --max-samples=500 --invariant=safety_invariant --verbosity=1 "$spec"
+    done
 
 # Canonical non-mutating quality gate
 quality: fmt-check lint source-size arch governance-test
