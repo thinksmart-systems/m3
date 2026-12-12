@@ -33,30 +33,39 @@ jobs:
 
       - name: Classify changed paths
         id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
+          if [ "$EVENT_NAME" != "pull_request" ]; then
             printf 'rust=true\nformal=true\nnsh=true\n' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          changed="$(git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}")"
+          changed="$(git diff --name-only --no-renames "$BASE_SHA...$HEAD_SHA")"
           match() {
-            if printf '%s\n' "$changed" | grep -Eq "$1"; then
+            if grep -Eq "$1" <<< "$changed"; then
               echo "true"
             else
               echo "false"
             fi
           }
           {
-            echo "rust=$(match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|clippy\.toml|rustfmt\.toml|crates/|apps/|fuzz/|scripts/|\.github/workflows/ci\.yml)')"
-            echo "formal=$(match '^(formal/|\.github/workflows/ci\.yml)')"
-            echo "nsh=$(match '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|apps/m3-nsh/|crates/m3-core/|crates/m3-cli/|\.github/workflows/ci\.yml)')"
+            if grep -Evq '^(docs/|openspec/|[^/]+\.md$|$)' <<< "$changed"; then
+              echo 'rust=true'
+            else
+              echo 'rust=false'
+            fi
+            echo "formal=$(match '^(formal/|justfile$|\.github/workflows/ci\.yml$)')"
+            echo "nsh=$(match '^(Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.cargo/|apps/m3-nsh/|crates/m3-core/|crates/m3-cli/|\.github/workflows/ci\.yml$)')"
           } >> "$GITHUB_OUTPUT"
 
   rust-quality:
+    # Preserve the required check name while keeping docs-only PRs off the macOS queue.
     name: Rust Quality & Tests (macos-latest)
     needs: [changes]
-    runs-on: macos-latest
+    runs-on: ${{ needs.changes.outputs.rust == 'true' && 'macos-latest' || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - if: needs.changes.outputs.rust == 'true'
@@ -158,6 +167,10 @@ jobs:
           nsh --version
           support_dir="$(mktemp -d)"
           trap 'rm -rf "$support_dir"' EXIT
+          # NSH generates an opt-level=3 dependency profile; the tree test needs no optimized dependencies.
+          mkdir -p .cargo
+          test ! -e .cargo/config.toml
+          printf '[profile.dev.package."*"]\nopt-level = 0\ndebug = 0\n' > .cargo/config.toml
           M3_APP_SUPPORT_DIR="$support_dir" M3_NO_UPDATE_CHECK=1 nsh test app.test.tsx
 
   core-cli-linux:
