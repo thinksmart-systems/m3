@@ -8,59 +8,72 @@
 
   /* Core Surfaces (apps/m3-nsh/src/theme.rs) */
   --bg-shell: #0b0b0e;
+  --bg-statusline: var(--bg-shell);
   --bg-viewport: #101015;
-  --bg-toolbar: #121218;
+  --bg-toolbar: var(--bg-viewport);
+  --bg-row-alt: var(--bg-viewport);
   --bg-surface: #14141c;
+  --bg-palette: var(--bg-surface);
   --bg-well: #181822;
-  --bg-row-alt: #121219;
-  --bg-hover: #1d1d28;
-  --bg-selected: #1b1b27;
-  --bg-active: #252534;
-  --bg-statusline: #0d0d13;
+  --bg-hover: #1c1c26;
+  --bg-selected: var(--bg-hover);
+  --bg-active: #242432;
+
+  /* Translucent Glass & Scrim Overlays (3 white-alpha tiers) */
+  --white-alpha-subtle: rgba(255, 255, 255, 0.05);
+  --white-alpha-medium: rgba(255, 255, 255, 0.09);
+  --white-alpha-strong: rgba(255, 255, 255, 0.16);
+  --bg-shell-glass: rgba(11, 11, 14, 0.88);
+  --bg-well-glass: rgba(24, 24, 34, 0.85);
+  --scrim-backdrop: rgba(5, 5, 8, 0.67);
 
   /* Architectural Hairlines & Borders */
-  --border-viewport: #1d1d26;
-  --border-hairline: #1c1c26;
+  --border-viewport: #1c1c26;
+  --border-hairline: var(--border-viewport);
   --border-subtle: #242432;
-  --border-strong: #323244;
-  --border-pill: #2d2d3d;
+  --border-strong: #2d2d3d;
+  --border-pill: var(--border-strong);
+  --border-palette: var(--border-strong);
+  --line-subtle: var(--border-subtle);
+  --line-strong: var(--border-strong);
 
   /* Ink Scale */
   --ink-hero: #ffffff;
   --ink-primary: #eceef2;
   --ink-secondary: #a0a6b4;
+  --ink-rail-price: #858c9c;
   --ink-muted: #6b7282;
 
   /* Monochrome CTA */
   --cta-bg: #f4f4f6;
-  --cta-bg-hover: #ffffff;
+  --cta-bg-hover: var(--ink-hero);
   --cta-bg-active: #d8d8df;
-  --cta-ink: #09090c;
+  --cta-ink: var(--bg-shell);
 
   /* Semantic Telemetry Accents */
   --emerald: #34d399;
   --emerald-bg: rgba(16, 185, 129, 0.12);
-  --emerald-border: rgba(52, 211, 153, 0.28);
+  --emerald-border: rgba(52, 211, 153, 0.27);
 
   --gold: #fbbf24;
   --gold-bg: rgba(245, 158, 11, 0.12);
-  --gold-border: rgba(251, 191, 36, 0.28);
+  --gold-border: rgba(251, 191, 36, 0.27);
 
   --coral: #f87171;
   --coral-bg: rgba(239, 68, 68, 0.12);
-  --coral-border: rgba(248, 113, 113, 0.28);
+  --coral-border: rgba(248, 113, 113, 0.27);
 
   --orange: #fb923c;
   --orange-bg: rgba(249, 115, 22, 0.12);
-  --orange-border: rgba(251, 146, 60, 0.28);
+  --orange-border: rgba(251, 146, 60, 0.27);
 
   --sky: #60a5fa;
   --sky-bg: rgba(59, 130, 246, 0.12);
-  --sky-border: rgba(96, 165, 250, 0.28);
+  --sky-border: rgba(96, 165, 250, 0.27);
 
   --violet: #a78bfa;
   --violet-bg: rgba(139, 92, 246, 0.12);
-  --violet-border: rgba(167, 139, 250, 0.28);
+  --violet-border: rgba(167, 139, 250, 0.27);
 
   --slate: #94a3b8;
   --slate-bg: rgba(148, 163, 184, 0.1);
@@ -71,20 +84,53 @@
   --font-sans: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
 
-  /* Fluid Scale */
-  --text-xs: 0.75rem;
-  --text-sm: 0.875rem;
-  --text-base: 1rem;
+  /* Canonical Font Size Scale */
+  --fs-xs: 0.6875rem;   /* 11px */
+  --fs-sm: 0.75rem;     /* 12px */
+  --fs-base: 0.875rem;  /* 14px */
+  --fs-md: 1rem;        /* 16px */
+  --fs-lg: 1.25rem;     /* 20px */
+  --fs-xl: 1.5rem;      /* 24px */
+
+  /* Fluid Scale (Semantic Aliases) */
+  --text-xs: var(--fs-sm);
+  --text-sm: var(--fs-base);
+  --text-base: var(--fs-md);
   --text-lg: clamp(1.0625rem, 1rem + 0.35vw, 1.25rem);
   --text-xl: clamp(1.375rem, 1.15rem + 0.9vw, 1.75rem);
   --text-2xl: clamp(2rem, 1.45rem + 2.2vw, 3.125rem);
   --text-hero: clamp(2.85rem, 1.8rem + 4.4vw, 5.15rem);
 
+  /* 4px Spacing Grid (2px/6px for dense instrument controls) */
+  --sp-0-5: 2px;
+  --sp-1: 4px;
+  --sp-1-5: 6px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+  --sp-10: 40px;
+  --sp-12: 48px;
+
+  /* Radii (4 canonical tiers + semantic aliases) */
+  --r-xs: 2px;
+  --r-sm: 4px;
+  --r-md: 6px;
+  --r-full: 9999px;
+
+  --radius-xs: var(--r-xs);
+  --radius-sm: var(--r-sm);
+  --radius-md: var(--r-md);
+  --radius-lg: var(--r-md);
+
+  /* Elevation Shadows (3 canonical tiers) */
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 10px 26px rgba(0, 0, 0, 0.52);
+  --shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.75);
+
   /* Layout */
   --max-w: 1220px;
   --gutter: clamp(1.125rem, 3vw, 2.5rem);
-  --radius-xs: 3px;
-  --radius-sm: 6px;
-  --radius-md: 10px;
-  --radius-lg: 14px;
 }
