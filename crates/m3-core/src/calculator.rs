@@ -149,17 +149,11 @@ pub(crate) fn are_verified_common_share_class_siblings(
         return true;
     }
 
-    if au.len() == bu.len()
-        && au.len() >= 4
-        && au[..au.len() - 1] == bu[..bu.len() - 1]
-        && matches!(au.as_bytes().last(), Some(b'A' | b'B' | b'K'))
-        && matches!(bu.as_bytes().last(), Some(b'A' | b'B' | b'K'))
-    {
-        let stem = &au[..au.len() - 1];
-        return !is_multi_series_note_or_pref(stem, sibling_tickers);
-    }
-
-    false
+    au.strip_suffix(['A', 'B', 'K']).is_some_and(|stem| {
+        stem.len() >= 3
+            && bu.strip_suffix(['A', 'B', 'K']) == Some(stem)
+            && !is_multi_series_note_or_pref(stem, sibling_tickers)
+    })
 }
 
 fn is_non_common_syntax_only(upper: &str) -> bool {
@@ -1326,6 +1320,7 @@ mod tests {
     }
 
     mod row;
+    mod share_classes;
     mod statistics;
     use row::annual_row;
 
