@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
+      - "Cargo.lock"
       - "crates/m3-core/src/kani_proofs.rs"
-      - "crates/m3-core/src/calculator.rs"
-      - "crates/m3-core/src/calculator/**"
+      - "crates/m3-core/src/domain_types.rs"
       - ".github/workflows/kani-weekly.yml"
 
 permissions:
@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   kani:
-    name: Kani Proofs (m3-core calculator)
+    name: Kani Proofs (m3-core domain validation)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
