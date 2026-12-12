@@ -2,7 +2,7 @@
 # A file may only stay equal to this maximum or shrink with this entry tightened.
 apps/m3-nsh/src/app.rs 2359
 apps/m3-nsh/src/format.rs 1617
-apps/m3-nsh/src/stores/app_store.rs 6899
+apps/m3-nsh/src/stores/app_store.rs 6806
 apps/m3-nsh/src/tests.rs 4890
 apps/m3-nsh/src/views/agent.rs 4149
 apps/m3-nsh/src/views/baskets.rs 1709

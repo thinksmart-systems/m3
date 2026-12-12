@@ -48,8 +48,8 @@ use m3_core::i18n::UiLang;
 use m3_core::industry::{self, IndustryProfile, IndustryStatus};
 use m3_core::industry_research::{self, IndustryResearchEvent};
 use m3_core::lake::{
-    LakeAnnualRow, LakeDb, PeerComparison, UniverseDrawerDetails, UniverseFilter, UniverseRow,
-    UniverseSortBy, UniverseSummary,
+    LakeAnnualRow, LakeDb, PeerComparison, UniverseDrawerDetails, UniverseRow, UniverseSortBy,
+    UniverseSummary,
 };
 use m3_core::lake_l1::{
     L1Summary, SignalEvidence, SignalInboxRow, SignalStatus, SimilarCompanyHit, SimilarSearchFilter,
@@ -72,6 +72,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
+
+mod secondary_startup;
+use secondary_startup::{SecondaryStartupSnapshot, load_secondary_startup_snapshot};
 
 const AUTO_CATCHUP_INTERVAL: Duration = Duration::from_secs(20 * 60);
 
@@ -345,24 +348,6 @@ pub fn should_auto_open_landing_onboarding(
     !onboarding_completed && watchlist_empty && !lake_present
 }
 
-struct SecondaryStartupSnapshot {
-    repo_root: std::path::PathBuf,
-    themes_res: Result<ThemesFile, String>,
-    industries: Vec<IndustryProfile>,
-    selected_industry_slug: Option<String>,
-    industry_primer_md: Option<String>,
-    industry_peer_rows: Vec<UniverseRow>,
-    lake_present: bool,
-    universe_summary: Option<UniverseSummary>,
-    universe_strike_zone_ciks: HashSet<String>,
-    universe_rows: Vec<UniverseRow>,
-    universe_selected_details: Option<UniverseDrawerDetails>,
-    universe_error: Option<String>,
-    briefings: Vec<CircleBriefing>,
-    signal_triages: Vec<SignalTriageRecord>,
-    alan_conn_status: Option<AlanConnectionStatus>,
-}
-
 fn load_primary_startup_snapshot(
     paths: &WorkspacePaths,
     lang: UiLang,
@@ -499,84 +484,6 @@ fn load_primary_startup_snapshot(
         signal_triages,
     };
     (snap, opened_db)
-}
-
-fn load_secondary_startup_snapshot(
-    paths: &WorkspacePaths,
-    lang: UiLang,
-    universe_filter: &UniverseFilter,
-    require_5y_history: bool,
-    db_opt: Option<LakeDb>,
-) -> SecondaryStartupSnapshot {
-    let themes_res = budget::load_themes(paths).map_err(|err| {
-        format!(
-            "{}: {err:#}",
-            lang.t(
-                "读取 workbench/themes.json 失败",
-                "Failed to read workbench/themes.json"
-            )
-        )
-    });
-    let industries = industry::list_industries(paths).unwrap_or_default();
-    let selected_industry = industries.first().cloned();
-    let selected_industry_slug = selected_industry.as_ref().map(|p| p.slug.clone());
-    let industry_primer_md = selected_industry_slug
-        .as_deref()
-        .and_then(|slug| industry::load_industry_primer_md(paths, slug));
-
-    let lake_present = db_opt.is_some() || paths.lake_db_path().exists();
-    let mut universe_summary = None;
-    let mut universe_strike_zone_ciks = HashSet::new();
-    let mut universe_rows = Vec::new();
-    let mut universe_selected_details = None;
-    let mut universe_error = None;
-    let mut industry_peer_rows = Vec::new();
-    let mut briefings = Vec::new();
-    let mut signal_triages = Vec::new();
-
-    if let Some(db) = db_opt {
-        match db.load_universe_snapshot(universe_filter, None, 5) {
-            Ok(snapshot) => {
-                universe_summary = Some(snapshot.summary);
-                universe_strike_zone_ciks = snapshot.strike_zone_ciks;
-                universe_rows = apply_ui_row_guards(snapshot.rows, require_5y_history);
-                universe_selected_details = snapshot.selected_details;
-            }
-            Err(err) => {
-                universe_error = Some(match lang {
-                    UiLang::Zh => format!("读取全市场湖仓失败: {err:#}"),
-                    UiLang::En => format!("Failed to load Universe lakehouse: {err:#}"),
-                });
-            }
-        }
-        if let Some(ind) = selected_industry.as_ref() {
-            industry_peer_rows = db
-                .load_universe_rows_by_tickers(&ind.bound_tickers)
-                .unwrap_or_default();
-        }
-        briefings = db.list_circle_briefings(None, 24).unwrap_or_default();
-        signal_triages = db.list_signal_triages(None, None, 200).unwrap_or_default();
-    }
-
-    let alan_conn_status = alan_connection::list_alan_connection_status().ok();
-
-    SecondaryStartupSnapshot {
-        repo_root: paths.repo_root.clone(),
-        themes_res,
-        industries,
-        selected_industry_slug,
-        industry_primer_md,
-        industry_peer_rows,
-        lake_present,
-        universe_summary,
-        universe_strike_zone_ciks,
-        universe_rows,
-        universe_selected_details,
-        universe_error,
-        briefings,
-        signal_triages,
-        alan_conn_status,
-    }
 }
 
 impl AppStore {
