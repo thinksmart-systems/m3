@@ -1,4 +1,7 @@
-use super::{AnnualFinancials, Decimal, FieldProvenance, from_annual};
+use super::{
+    AnnualFinancials, AnnualReportBasis, Decimal, FieldProvenance, MetricReportInputs,
+    build_report_from_metrics, from_annual, sample_company,
+};
 
 pub(super) fn annual_row(yr: i32, shares: i64, ocf: i64, capex: i64, sbc: i64) -> AnnualFinancials {
     AnnualFinancials {
@@ -20,6 +23,102 @@ pub(super) fn annual_row(yr: i32, shares: i64, ocf: i64, capex: i64, sbc: i64) -
         diluted_shares: Decimal::from(shares),
         ending_shares: Decimal::from(shares),
         provenance: Vec::new(),
+    }
+}
+
+fn annual_history() -> MetricReportInputs {
+    let shares = [160, 140, 120, 110, 100, 90];
+    MetricReportInputs {
+        raw_sha256: None,
+        annuals: (2020..)
+            .zip(shares)
+            .map(|(year, shares)| {
+                let annual = annual_row(year, shares, 400, 70, 60);
+                AnnualReportBasis {
+                    row: from_annual(&annual),
+                    ending_shares: annual.ending_shares,
+                    provenance: Vec::new(),
+                }
+            })
+            .collect(),
+        ttm: None,
+    }
+}
+
+#[test]
+fn share_change_uses_distinct_three_and_five_year_bases() {
+    let company = sample_company();
+    let mut history = annual_history();
+    let report = build_report_from_metrics(&company, &history, None, 1);
+    assert_eq!(report.share_change_3y_pct, Some(Decimal::from(-25)));
+    assert_eq!(report.share_change_5y_pct, Some(Decimal::new(-4375, 2)));
+
+    history.annuals.remove(0);
+    let report = build_report_from_metrics(&company, &history, None, 1);
+    assert_eq!(report.share_change_3y_pct, Some(Decimal::from(-25)));
+    assert_eq!(report.share_change_5y_pct, None);
+}
+
+#[test]
+fn zero_share_bases_suppress_only_the_comparison_using_them() {
+    let company = sample_company();
+    for (start, three_year_change, five_year_change) in [
+        (0, Some(Decimal::from(-25)), None),
+        (2, None, Some(Decimal::new(-4375, 2))),
+    ] {
+        let mut history = annual_history();
+        history.annuals[start].row.diluted_shares = Decimal::ZERO;
+        history.annuals[start].ending_shares = Decimal::ZERO;
+        let report = build_report_from_metrics(&company, &history, None, 1);
+        assert_eq!(report.share_change_3y_pct, three_year_change);
+        assert_eq!(report.share_change_5y_pct, five_year_change);
+    }
+}
+
+#[test]
+fn either_endpoint_can_make_a_share_comparison_unreliable() {
+    let company = sample_company();
+    for index in [0, 5] {
+        for flagged_in_provenance in [false, true] {
+            let mut history = annual_history();
+            let annual = &mut history.annuals[index];
+            if flagged_in_provenance {
+                annual.provenance.push(FieldProvenance {
+                    field: "diluted_shares".into(),
+                    source_tag: "us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding".into(),
+                    filed: None,
+                    period_end: annual.row.period_end.clone(),
+                    note: Some("share_basis_magnitude_mismatch".into()),
+                });
+            } else {
+                annual.ending_shares *= Decimal::from(1000);
+            }
+            let report = build_report_from_metrics(&company, &history, None, 1);
+            assert_eq!(report.share_change_5y_pct, None);
+            assert_eq!(
+                report.share_change_3y_pct,
+                (index == 0).then_some(Decimal::from(-25))
+            );
+        }
+    }
+}
+
+#[test]
+fn consecutive_rows_outside_the_calendar_window_are_not_five_year_changes() {
+    let company = sample_company();
+    let start = chrono::NaiveDate::from_ymd_opt(2020, 1, 1).expect("valid date");
+    for (step, expected) in [
+        (329, None),
+        (330, Some(Decimal::new(-4375, 2))),
+        (400, Some(Decimal::new(-4375, 2))),
+        (401, None),
+    ] {
+        let mut history = annual_history();
+        for (index, annual) in history.annuals.iter_mut().enumerate() {
+            annual.row.period_end = (start + chrono::Days::new(index as u64 * step)).to_string();
+        }
+        let report = build_report_from_metrics(&company, &history, None, 1);
+        assert_eq!(report.share_change_5y_pct, expected, "{step} days per row");
     }
 }
 
