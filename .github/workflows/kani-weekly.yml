@@ -25,6 +25,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: "."
+
       - name: Run Kani symbolic proofs on m3-core
         uses: model-checking/kani-github-action@v1.1
         with:
