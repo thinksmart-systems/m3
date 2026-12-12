@@ -25,6 +25,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -45,8 +47,8 @@ jobs:
 
       - name: Run governance ratchets and self-tests
         run: |
-          ./scripts/check-rust-source-size.sh
-          ./scripts/check-rust-architecture.sh
+          M3_QUALITY_BASE_REF="${{ github.event.pull_request.base.sha || github.event.before }}" ./scripts/check-rust-source-size.sh
+          M3_QUALITY_BASE_REF="${{ github.event.pull_request.base.sha || github.event.before }}" ./scripts/check-rust-architecture.sh
           ./scripts/test-governance-scripts.sh
 
       - name: Install cargo-deny and cargo-machete
@@ -65,9 +67,9 @@ jobs:
       - name: Verify nsh CLI installation
         run: nsh --version
 
-      - name: Check dependency licenses, bans, sources, and unused dependencies
+      - name: Check dependency advisories, licenses, bans, sources, and unused dependencies
         run: |
-          cargo deny check licenses bans sources
+          cargo deny check
           cargo machete
 
       - name: Run unit tests (cargo-nextest)
@@ -104,6 +106,9 @@ jobs:
       - name: Check m3-core and m3-cli without macOS/UI dependencies
         run: cargo check -p m3-core -p m3-cli --locked
 
+      - name: Check standalone fuzz targets compile
+        run: cargo check --manifest-path fuzz/Cargo.toml
+
       - name: Test m3-core and m3-cli on Linux (cargo-nextest)
         run: cargo nextest run -p m3-core -p m3-cli --locked --test-threads 4
 
@@ -123,7 +128,7 @@ jobs:
         uses: taiki-e/install-action@just
 
       - name: Install Quint CLI
-        run: npm install -g @informalsystems/quint
+        run: npm install -g @informalsystems/quint@0.35.0
 
       - name: Verify Quint formal specifications
         run: |

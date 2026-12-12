@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 mod help;
 pub mod mcp;
 
@@ -5753,16 +5755,8 @@ mod tests {
             })
             .unwrap();
         }
-        let r_status = run(
-            &paths,
-            &[
-                "research".into(),
-                "status".into(),
-                "--ticker".into(),
-                "COST".into(),
-            ],
-        )
-        .unwrap();
+        let args = ["research", "status", "--ticker", "COST"].map(String::from);
+        let r_status = run(&paths, &args).unwrap();
         assert_eq!(r_status["ok"], true);
         assert_eq!(r_status["data"]["reclaimed_stale_runs"], 1);
         let runs = r_status["data"]["runs"].as_array().unwrap();

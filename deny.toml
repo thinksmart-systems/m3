@@ -3,7 +3,12 @@ all-features = false
 no-default-features = false
 
 [advisories]
-ignore = []
+ignore = [
+    # Existing transitive unmaintained crates with no upstream fix; all security
+    # vulnerabilities and any newly introduced unmaintained deps remain denied.
+    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml via serde_yaml in alan; migration tracked upstream" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono via alan/arrow/nsh-base; migration to jiff/time tracked separately" },
+]
 
 [licenses]
 allow = [

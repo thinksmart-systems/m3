@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 //! Core domain library for Project M3 (Munger Workbench).
 //!
 //! Contains deterministic `rust_decimal` financial calculations, SEC EDGAR and market data ingestion,

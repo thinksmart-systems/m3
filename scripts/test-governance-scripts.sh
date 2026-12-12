@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+unset M3_QUALITY_BASE_REF M3_QUALITY_ROOT M3_QUALITY_GIT_DIR
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SIZE_SCRIPT="$ROOT/scripts/check-rust-source-size.sh"
 ARCH_SCRIPT="$ROOT/scripts/check-rust-architecture.sh"
@@ -184,6 +186,16 @@ fi
 printf 'use nsh_core::ui;\n' >> "$ARCH_REPO/crates/m3-core/src/lib.rs"
 if M3_QUALITY_ROOT="$ARCH_REPO" "$ARCH_SCRIPT" >/dev/null 2>&1; then
     fail "check-rust-architecture.sh unexpectedly passed on forbidden nsh_core source reference"
+fi
+(cd "$ARCH_REPO" && git checkout -- crates/m3-core/src/lib.rs)
+
+# Positive case: all-zero git push `before` SHA falls back cleanly to HEAD
+(cd "$SIZE_REPO" && git checkout -- .)
+if ! M3_QUALITY_ROOT="$ARCH_REPO" M3_QUALITY_BASE_REF="0000000000000000000000000000000000000000" "$ARCH_SCRIPT" >/dev/null 2>&1; then
+    fail "check-rust-architecture.sh failed on all-zero base ref fallback"
+fi
+if ! M3_QUALITY_ROOT="$SIZE_REPO" M3_QUALITY_BASE_REF="0000000000000000000000000000000000000000" "$SIZE_SCRIPT" >/dev/null 2>&1; then
+    fail "check-rust-source-size.sh failed on all-zero base ref fallback"
 fi
 
 printf 'All governance script self-tests passed.\n'

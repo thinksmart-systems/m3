@@ -35,9 +35,13 @@ arch:
 governance-test:
     ./scripts/test-governance-scripts.sh
 
-# Check licenses, bans, and dependency sources with cargo-deny
+# Check licenses, advisories, bans, and dependency sources with cargo-deny
 deny:
-    cargo deny check licenses bans sources
+    cargo deny check
+
+# Check standalone fuzz targets compile
+fuzz-check:
+    cargo check --manifest-path fuzz/Cargo.toml
 
 # Check for unused Cargo dependencies with cargo-machete
 unused-deps:
@@ -51,16 +55,15 @@ check:
 
 # Check Quint formal specifications under formal/ (requires quint CLI)
 formal-check:
-    @if command -v quint >/dev/null 2>&1; then \
-        echo "Typechecking and simulating Quint models..."; \
-        quint typecheck formal/risk_engine.qnt; \
-        quint run --max-steps=50 --max-samples=200 --invariant=safety_invariant formal/risk_engine.qnt; \
-        quint typecheck formal/backtest_pit.qnt; \
-        quint run --max-steps=50 --max-samples=200 --invariant=safety_invariant formal/backtest_pit.qnt; \
-    else \
-        echo "quint not installed; skipping formal model checks."; \
-        echo "Install Quint with: npm install -g @informalsystems/quint"; \
-    fi
+    @if ! command -v quint >/dev/null 2>&1; then \
+        echo "error: quint is not installed (install with: npm install -g @informalsystems/quint@0.35.0)" >&2; \
+        exit 1; \
+    fi; \
+    echo "Typechecking and simulating Quint models..."; \
+    quint typecheck formal/risk_engine.qnt; \
+    quint run --max-steps=50 --max-samples=200 --invariant=safety_invariant formal/risk_engine.qnt; \
+    quint typecheck formal/backtest_pit.qnt; \
+    quint run --max-steps=50 --max-samples=200 --invariant=safety_invariant formal/backtest_pit.qnt
 
 # Canonical non-mutating quality gate
 quality: fmt-check lint source-size arch governance-test
