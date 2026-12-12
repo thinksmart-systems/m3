@@ -11,6 +11,9 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 m3-core = { path = "../crates/m3-core" }
 
+# Standalone workspace so root `cargo test --workspace` stays unaffected.
+[workspace]
+
 [[bin]]
 name = "decimal_parser"
 path = "fuzz_targets/decimal_parser.rs"

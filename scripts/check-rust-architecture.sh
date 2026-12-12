@@ -15,6 +15,9 @@ if [[ -n "${M3_QUALITY_GIT_DIR:-}" ]]; then
     git_command+=(--git-dir="$M3_QUALITY_GIT_DIR")
 fi
 base_ref="${M3_QUALITY_BASE_REF:-HEAD}"
+if [[ "$base_ref" == "0000000000000000000000000000000000000000" ]]; then
+    base_ref="HEAD"
+fi
 
 validate_dependency_baseline() {
     local baseline="$1"
