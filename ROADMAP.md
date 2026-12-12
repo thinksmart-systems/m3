@@ -10,9 +10,9 @@
 
 ---
 
-## Where We Are Today (`v0.2.0 – v0.6.0`, Shipped)
+## Where We Are Today (`v0.2.0 – v0.6.5`, Shipped)
 
-Project M3 has completed its local-first research, zero-friction onboarding, responsive desktop foundation, and proactive Munger analyst loop across `v0.2`–`v0.6.0`:
+Project M3 has completed its local-first research, zero-friction onboarding, responsive desktop foundation, proactive Munger analyst loop, and unified Alan dual-canvas architecture across `v0.2`–`v0.6.5`:
 
 - **Deterministic Financial Kernel (`m3-core`)**: Fixed-point `rust_decimal` Charlie Calculator (ROIC, Strict Owner Earnings `OCF - CapEx - SBC`, 3Y share dilution, reverse-implied growth, Strike Price, accounting red flags) with SEC EDGAR XBRL SHA-256 provenance.
 - **L0 Full-US Lakehouse & Progressive Bootstrap**: Bulk `companyfacts.zip` & `submissions.zip` ingestion into immutable ZSTD Parquet generations and embedded `m3.duckdb` (`6,000+` issuers), sub-second screening, SIC peer percentiles, and non-blocking 2-phase progressive L0 onboarding.
@@ -21,7 +21,7 @@ Project M3 has completed its local-first research, zero-friction onboarding, res
 - **Proactive Alan (`v0.6.0`)**: L1.5 Circle Filing Watchdog scoped strictly to `WATCH` + `IN` (`Noise | Material | FalsificationAlert`), calm 3-part daily/weekly Circle Briefings with 0-token quiet periods + NSH `0.7.0` Menu Bar Tray keep-alive, and 3-round Socratic Feynman Coach with `WATCH → IN` Soft Gate.
 - **Native macOS Desktop (`apps/m3-nsh`), Agent CLI (`m3`) & `m3 mcp`**: Smoked-black glass Longbridge NSH `0.7.0` bilingual Zh/En workbench with zero-blank-screen startup hydration, off-thread Research Desk loading, canonical `WATCH → IN → OUT → TOO HARD` Circle order, non-destructive watchlist removal, Canvas K-line & scatter charts, `⌘K` Command Palette, Settings Modal (`⌘,`), macOS-style Storage Manager, SHA-256 atomic updater, structured `m3` CLI, and read-only `m3 mcp` server + Agent Skill.
 
-> **Honest `0.x` Boundary**: As of `v0.6.0`, M3 is strictly a **research & paper-journaling instrument** (`PAPER RESEARCH`). It does not yet connect to brokerage accounts or execute live trades. Milestones `v0.6.5 → v1.0` close that loop deliberately and safely.
+> **Honest `0.x` Boundary**: As of `v0.6.5`, M3 is strictly a **research & paper-journaling instrument** (`PAPER RESEARCH`). It does not yet connect to brokerage accounts or execute live trades. Milestones `v0.6.6 → v1.0` close that loop deliberately and safely.
 
 ---
 
@@ -34,10 +34,11 @@ Project M3 has completed its local-first research, zero-friction onboarding, res
 | **`v0.5.1`** | **Startup & Circle Polish** | Zero-blank-screen startup (`e23259f`), off-thread Research Desk & 4x faster `search_similar`, non-destructive Circle removal, `WATCH → IN → OUT → TOO HARD` | **Shipped** |
 | **`v0.6.0`** | **Proactive Alan** | Branch A (L1.5 Circle Filing Watchdog), Branch B (Calm Briefings + NSH `0.7.0` Tray Keep-Alive), Branch C (3-Round Socratic Feynman Coach & `WATCH → IN` Soft Gate) | **Shipped** |
 | **`v0.6.5`** | **Unified Alan** | App-Shell Dual Canvas (`Closed \| Split \| Immersive`), unified `AlanScope` + `📌` context pin lock, inline deterministic M3 evidence cards & single-line collapsible Turing Tape, retirement of Company Desk Tab 2 & Industry bottom chat, expanded `/mnt/m3` mount tree, 40-tool `m3 mcp` server & desktop `control.sock` IPC | **Shipped** |
-| **`v0.7`** | **Programmable Strategy Engine & Paper Broker** | Declarative/scriptable value strategies, point-in-time historical backtesting on DuckDB/Parquet, built-in Paper Broker | **Planned** |
+| **`v0.6.6`** | **Personal Operating Manual & Precision Math** | 10Y exit-multiple compression sandbox (`calculator.rs`), cash-flow-matched index mirror & true Gap (`DecisionJournal`), human-owned one-page Operating Manual (`workbench/manual.json`: runway, freedom months, ruin checks, Core/Conviction caps, 50% crash test), Crash Letter & un-falsified sell cooldown gate | **Spec Ready** |
+| **`v0.7`** | **Programmable Strategy Engine & Paper Broker** | Declarative/scriptable value strategies, point-in-time historical backtesting on DuckDB/Parquet, built-in Paper Broker with `Core` (index) + `Conviction` (stocks) sleeves & cash-flow-matched attribution | **Planned** |
 | **`v0.7.5`** | **Multi-Market & HKEX Expansion** | `HKEX` filing ingestion alongside US SEC EDGAR, dual-market data pipelines, and multi-currency accounting (deferred post-`v0.7` alongside brokerage work) | **Planned** |
-| **`v0.8`** | **Deterministic RiskEngine & Brokerage Adapters** | Hardcoded Rust `RiskEngine` guardrails + unified `BrokerAdapter` (**Longbridge OpenAPI** US/HK + **Alpaca** US) | **Planned** |
-| **`v0.9 – v1.0`** | **Autonomous Alan Portfolio Sleeves** | Owner-defined capital sleeves & investment mandates driven by built-in Alan (`Research Only` / `Approval` / `Autonomous`) | **Planned** |
+| **`v0.8`** | **Deterministic RiskEngine & Brokerage Adapters** | Hardcoded Rust `RiskEngine` guardrails compiling Operating Manual rules (`No Card / No Feynman → No Buy`, Conviction/single-name caps, un-falsified sell cooldown + Crash Letter gate) + unified `BrokerAdapter` (**Longbridge OpenAPI** US/HK + **Alpaca** US) | **Planned** |
+| **`v0.9 – v1.0`** | **Autonomous Alan Portfolio Sleeves** | Four-layer capital blueprint (`Runway → Core Index → Conviction → Crash Reserve`), owner-mandated Alan sleeves (`Research Only` / `Approval` / `Autonomous`), and annual **Wealth Day** Socratic review ritual | **Planned** |
 
 ---
 
@@ -103,13 +104,24 @@ Consolidate all interactive **Alan** research, interrogation, and Feynman coachi
 
 ---
 
+### `v0.6.6` — Personal Operating Manual, Exit-Multiple Valuation & Cash-Flow Benchmark (`Spec Ready`)
+
+Anchor M3's company-level research inside the owner's real personal-capital base and close two arithmetic blind spots before moving into strategy backtesting and guarded execution (see [docs/v0.6.6-personal-operating-manual.md](./docs/v0.6.6-personal-operating-manual.md) and [`openspec/changes/personal-operating-manual/`](./openspec/changes/personal-operating-manual/proposal.md)):
+
+- **10-Year Exit-Multiple Compression in Charlie Sandbox (`calculator.rs`)**: Keep existing steady-state valuation fields and add deterministic `rust_decimal` 10-year exit-multiple math (defaulting to conservative `multiple_low`) so high-multiple businesses show both the **required owner-earnings CAGR** and **projected annualized return** under multiple compression.
+- **Cash-Flow-Matched Benchmark Mirror (`DecisionJournal`)**: Add append-only `Deposit` and `Withdraw` cash-flow entries and mirror identical amounts on identical dates into the configured index benchmark—computing true money-weighted return and annualized **Behavior / Selection Gap** while remaining 100% backward-compatible with legacy `workbench/journal.json` files.
+- **Human-Sovereign One-Page Operating Manual (`workbench/manual.json`)**: Store user-defined currency, ~6 personal financial summary inputs (never daily expense tracking), "Enough" freedom-years target, ruin checklist (high-interest debt, leverage, 5Y needed cash, employer/sector concentration), investor profile (`Index Builder` / `Core + Conviction` / `Business Analyst`), four-layer allocation caps, and append-only annual Wealth Day snapshots. Deterministically compute **runway months**, **freedom months**, and a **50% crash stress test in lost freedom months**. Mount `/mnt/m3/manual.json` read-only for Alan and block writes in `M3ToolPolicyHook`.
+- **Crash Letter & Un-Falsified Sell Cooldown Gate**: Store a pre-committed Crash Letter (`drawdown_trigger_pct`, `cooldown_days`, accountability contact, and three hard bypass exceptions: accounting fraud, triggered `falsification_metrics`, or urgent liquidity need). Recording `PAPER_SELL` on an un-falsified `IN` holding surfaces the Crash Letter, original `my_stance`, runway months, and a cooldown confirmation gate—establishing the exact policy schema enforced deterministically by `v0.8 RiskEngine`.
+
+---
+
 ### `v0.7` — Programmable Value Strategy Engine & Paper Broker (`Planned`)
 
 Bridge qualitative value research and systematic capital allocation—before risking a dollar of live capital:
 
 - **Declarative / Scriptable Strategy Engine**: Express Munger/Buffett-style value rules programmatically (e.g., 5Y ROIC floor, strict Owner Earnings yield, net buyback threshold, Circle-graduation gate, phased scaling into Strike Zones, and falsification exits).
 - **Point-in-Time Historical Backtester**: Replay strategies over years of local SEC EDGAR filings and daily price history in DuckDB/Parquet with strict filing-date anti-lookahead guarantees.
-- **Unified `BrokerAdapter` & Built-In Paper Broker**: Introduce `BrokerAdapter` (`crates/m3-core`) backed first by a zero-credential local `Paper Broker` tracking live paper fills, cash drag, dividends, benchmarks (`^GSPC`), and verified strategy track records.
+- **Unified `BrokerAdapter` & Built-In Paper Broker (`Core` + `Conviction`)**: Introduce `BrokerAdapter` (`crates/m3-core`) backed first by a zero-credential local `Paper Broker` that natively supports **Core (broad index)** + **Conviction (individual stock)** sleeves, tracking live paper fills, cash flows, dividends, cash-flow-matched index attribution, and verified strategy track records.
 
 ---
 
@@ -118,17 +130,18 @@ Bridge qualitative value research and systematic capital allocation—before ris
 Deferred past `v0.7` to align multi-market financial pipelines with brokerage execution support:
 
 - **Hong Kong Equities (`HKEX`) Filings**: Ingest `HKEX` corporate filings alongside US SEC EDGAR into the shared `m3-core` and DuckDB/Parquet lakehouse.
-- **Dual-Market Data & Multi-Currency Accounting**: Support USD/HKD reporting, FX-aware `rust_decimal` valuation metrics, and unified cross-market Circle screening without compromising single-market provenance.
+- **Dual-Market Data & Multi-Currency Accounting**: Support USD/HKD/CNY reporting, FX-aware `rust_decimal` valuation metrics, and unified cross-market Circle screening without compromising single-market provenance.
 
 ---
 
 ### `v0.8` — Deterministic Rust `RiskEngine` & Live Brokerage Adapters
 
-Connect real markets behind non-bypassable deterministic code guardrails:
+Connect real markets behind non-bypassable deterministic code guardrails compiled directly from the owner's `workbench/manual.json` rules:
 
 - **Deterministic Rust `RiskEngine`**: Every order intent—whether emitted by a strategy rule or by Alan—must pass a deterministic Rust validation gate that **cannot be overridden by prompts or LLMs**:
-  - Dedicated capital sleeve ceiling (`max_sleeve_capital`)
-  - Single-position weight ceiling (`max_position_pct`) & Circle membership check
+  - Dedicated capital sleeve ceiling (`max_sleeve_capital`) and Conviction total-weight cap (`conviction_max_total_pct`)
+  - Single-position weight ceiling (`conviction_max_single_pct`), Circle membership check, and **`No Card / No Feynman → No Buy`** pre-commitment gate
+  - **Un-falsified `IN` sell cooldown & Crash Letter confirmation gate** (immediate bypass only on documented fraud evidence, triggered `falsification_metrics`, or owner-confirmed urgent liquidity need)
   - Strict zero-margin / zero-naked-leverage enforcement
   - Limit-only execution with spread & price-collar bounds
   - Drawdown & daily-turnover circuit breakers
@@ -144,11 +157,12 @@ Connect real markets behind non-bypassable deterministic code guardrails:
 
 Graduate M3 to an autonomous, owner-governed **Money · Making · Machine**:
 
-- **Owner Investment Mandate & Capital Sleeves**: Partition capital into independent sleeves with explicit autonomy levels for Alan:
+- **Four-Layer Capital Blueprint & Owner Investment Mandate**: Adopt the owner's four-layer topology (**Runway Cash [isolated] → Core Index → Conviction Stocks → Optional Crash Reserve**) as the default Capital Sleeve model, with explicit autonomy levels for Alan per sleeve:
   - `Research Only` — insights and dossier updates only
   - `Approval Required` — Alan prepares sized limit-order drafts & rationale for one-click owner sign-off
   - `Autonomous within Mandate` — Alan continuously screens, conducts deep research, rebalances, and executes strategy rules inside the owner's hard `RiskEngine` boundaries
-- **Closed-Loop Attribution**: Track real post-execution cash flows, dividend reinvestment, tax-lot holding periods, opportunity cost vs. cash & index benchmarks, and strategy drift inside one calm obsidian ledger.
+- **Annual Wealth Day Socratic Ritual (`AlanScope::Portfolio`)**: Once a year, guide the owner through updating runway & freedom months, auditing ruin checks, inspecting the cash-flow-matched benchmark Gap, reviewing `IN` falsification triggers and position breaches, and archiving an append-only yearly `WealthDaySnapshot`.
+- **Closed-Loop Attribution**: Track real post-execution cash flows, dividend reinvestment, tax-lot holding periods, cash-flow-matched opportunity cost vs. cash & index benchmarks, and strategy drift inside one calm obsidian ledger.
 
 ---
 

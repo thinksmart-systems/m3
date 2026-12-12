@@ -1,0 +1,9 @@
+schema: spec-driven
+
+context: |
+  Project M3 is a local-first Rust value-investing workbench (`crates/m3-core`, `crates/m3-cli`, `apps/m3-nsh`).
+  Non-negotiable invariants for every spec and design:
+  - Zero-LLM financial arithmetic: all accounting, valuation, cash-flow benchmark, runway, and risk math uses `rust_decimal::Decimal` in deterministic `crates/m3-core` code.
+  - Human sovereignty: Alan and external agents can never mutate human-owned files (`workbench/watchlist.json`, `workbench/journal.json`, `workbench/manual.json`, `Dossier.human_judgment`) or emit buy/sell advice.
+  - Production code in `crates/` and `apps/` forbids `.unwrap()` / `.expect()`, writes workbench files via temp-file + atomic rename, and degrades cleanly offline.
+  - Staged safety gate: `v0.6.x` remains strictly `PAPER RESEARCH` with zero brokerage credentials or live order execution.
