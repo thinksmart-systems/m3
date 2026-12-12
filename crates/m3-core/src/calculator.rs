@@ -1322,6 +1322,7 @@ mod tests {
     mod row;
     mod share_classes;
     mod statistics;
+    mod valuation;
     use row::annual_row;
 
     #[test]
@@ -1429,23 +1430,6 @@ mod tests {
                 .any(|w| w.code == "YTD_CAPEX_EXCEEDS_OCF")
         );
         assert!(report.warnings.iter().any(|w| w.code == "BUYBACKS_HALTED"));
-    }
-
-    #[test]
-    fn sandbox_recalculates_reverse_growth_correctly() {
-        let res = evaluate_sandbox(
-            Some(Decimal::from(5)),
-            Some(Decimal::from(100)),
-            Decimal::from(18),
-            Decimal::from(10),
-            Decimal::from(7),
-        );
-        // yield = 5/100 = 5%; target 10% -> implied growth = 5%; expected = 5 + 7 = 12%
-        // fair value = 5 * 18 = 90 -> distance = (100 - 90)/90 = 11.111...%
-        assert_eq!(res.fair_value, Some(Decimal::from(90)));
-        assert_eq!(res.strict_fcf_yield_pct, Some(Decimal::from(5)));
-        assert_eq!(res.implied_growth_for_target_pct, Some(Decimal::from(5)));
-        assert_eq!(res.expected_total_return_pct, Some(Decimal::from(12)));
     }
 
     #[test]
