@@ -8,31 +8,31 @@ use rust_decimal::Decimal;
 pub const BG_SHELL: u32 = 0x0B0B0E;
 pub const BG_SHELL_GLASS: u32 = 0x020204DC;
 pub const BG_VIEWPORT: u32 = 0x101015;
-pub const BG_TOOLBAR: u32 = 0x121218;
+pub const BG_TOOLBAR: u32 = BG_VIEWPORT;
 pub const BG_COMMAND_PILL: u32 = 0x0A0A0FA0;
 pub const BG_COMMAND_CARD: u32 = 0x111119F2;
 pub const BG_SURFACE: u32 = 0x14141C;
 pub const BG_WELL: u32 = 0x181822;
-pub const BG_ROW_ALT: u32 = 0x121219;
-pub const BG_HOVER: u32 = 0x1D1D28;
-pub const BG_SELECTED_ROW: u32 = 0x1B1B27;
-pub const BG_ACTIVE: u32 = 0x252534;
-pub const BG_STATUSLINE: u32 = 0x0D0D13;
-pub const BG_PALETTE: u32 = 0x13131C;
+pub const BG_ROW_ALT: u32 = BG_VIEWPORT;
+pub const BG_HOVER: u32 = 0x1C1C26;
+pub const BG_SELECTED_ROW: u32 = BG_HOVER;
+pub const BG_ACTIVE: u32 = 0x242432;
+pub const BG_STATUSLINE: u32 = BG_SHELL;
+pub const BG_PALETTE: u32 = BG_SURFACE;
 
 pub const RAIL_HOVER: u32 = 0xFFFFFF0D;
 pub const RAIL_ACTIVE: u32 = 0xFFFFFF18;
-pub const RAIL_SELECTED: u32 = 0xFFFFFF14;
-pub const BORDER_GLASS_SUBTLE: u32 = 0xFFFFFF18;
+pub const RAIL_SELECTED: u32 = RAIL_ACTIVE;
+pub const BORDER_GLASS_SUBTLE: u32 = RAIL_ACTIVE;
 pub const BORDER_GLASS_STRONG: u32 = 0xFFFFFF2A;
 pub const SCRIM_BACKDROP: u32 = 0x050508AA;
 
-pub const BORDER_VIEWPORT: u32 = 0x1D1D26;
-pub const BORDER_HAIRLINE: u32 = 0x1C1C26;
+pub const BORDER_VIEWPORT: u32 = 0x1C1C26;
+pub const BORDER_HAIRLINE: u32 = BORDER_VIEWPORT;
 pub const BORDER_SUBTLE: u32 = 0x242432;
-pub const BORDER_STRONG: u32 = 0x323244;
-pub const BORDER_PILL: u32 = 0x2D2D3D;
-pub const BORDER_PALETTE: u32 = 0x2E2E40;
+pub const BORDER_STRONG: u32 = 0x2D2D3D;
+pub const BORDER_PILL: u32 = BORDER_STRONG;
+pub const BORDER_PALETTE: u32 = BORDER_STRONG;
 
 pub const INK_HERO: u32 = 0xFFFFFF;
 pub const INK_PRIMARY: u32 = 0xECEEF2;
@@ -41,9 +41,9 @@ pub const INK_MUTED: u32 = 0x6B7282;
 pub const INK_RAIL_PRICE: u32 = 0x858C9C;
 
 pub const CTA_BG: u32 = 0xF4F4F6;
-pub const CTA_BG_HOVER: u32 = 0xFFFFFF;
+pub const CTA_BG_HOVER: u32 = INK_HERO;
 pub const CTA_BG_ACTIVE: u32 = 0xD8D8DF;
-pub const CTA_INK: u32 = 0x09090C;
+pub const CTA_INK: u32 = BG_SHELL;
 
 pub const EMERALD_FG: u32 = 0x34D399;
 pub const EMERALD_BG: u32 = 0x10B9811E;
