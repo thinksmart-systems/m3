@@ -1322,6 +1322,7 @@ mod tests {
     mod row;
     mod share_classes;
     mod statistics;
+    mod ytd_warnings;
     use row::annual_row;
 
     #[test]
@@ -1368,67 +1369,6 @@ mod tests {
         assert_eq!(report.share_change_3y_pct, Some(Decimal::from(-10)));
         // ROIC check: tax = 20%, NOPAT = 240, IC = 400 + 800 - 200 = 1000 => ROIC = 24%
         assert_eq!(report.roic_5y_avg_pct, Some(Decimal::from(24)));
-    }
-
-    #[test]
-    fn capex_exceeding_ocf_in_ytd_triggers_warning_blocked() {
-        let company = sample_company();
-        let facts = RawCompanyFactsSummary {
-            schema_version: 1,
-            extractor_version: crate::edgar::SEC_EXTRACTOR_VERSION,
-            ticker: "TEST".into(),
-            entity_name: "Test Co".into(),
-            cik: "0000000001".into(),
-            source_url: "https://test".into(),
-            raw_sha256: "abc".into(),
-            fetched_at_ms: 1,
-            annuals: vec![annual_row(2025, 100, 350, 50, 20)],
-            ttm: Some(TtmFinancials {
-                as_of_end: "2026-09-30".into(),
-                label: "TTM (2026-09-30)".into(),
-                revenue: Decimal::from(1100),
-                gross_profit: Decimal::from(750),
-                ebit: Decimal::from(310),
-                tax_expense: Decimal::from(60),
-                pretax_income: Decimal::from(310),
-                ocf: Decimal::from(340),
-                capex: Decimal::from(280),
-                sbc: Decimal::from(30),
-                buybacks: Decimal::ZERO,
-                cash_and_st: Some(Decimal::from(200)),
-                total_debt: Decimal::from(500),
-                equity: Decimal::from(900),
-                diluted_shares: Decimal::from(100),
-                ending_shares: Decimal::from(100),
-                latest_ytd: YtdPeriodFinancials {
-                    period_label: "2026 Q3 YTD".into(),
-                    start: "2026-01-01".into(),
-                    end: "2026-09-30".into(),
-                    filed: None,
-                    revenue: Some(Decimal::from(800)),
-                    ocf: Some(Decimal::from(127)),
-                    capex: Some(Decimal::from(132)),
-                    sbc: Some(Decimal::from(23)),
-                    buybacks: Some(Decimal::ZERO),
-                    latest_quarter_label: Some("Q3".into()),
-                    latest_quarter_ocf: Some(Decimal::from(42)),
-                    latest_quarter_capex: Some(Decimal::from(51)),
-                    latest_quarter_sbc: Some(Decimal::from(8)),
-                    latest_quarter_buybacks: Some(Decimal::ZERO),
-                },
-                provenance: Vec::new(),
-            }),
-            manual_note: None,
-        };
-        let report = build_report(&company, Some(&facts), None, 3);
-        assert_eq!(report.status, StrikeZoneStatus::WarningBlocked);
-        assert!(
-            report
-                .warnings
-                .iter()
-                .any(|w| w.code == "YTD_CAPEX_EXCEEDS_OCF")
-        );
-        assert!(report.warnings.iter().any(|w| w.code == "BUYBACKS_HALTED"));
     }
 
     #[test]
