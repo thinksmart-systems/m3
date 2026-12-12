@@ -10,6 +10,7 @@ use std::{
 ///
 /// Ensures parent directories exist before creating the temporary file and cleans up the
 /// temporary file on any write, sync, or rename error.
+#[tracing::instrument(level = "debug", skip(bytes), fields(path = %path.display(), len = bytes.len()))]
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -18,6 +19,10 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             .with_context(|| format!("create parent directory for {}", path.display()))?;
     }
     let tmp = crate::store::atomic_temp_path(path);
+    debug_assert_ne!(
+        tmp, path,
+        "atomic temp sibling path must never alias target path"
+    );
     let write_res = (|| -> std::io::Result<()> {
         let mut file = File::create(&tmp)?;
         file.write_all(bytes)?;
@@ -30,11 +35,20 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(err).with_context(|| format!("atomic write failed for {}", path.display()));
     }
+    debug_assert!(
+        path.exists() && !tmp.exists(),
+        "atomic write postcondition: target must exist and temp sibling must be renamed away"
+    );
     Ok(())
 }
 
 /// Verifies that `next` preserves every existing entry of `existing` in order without deletion or
 /// mutation (append-only decision journal invariant).
+#[tracing::instrument(
+    level = "debug",
+    skip_all,
+    fields(existing_len = existing.entries.len(), next_len = next.entries.len())
+)]
 pub(crate) fn verify_journal_append_only(
     existing: &DecisionJournal,
     next: &DecisionJournal,
@@ -52,6 +66,10 @@ pub(crate) fn verify_journal_append_only(
             prev.id
         );
     }
+    debug_assert!(
+        next.entries.starts_with(&existing.entries),
+        "append-only postcondition: next journal must retain existing prefix verbatim"
+    );
     Ok(())
 }
 
@@ -132,6 +150,41 @@ mod tests {
         mutated.rationale = "Rewritten history".to_owned();
         assert!(verify_journal_append_only(&existing, &sample_journal(vec![mutated, e2])).is_err());
 
+        Ok(())
+    }
+
+    #[test]
+    fn write_atomic_fault_injection_cleans_temp_on_rename_error_and_ignores_orphans() -> Result<()>
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "m3-atomic-fault-{}-{}",
+            std::process::id(),
+            crate::store::now_ms()
+        ));
+        fs::create_dir_all(&dir)?;
+
+        // Fault 1: force rename() failure by placing a directory at the target path.
+        let blocked_target = dir.join("blocked.json");
+        fs::create_dir_all(&blocked_target)?;
+        assert!(write_atomic(&blocked_target, b"{\"v\":99}").is_err());
+        let stray_tmps: Vec<_> = fs::read_dir(&dir)?
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(
+            stray_tmps.is_empty(),
+            "failed atomic rename must clean up sibling temp file"
+        );
+
+        // Fault 2: pre-existing orphan temp files from an earlier crash never corrupt committed state.
+        let target = dir.join("state.json");
+        write_atomic(&target, b"{\"v\":1}")?;
+        fs::write(dir.join(".state.json.tmp.orphan"), b"{torn")?;
+        assert_eq!(fs::read(&target)?, b"{\"v\":1}");
+        write_atomic(&target, b"{\"v\":2}")?;
+        assert_eq!(fs::read(&target)?, b"{\"v\":2}");
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }
