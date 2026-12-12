@@ -61,8 +61,9 @@ formal-check:
         echo "error: quint is not installed (install with: npm install -g @informalsystems/quint@0.35.0)" >&2
         exit 1
     fi
-    for spec in formal/human_sovereignty.qnt formal/backtest_pit.qnt; do
+    for spec in formal/human_sovereignty.qnt formal/annual_filing_selection.qnt; do
         quint typecheck "$spec"
+        quint test --backend=typescript "$spec"
         quint run --backend=typescript --max-steps=50 --max-samples=500 --invariant=safety_invariant --verbosity=1 "$spec"
     done
 

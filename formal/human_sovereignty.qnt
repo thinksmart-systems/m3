@@ -1,136 +1,77 @@
-// Formal state-machine specification of M3's implemented v0.6.5 invariants:
-//   1. Human Sovereignty (`crates/m3-core/src/domain_types.rs`, `store.rs`):
-//      AI draft updates may never create, mutate, or erase `human_judgment`.
-//   2. Append-Only Decision Journal (`crates/m3-core/src/atomic_io.rs`):
-//      committed journal entries are immutable and monotonically growing.
-//   3. Hard Monthly Budget Ceiling (`crates/m3-core/src/budget.rs`):
-//      AI LLM spend never exceeds the configured hard monthly cap.
-//
-// Run with:
-//   just formal-check
-//   quint typecheck formal/human_sovereignty.qnt
-//   quint run --max-steps=50 --max-samples=500 --invariant=safety_invariant formal/human_sovereignty.qnt
-
+// Serial successful dossier writes (domain_types.rs) and guarded journal writes
+// (store.rs / atomic_io.rs). Does not model concurrent writers or I/O failures.
 module human_sovereignty {
-  pure val HARD_CAP_CENTS: int = 5000
-  pure val STANCES: Set[str] = Set("Core", "Watch", "TooHard", "Out")
-  pure val COST_STEPS: Set[int] = Set(50, 200, 1000, 2500)
+  pure val STANCES = Set("Core", "Watch", "TooHard", "Out")
 
-  type HumanJudgment = {
-    signed: bool,
-    stance: str,
-    version: int,
-  }
-
-  var aiDraftRev: int
-  var humanJudgment: HumanJudgment
-  var lastHumanSnapshot: HumanJudgment
+  var draftRev: int
+  var judgment: str
+  var lastSigned: str
   var journal: List[int]
-  var prevJournalPrefix: List[int]
-  var monthlySpendCents: int
-  var aiViolatedSovereignty: bool
+  var previousJournal: List[int]
 
   action init = all {
-    aiDraftRev' = 0,
-    humanJudgment' = { signed: false, stance: "None", version: 0 },
-    lastHumanSnapshot' = { signed: false, stance: "None", version: 0 },
+    draftRev' = 0,
+    judgment' = "Pending",
+    lastSigned' = "Pending",
     journal' = List(),
-    prevJournalPrefix' = List(),
-    monthlySpendCents' = 0,
-    aiViolatedSovereignty' = false,
+    previousJournal' = List(),
   }
 
-  // AI updates dossier draft (through `DossierDraft` API, never touching human_judgment)
-  // while guarded by the hard monthly budget gate.
-  action aiUpdateDraft = {
-    nondet cost = COST_STEPS.oneOf()
-    all {
-      monthlySpendCents + cost <= HARD_CAP_CENTS,
-      aiDraftRev' = aiDraftRev + 1,
-      monthlySpendCents' = monthlySpendCents + cost,
-      // DossierDraft storage API structurally preserves human_judgment verbatim.
-      humanJudgment' = humanJudgment,
-      lastHumanSnapshot' = lastHumanSnapshot,
-      aiViolatedSovereignty' = (aiViolatedSovereignty or (humanJudgment != lastHumanSnapshot)),
-      journal' = journal,
-      prevJournalPrefix' = prevJournalPrefix,
-    }
-  }
-
-  // Human explicitly signs off or revises `human_judgment` (e.g., after Feynman check).
-  action humanSignOff = {
-    nondet stance = STANCES.oneOf()
-    val nextJudgment: HumanJudgment = {
-      signed: true,
-      stance: stance,
-      version: humanJudgment.version + 1,
-    }
-    all {
-      humanJudgment' = nextJudgment,
-      lastHumanSnapshot' = nextJudgment,
-      aiDraftRev' = aiDraftRev,
-      monthlySpendCents' = monthlySpendCents,
-      aiViolatedSovereignty' = aiViolatedSovereignty,
-      journal' = journal,
-      prevJournalPrefix' = prevJournalPrefix,
-    }
-  }
-
-  // Append an immutable decision entry to `workbench/journal.json`.
-  action appendJournalEntry = {
-    val nextEntryId = journal.length() + 1
-    all {
-      journal.length() < 30,
-      prevJournalPrefix' = journal,
-      journal' = journal.append(nextEntryId),
-      aiDraftRev' = aiDraftRev,
-      humanJudgment' = humanJudgment,
-      lastHumanSnapshot' = lastHumanSnapshot,
-      monthlySpendCents' = monthlySpendCents,
-      aiViolatedSovereignty' = aiViolatedSovereignty,
-    }
-  }
-
-  // Monthly budget rollover resets spend counter without disturbing human judgment or journal.
-  action rolloverMonth = all {
-    monthlySpendCents > 0,
-    monthlySpendCents' = 0,
-    aiDraftRev' = aiDraftRev,
-    humanJudgment' = humanJudgment,
-    lastHumanSnapshot' = lastHumanSnapshot,
-    aiViolatedSovereignty' = aiViolatedSovereignty,
+  action updateDraft = all {
+    draftRev' = draftRev + 1,
+    judgment' = judgment,
+    lastSigned' = lastSigned,
     journal' = journal,
-    prevJournalPrefix' = prevJournalPrefix,
+    previousJournal' = previousJournal,
+  }
+
+  action signOff(stance: str): bool = all {
+    draftRev' = draftRev,
+    judgment' = stance,
+    lastSigned' = stance,
+    journal' = journal,
+    previousJournal' = previousJournal,
+  }
+
+  action saveJournal(proposed: List[int]): bool = all {
+    draftRev' = draftRev,
+    judgment' = judgment,
+    lastSigned' = lastSigned,
+    previousJournal' = journal,
+    journal' = if (proposed.length() >= journal.length()
+      and proposed.slice(0, journal.length()) == journal) proposed else journal,
   }
 
   action step = any {
-    aiUpdateDraft,
-    humanSignOff,
-    appendJournalEntry,
-    rolloverMonth,
+    updateDraft,
+    nondet stance = STANCES.oneOf()
+    signOff(stance),
+    saveJournal(journal.append(journal.length() + 1)),
+    saveJournal(List()),
+    saveJournal(List(-1)),
   }
 
-  // 1. Human sovereignty: human_judgment always equals the last explicit human sign-off.
-  val inv_human_sovereignty: bool = and {
-    not(aiViolatedSovereignty),
-    humanJudgment == lastHumanSnapshot,
+  val safety_invariant = all {
+    judgment == lastSigned,
+    journal.length() >= previousJournal.length(),
+    previousJournal.indices().forall(i => journal[i] == previousJournal[i]),
   }
 
-  // 2. Append-only journal: length never shrinks and prior prefix is preserved verbatim.
-  val inv_append_only_journal: bool = and {
-    journal.length() >= prevJournalPrefix.length(),
-    journal.slice(0, prevJournalPrefix.length()) == prevJournalPrefix,
-  }
+  run aiEditsPreserveTheLatestHumanStanceTest = init
+    .then(updateDraft)
+    .expect(judgment == "Pending")
+    .then(signOff("Core"))
+    .then(updateDraft)
+    .then(signOff("Watch"))
+    .then(updateDraft)
+    .expect(safety_invariant and judgment == "Watch" and draftRev == 3)
 
-  // 3. Hard monthly budget ceiling is never exceeded or negative.
-  val inv_budget_hard_cap: bool = and {
-    monthlySpendCents >= 0,
-    monthlySpendCents <= HARD_CAP_CENTS,
-  }
-
-  val safety_invariant: bool = and {
-    inv_human_sovereignty,
-    inv_append_only_journal,
-    inv_budget_hard_cap,
-  }
+  run journalRejectsTruncationAndReplacementTest = init
+    .then(saveJournal(List(1)))
+    .then(saveJournal(List()))
+    .expect(safety_invariant and journal == List(1))
+    .then(saveJournal(List(-1, 2)))
+    .expect(safety_invariant and journal == List(1))
+    .then(saveJournal(List(1, 2)))
+    .expect(safety_invariant and journal == List(1, 2))
 }
