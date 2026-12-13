@@ -21,7 +21,7 @@ M3 在你的 Mac 本地索引全部美股 SEC 申报公司（`6,000+` 家发行�
   </a>
 </p>
 
-> **当前边界说明（`v0.6.x` · 模拟投研）**：目前 M3 严格定位为本地投研、财报核验与模拟决策账本工具（`PAPER RESEARCH`）——**不保存任何券商密钥，也不执行实盘交易**。关于后续防前视策略回测（`v0.7`）与受控风控执行（`v0.8+`）的规划，请查阅 [ROADMAP.md](./ROADMAP.md)。
+> **当前仅限研究与模拟决策记录。** M3 在本机核对财报并保留研究依据，不保存券商密钥、不执行交易。[下一阶段](./ROADMAP.md)将先帮助用户读懂公司、记录愿付价，并在有新材料时重新检查理由。
 
 ---
 
@@ -31,8 +31,8 @@ M3 在你的 Mac 本地索引全部美股 SEC 申报公司（`6,000+` 家发行�
 
 1. **算术神圣** —— 语言模型绝不触碰任何财务数字。多年 ROIC、严格股东盈余（`OCF − CapEx − SBC`）、3 年股本变化率、反向隐含增速、击球价与财务排雷预警，均由定点 `rust_decimal` 直接从一手 SEC EDGAR XBRL 事实计算得出。
 2. **反过来想，总是反过来想** —— 深度研究先问论点会在哪里崩溃，再谈潜在回报（护城河、会计真相、潜在同类公司、5 年事前验尸独立论证）。`TOO HARD`（太难）是一等公民结论。
-3. **判断属于主人** —— M3 从不给出买卖建议。人类主权字段（`my_stance`、`weight_rationale`、`falsification_metrics`、`feynman_checked_at` 与 `## Human Notes`）不可被 AI 覆盖；将公司从 `WATCH` 移入 `IN` 时会触发平静的三轮费曼答辩门控。
-4. **安坐** —— 纯本地运行于 macOS，无云端后台。财报收件箱零 Token 消耗，主动哨兵与深度研究均受日/月度硬预算约束；平静的周期会坦诚提示：「无球可挥 · 耐心等待」。
+3. **判断属于本人**。内置 Alan 的档案草稿保留人工判断。当前完整 MCP 允许修改证伪条件，只需查阅时请使用 `m3 mcp --read-only`。现有三轮答辩提供提示，是否看懂由本人确认。
+4. **安静等待**。财报收件箱无需模型，选用远端模型时会发送相应材料。现有简报与深研提供用量控制。检查范围与用量记录的改进见[路线图](ROADMAP.md)。
 
 ---
 
@@ -59,7 +59,7 @@ curl -fsSL https://m3.thinksmart.systems/install.sh | bash -s -- --channel beta
   - **L0 全美股湖仓**：批量解析 SEC EDGAR `submissions.zip` 与 `companyfacts.zip`，生成不可变 ZSTD Parquet 代际目录与嵌入式 `m3.duckdb`，支持亚秒级筛选与同 SIC 行业分位对照。
   - **L1 事件收件箱与混合检索**：零 Token 监控 `8-K`、`10-K`、`10-Q` 与新闻 RSS，内置本地 256 维余弦 + BM25 混合检索（`search_similar`）与逐字原文证据卡片。
   - **L1.5 & L2 统一 Alan 工作区**：仅针对 `WATCH + IN` 公司的财报哨兵、平静的日报/周报、四视角对抗深研、三轮苏格拉底费曼教练，以及带上下文锁定与内联确定性证据卡的双画布工作区（`Closed | Split | Immersive`）。
-- **macOS 原生桌面工作台（`apps/m3-nsh`）**：基于 Rust 与 Longbridge NSH `0.7.0`，烟熏黑玻璃外观、中英双语即时切换、`WATCH → IN → OUT → TOO HARD` 能力圈、行业研究工作台、Canvas K 线与 ROIC 散点图、`⌘K` 命令面板、菜单栏常驻、存储管理器与本地 `control.sock` IPC。
+- **macOS 原生桌面工作台（`apps/m3-nsh`）**：基于 Rust 与 Longbridge NSH `0.9.0`，烟熏黑玻璃外观、中英双语即时切换、`WATCH → IN → OUT → TOO HARD` 能力圈、行业研究工作台、Canvas K 线与 ROIC 散点图、`⌘K` 命令面板、菜单栏常驻、存储管理器与本地 `control.sock` IPC。
 - **Agent 原生 CLI（`m3`）与 40 工具 MCP 服务（`m3 mcp`）**：全流程 schema-v1 结构化 JSON（终端自动缩进，管道单行输出），内置零额外依赖的 stdio MCP 服务（默认开放全部 `40` 个工具，`--read-only` 严格收敛至 `24` 个只读工具）。
 
 ---
@@ -83,7 +83,7 @@ m3 briefing latest
 m3 alan --help
 m3 app --help
 
-# 查看并安全清理可重建缓存（绝不触碰个人观察池与研报）
+# 查看磁盘用量与更新状态
 m3 storage status
 m3 update --check
 ```
@@ -108,15 +108,16 @@ Codex（`~/.codex/config.toml`）、Cursor 与 Antigravity 的配置方式详见
 | :--- | :--- |
 | [`crates/m3-core`](./crates/m3-core) | 零 UI 确定性核心：SEC EDGAR 同步、`rust_decimal` 会计核算、`L0`/`L1`/`L1.5`/`L2` 湖仓、财报哨兵、费曼教练、行业工作台、存储管理、i18n 与自更新引擎 |
 | [`crates/m3-cli`](./crates/m3-cli) | 结构化 schema-v1 JSON CLI（`m3`）与 40 工具 stdio MCP 服务（`m3 mcp`） |
-| [`apps/m3-nsh`](./apps/m3-nsh) | 基于 Longbridge NSH `0.7.0` 的原生 macOS 桌面应用（`M3.app`），含 `control.sock` IPC |
+| [`apps/m3-nsh`](./apps/m3-nsh) | 基于 Longbridge NSH `0.9.0` 的原生 macOS 桌面应用（`M3.app`），含 `control.sock` IPC |
 | [`website`](./website) | 双语金融报纸风格官网与交互式界面预览（`m3.thinksmart.systems`，Solid 2 + Vite 8 + Cloudflare Workers） |
 | [`skills`](./skills) | 官方 Agent Skills（`m3`、`m3-qa`） |
 | [`docs`](./docs) | 架构说明、MCP/CLI 契约、芒格人机工作流及预登记量化实验复盘 |
 | [`scripts`](./scripts) | macOS 应用打包、一键安装脚本（`install.sh`）、发版与 SHA-256 清单生成工具 |
 
-磁盘数据分层清晰：
+当前存储位置
+
 - `workbench/` —— 人类主权与个人投研数据（`watchlist.json`、`dossiers/`、`industries/`、`memos/`、`themes.json`、`budget.json`、`journal.json`），缓存清理永不触碰。
-- `data/munger/` —— 可随时重建的 SEC 原始归档、`m3.duckdb` 与 ZSTD Parquet 代际文件。
+- `data/munger/` —— SEC 原始归档、`m3.duckdb` 与 Parquet 文件。**清理湖仓前请先备份。** 重新同步市场数据无法恢复研究运行记录和用量历史。
 - `~/Library/Application Support/M3/` —— 本机配置（`config.json`）、更新凭据与独立运行时的默认工作区。
 
 ---
@@ -152,19 +153,16 @@ pnpm --dir website install && pnpm --dir website build
 | `v0.5` | 零门槛上手与 MCP | 应用内 5 家模型配置、入门工作区、渐进式 L0 初始化、`m3 mcp` 与 Agent Skill | **已交付** |
 | `v0.6.0` | 主动的 Alan | L1.5 能力圈财报哨兵、平静的日报/周报、菜单栏常驻、三轮苏格拉底费曼答辩教练 | **已交付** |
 | `v0.6.5` | 统一 Alan 与 40 工具 MCP | 双画布 Alan 工作区、上下文锁定、内联证据卡、`m3 alan` / `m3 app` CLI、`control.sock` IPC、40 工具 `m3 mcp` | **已交付** |
-| `v0.7` | 策略引擎与本地模拟盘 | 声明式价值策略、基于 DuckDB/Parquet 的防前视历史回测、内置本地 Paper Broker | **下一步** |
-| `v0.7.5` | 港股与多市场扩展 | 港交所（`HKEX`）财报接入与多币种确定性会计核算 | **规划中** |
-| `v0.8 – v1.0` | 受控风控执行 | 硬编码 Rust `RiskEngine` 风控闸门、可选接入长桥 / Alpaca 接口与授权资金池执行 | **规划中** |
 
-完整架构演进与安全不变量请阅读 [ROADMAP.md](./ROADMAP.md)。
+[路线图与验收标准](./ROADMAP.md)按可独立交付的结果安排后续工作。先完成从发现一家企业到下一季复查的过程，再扩展 Alan 陪读、选股标准检验与资金分配模拟。所有阶段止于模拟。任何未来的真实买卖都需要本人逐笔确认。
 
 ---
 
 ## 文档导航
 
-- [演进路线图（`v0.5 → v1.0`）](./ROADMAP.md) · [更新日志](./CHANGELOG.md)
+- [演进路线图](./ROADMAP.md) · [更新日志](./CHANGELOG.md)
 - [MCP 服务手册（`40` 工具）](./docs/mcp-server.md) · [Agent 与 CLI 数据契约](./docs/agent-interface.md)
-- [系统架构说明](./docs/architecture.md) · [芒格人机审讯工作流](./docs/munger-workflow.md)
+- [系统架构说明](./docs/architecture.md) · [芒格价值研究路径](./docs/munger-workflow.md)
 - [预登记短线策略复盘（已放弃实验档案）](./docs/research)
 - [桌面打包指南](./apps/m3-nsh/README.md) · [贡献指南](./CONTRIBUTING.md) · [安全策略](./SECURITY.md)
 

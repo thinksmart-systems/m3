@@ -1,161 +1,128 @@
-<p align="right">
-  <a href="./README.md">English README</a> | <a href="./README.zh-CN.md">简体中文 README</a>
-</p>
+# M3 路线图 · 读懂好生意，等到好价格
 
-# Project M3 Roadmap (`v0.5 → v1.0`)
+M3 帮助长期股东发现少数值得读懂的企业，判断自己愿意付多少钱，在事实变化时复查当初的理由。多年没有买卖，也可能是一次成功的使用。
 
-> **Vision / 核心愿景**  
-> **Invest like Charlie Munger** — Learn markets, study industries, pick compounding businesses, and evolve your value-investing strategies into verifiable returns through autonomous Agents and guarded programmatic execution.  
-> **像查理·芒格一样投资** —— 学习市场、研究行业、挑选投资标的，并通过 Agent 与受控的程序化交易，逐步把你的价值投资策略转化为真正的收益。
+> **Paper research only.** M3 helps people understand businesses, test their assumptions and compare uses of cash. Only the owner can confirm understanding. Every real purchase or sale would require a separate personal decision. All stages below stop at simulation.
 
----
+## 从哪里出发
 
-## Where We Are Today (`v0.2.0 – v0.6.0`, Shipped)
+当前程序提供本地财报核验、市场筛选、公告、公司与行业研究、Alan、三轮答辩和模拟决策日志。记录一次模拟买入不会自动形成成交。现有能力见[使用说明](README.zh-CN.md)和[更新记录](CHANGELOG.md)。
 
-Project M3 has completed its local-first research, zero-friction onboarding, responsive desktop foundation, and proactive Munger analyst loop across `v0.2`–`v0.6.0`:
+下列阶段均为**待交付设计**。阶段编号表示验收边界，不对应版本号或发布日期。原先从通用策略引擎走向自主交易的计划到此终止。首期研究美股公司与普通 ETF，按公告及日、季节奏更新。采用免费数据、本机运行，允许明确选用已有模型权益。多市场、付费数据、盘中交易和券商接入均不在本路线内。
 
-- **Deterministic Financial Kernel (`m3-core`)**: Fixed-point `rust_decimal` Charlie Calculator (ROIC, Strict Owner Earnings `OCF - CapEx - SBC`, 3Y share dilution, reverse-implied growth, Strike Price, accounting red flags) with SEC EDGAR XBRL SHA-256 provenance.
-- **L0 Full-US Lakehouse & Progressive Bootstrap**: Bulk `companyfacts.zip` & `submissions.zip` ingestion into immutable ZSTD Parquet generations and embedded `m3.duckdb` (`6,000+` issuers), sub-second screening, SIC peer percentiles, and non-blocking 2-phase progressive L0 onboarding.
-- **L1 Event Inbox & Latent Search**: Zero-LLM-token filing watcher (`8-K`, `10-K`, `10-Q`, RSS news) and local ~4x faster 256d cosine + BM25 hybrid retrieval (`search_similar`) with verbatim primary-source evidence cards.
-- **L2 Alan Deep Research, 5-Provider Setup & Industry Studio**: In-app **Alan** setup across OpenRouter, OpenAI Responses, ChatGPT OAuth, Google Vertex AI & Magpie, four-perspective adversarial interrogation (*Moat*, *Accounting*, *Latent Peers*, *5Y Pre-Mortem*) behind hard monthly USD/token and weekly quotas, preserving `human_judgment` and `## Human Notes`.
-- **Proactive Alan (`v0.6.0`)**: L1.5 Circle Filing Watchdog scoped strictly to `WATCH` + `IN` (`Noise | Material | FalsificationAlert`), calm 3-part daily/weekly Circle Briefings with 0-token quiet periods + NSH `0.7.0` Menu Bar Tray keep-alive, and 3-round Socratic Feynman Coach with `WATCH → IN` Soft Gate.
-- **Native macOS Desktop (`apps/m3-nsh`), Agent CLI (`m3`) & `m3 mcp`**: Smoked-black glass Longbridge NSH `0.7.0` bilingual Zh/En workbench with zero-blank-screen startup hydration, off-thread Research Desk loading, canonical `WATCH → IN → OUT → TOO HARD` Circle order, non-destructive watchlist removal, Canvas K-line & scatter charts, `⌘K` Command Palette, Settings Modal (`⌘,`), macOS-style Storage Manager, SHA-256 atomic updater, structured `m3` CLI, and read-only `m3 mcp` server + Agent Skill.
+**每笔真钱买卖都由本人单独拍板。** 看懂公司、记录愿付价、认可一种方法、通过模拟均不构成交易授权。未来若另行设计真实执行，仍需逐笔确认并独立通过确定性风控，禁止以一次授权代替后续决策。
 
-> **Honest `0.x` Boundary**: As of `v0.6.0`, M3 is strictly a **research & paper-journaling instrument** (`PAPER RESEARCH`). It does not yet connect to brokerage accounts or execute live trades. Milestones `v0.6.5 → v1.0` close that loop deliberately and safely.
+## 按用户能完成的事情交付
 
----
+| 阶段 | 交付后可以独立完成 | 最少依赖 |
+|---|---|---|
+| [P0](#p0) | 清理缓存后找回研究和用量 | 现有工作区 |
+| [P1](#p1) | 从空白工作区找到一家值得读的公司 | P0 |
+| [P2](#p2) | 写下自己看懂了什么、哪里可能错 | P0，可直接搜索公司 |
+| [P3](#p3) | 算出价格范围，留下自己的等候计划 | P2 |
+| [P4](#p4) | 新资料出现时，核对当初的判断 | P1、P3 |
+| [P5](#p5) | 请 Alan 针对一个疑点找反例 | P2 |
+| [P6](#p6) | 检验一条选股标准，看到误判和漏选 | P1、P2 |
+| [P7](#p7) | 比较一笔钱的不同去处 | P3 |
+| [P8](#p8) | 用有限的模拟资金持续记账和复盘 | P4、P7 |
 
-## Milestone Overview (`v0.4 → v1.0`)
+优先完成 P0–P4 的原生桌面体验。没有模型、没有组合、没有历史回测也能走通。P5、P6 和 P7 可以按依赖分别发布。阶段可以拆成多个小变更，每阶段都要给用户一个可用结果，不能靠后续阶段补齐验收。
 
-| Version | Milestone | Focus | Status |
-| :--- | :--- | :--- | :--- |
-| **`v0.4.x`** | **Munger Research Workbench** | Full-US Lakehouse (`L0`/`L1`/`L2`), Industry Studio, NSH 0.7 macOS UI, Storage Manager, `m3` CLI | **Shipped** |
-| **`v0.5`** | **Zero-Friction Onboarding & Alan Setup** | In-app 5-provider Alan setup, guided starter workspace, progressive L0 bootstrap, `m3 mcp` server & Agent Skills, smoked-glass UI | **Shipped** |
-| **`v0.5.1`** | **Startup & Circle Polish** | Zero-blank-screen startup (`e23259f`), off-thread Research Desk & 4x faster `search_similar`, non-destructive Circle removal, `WATCH → IN → OUT → TOO HARD` | **Shipped** |
-| **`v0.6.0`** | **Proactive Alan** | Branch A (L1.5 Circle Filing Watchdog), Branch B (Calm Briefings + NSH `0.7.0` Tray Keep-Alive), Branch C (3-Round Socratic Feynman Coach & `WATCH → IN` Soft Gate) | **Shipped** |
-| **`v0.6.5`** | **Unified Alan** | App-Shell Dual Canvas (`Closed \| Split \| Immersive`), unified `AlanScope` + `📌` context pin lock, inline deterministic M3 evidence cards & single-line collapsible Turing Tape, retirement of Company Desk Tab 2 & Industry bottom chat, expanded `/mnt/m3` mount tree, 40-tool `m3 mcp` server & desktop `control.sock` IPC | **Shipped** |
-| **`v0.7`** | **Programmable Strategy Engine & Paper Broker** | Declarative/scriptable value strategies, point-in-time historical backtesting on DuckDB/Parquet, built-in Paper Broker | **Planned** |
-| **`v0.7.5`** | **Multi-Market & HKEX Expansion** | `HKEX` filing ingestion alongside US SEC EDGAR, dual-market data pipelines, and multi-currency accounting (deferred post-`v0.7` alongside brokerage work) | **Planned** |
-| **`v0.8`** | **Deterministic RiskEngine & Brokerage Adapters** | Hardcoded Rust `RiskEngine` guardrails + unified `BrokerAdapter` (**Longbridge OpenAPI** US/HK + **Alpaca** US) | **Planned** |
-| **`v0.9 – v1.0`** | **Autonomous Alan Portfolio Sleeves** | Owner-defined capital sleeves & investment mandates driven by built-in Alan (`Research Only` / `Approval` / `Autonomous`) | **Planned** |
+[完整用户路径](docs/munger-workflow.md) · [架构与迁移](docs/architecture.md) · [术语和边界](CONTEXT.md)
 
----
+## P0
 
-## Detailed Milestones
+### 保护已有研究
 
-### `v0.5` — Zero-Friction Onboarding & Agent Foundation (`Shipped`)
+**交付**　清理前列出会删除的副本和受保护的记录。能备份、校验、在副本上恢复。研究运行、旧决定、否决理由、签字、引用原件与已用额度独立于缓存。暂不能分离的清理项直接禁用。
 
-Make M3 immediately useful within two minutes of installation—both for first-time desktop users (without external CLI prerequisites) and for external AI agents:
+**验收**　取带历史笔记、人工判断、否定案例和一次摘要调用的工作区副本。清理、重建、重启后，逐条比对作者、正文、摘要值和用量。同日连续刷新三次，日上限一次时最多调用一次。备份损坏要停下并保留原件。
 
-- **In-App Alan Connection Setup**: Configure Alan's model providers, API keys, and endpoints directly in Settings (stored securely in macOS Host Store / Keychain) so users no longer need to run external `alan` CLI setup commands first.
-- **Guided First-Run Experience**:
-  - Optional curated starter pack (e.g., classic Berkshire/Munger case studies) alongside a clean empty slate.
-  - Non-blocking background progressive `L0` lakehouse bootstrap so new users can explore the UI right away instead of waiting on a multi-GB cold download.
-- **`m3 mcp` Server & Agent Skill**: Expose M3's deterministic financial reports, `L0` screener, `L1` event inbox, dossiers, and industry studies cleanly to external agents (`Claude Code`, `Codex`, external `Alan` sessions, etc.) via Model Context Protocol (`m3 mcp`) and a first-party Skill.
+**撤回**　关闭新清理路径，保留受保护副本和核对清单。不得恢复有损的清理行为。
 
----
+## P1
 
-### `v0.5.1` — Startup Hydration, Research Desk Performance & Canonical Circle Order (`Shipped` · `e23259f`)
+### 第一次打开就能发现好生意
 
-Eliminate startup flashes and UI-thread stalls while aligning Circle ordering and non-destructive editing:
+**交付**　首页直接扫描可用资料。给出少量候选和一个可验证的选股问题，说明为什么值得读、最强疑点、下一份材料。数量可以为零。允许搜索全库、浏览同行和展开原件。
 
-- **Zero-Blank-Screen Startup**: Hydrate primary Inbox and Circle state before frame 1 with `startup_hydrated` empty-state guards.
-- **Off-Thread Research Desk & ~4x Faster `search_similar`**: Move DuckDB context queries (`research_runs`, `peers`, `search_similar`, budget) off the UI thread with request-sequence guards, and speed up `search_similar` via zero-allocation BM25 scanning and streaming cosine similarity.
-- **Non-Destructive Circle Removal & Canonical Order**: Add non-destructive "Remove from Circle" (preserving dossiers, memos, and journal entries) and standardize bucket order to **`WATCH → IN → OUT → TOO HARD`** across core, desktop, and website.
+**验收**　从空工作区且未连接模型开始。样本含一家经营稳定但价格高的企业、一家便宜但资料不全的企业。前者仍可入选，后者说明缺口。断网、尚未扫完和已查无结果分别显示。阅读、忽略或演示都不改变个人名单。
 
----
+**撤回**　恢复原浏览入口，保留已读进度和证据。示例始终与个人记录隔离。
 
-### `v0.6.0` — Proactive Alan (`Shipped`)
+## P2
 
-Turn **Alan** inside M3 from an on-demand responder into a calm, bounded, human-sovereign Munger analyst across three focused branches (see [docs/v0.6-proactive-alan.md](./docs/v0.6-proactive-alan.md)):
+### 本人确认理解
 
-- **Branch A — L1.5 Circle Filing Watchdog**:
-  - Watches **`WATCH` (`待审讯`) + `IN` (`核心击球`)** Circle companies only (`OUT`, `TOO HARD`, and non-Circle Discovery signals remain at 0 LLM tokens).
-  - Classifies newly ingested filings into `Noise | Material | FalsificationAlert` with verbatim primary-source quotes (`TriageQuote`).
-  - **`Noise`** is collapsed in the UI and **never auto-deleted or archived** (`SignalStatus` untouched); **`FalsificationAlert`** is surfaced in coral with a one-click 4-lens Deep Research trigger (**never auto-triggered**).
-  - Includes an in-app `falsification_metrics` CRUD editor in Company Desk and deterministic `Dossier.premortem` fallback (`fallback_no_metrics_warning`) when explicit falsification metrics are not yet registered.
-- **Branch B — Calm Daily/Weekly Briefings + NSH `0.7.0` Native Background Keep-Alive**:
-  - Single-process background lifecycle via NSH `0.7.0` `AppOptions::keep_alive_on_close` + macOS Menu Bar `SetTray`, avoiding DuckDB (`m3.duckdb`) cross-process file lock conflicts without separate `launchd` daemons.
-  - Builds a deterministic 3-part briefing skeleton (*Strike Radar* for `WATCH + IN` in Strike Zone or `<=15%` above Strike, *Filing & Red-Flag Delta*, *Alan L1.5 Watchdog Hits*) plus at most 1 lightweight Alan Munger-style executive summary call—skipped at **0 LLM tokens** during quiet periods (`"无球可挥 · 耐心等待"` / `"No Fat Pitches · Stay Patient"`).
-  - Persisted locally in DuckDB (`circle_briefings`) and surfaced via the `⌘1` segmented `简报 | 事件流` Briefing view, `m3 briefing` CLI, and read-only `m3 mcp` tools.
-- **Branch C — Interactive 3-Round Socratic Feynman Coach & `WATCH → IN` Soft Gate**:
-  - Text-first 3-round Socratic defense (*Moat & Unit Economics* → *5-Year Failure Modes & Testable Falsification Metrics* → *Valuation Margin of Safety & Kill Criteria*) inside Company Desk and Industry Studio, compatible with macOS native Dictation.
-  - Explicit human sign-off atomically writes `my_stance`, `falsification_metrics`, and `feynman_checked_at`, clears `pending_human_review`, and archives the defense summary to Markdown (`workbench/memos/<TICKER>-feynman.md` or `workbench/industries/<slug>/feynman-defense.md`).
-  - Moving a company from `WATCH` (`待审讯`) to `IN` (`核心击球`) invokes a calm **`WATCH → IN` Soft Gate** dialog when Feynman verification is missing or pending review.
+**交付**　从公司页对照同行、查看原文、用自己的话解释生意，分别记录是否看懂、是否愿意长期拥有、可能推翻判断的事实和复查时点。可保存未完成、明确否决或暂时看不懂。
 
----
+**验收**　在两家公司之间切换，保存的内容只属于指定公司。关闭后能从上次疑点继续。试图从旧窗口、AI 草稿或外部工具沿用旧签字修改条件时，拒绝或生成未确认的新版本。用户可看懂却不愿拥有。没有本人确认不能取得投资资格。
 
-### `v0.6.5` — Unified Alan (`Shipped`)
+**撤回**　保留原话和每次确认的只读历史，停止新确认。不能从旧分组推导资格。
 
-Consolidate all interactive **Alan** research, interrogation, and Feynman coaching into one calm App-Shell Dual Canvas (see [docs/v0.6.5-unified-alan.md](./docs/v0.6.5-unified-alan.md)):
+## P3
 
-- **App-Shell Dual Canvas (`Closed | Split | Immersive`)**:
-  - Default `Closed` globally and on overview tabs (`Inbox`, `Universe`, `Baskets`, `Journal`), with remembered `Split` preference in deep-research views (`Company Desk` and `Industry Studio`) and auto-collapsed left sidebar in `Split` mode.
-  - Global keyboard rhythm (`⌘L` for `Closed ↔ Split`, `⇧⌘L` for `Split ↔ Immersive`, `Esc` stepping `Immersive → Split` first) plus a single unified topbar Alan toggle next to Message Box.
-- **Unified `AlanScope` + `📌` Context Pin Lock**:
-  - One context-aware Alan Canvas serving `Company(ticker)`, `Industry(slug)`, `Briefing(...)`, and `Portfolio` scopes, auto-following the active view unless frozen via the `📌` pin lock.
-  - Unifies `审讯对话 | 费曼答辩` under one roof, retiring Company Desk Tab 2 (`2 深度研究与 Alan`—folding 4-lens Deep Research output into Living Memo with an async trigger) and removing Industry Studio's separate bottom chat box and inline Feynman block.
-- **Inline Deterministic M3 Evidence Cards & Collapsible Turing Tape**:
-  - Resolves `[report:TICKER]`, `[xbrl:TICKER]`, and `[dossier:TICKER]` tokens into native deterministic M3 summary cards directly under Alan replies, while collapsing Turing Tape rows into a single-line expandable status capsule by default.
-- **Expanded Read-Only `/mnt/m3` & Bounded Session Persistence**:
-  - Extends `/mnt/m3` (`Access::ReadOnly`) with `industries/index.json`, `industries/<slug>.json`, `memos/<TICKER>.md`, `memos/<TICKER>-feynman.md`, `briefings/latest.json`, and `events/recent.json`, alongside atomic bounded session files (`workbench/alan_sessions/<scope_key>.json`).
-  - Stays pinned to `alan` `v0.1.4` in `crates/m3-core/Cargo.toml` while keeping `/mnt/m3` FileServer and `M3ToolPolicyHook` boundaries forward-compatible with newer `alan9`.
+### 给好生意定一个自己愿意等的价格
 
----
+**交付**　分列财报数字、公式、个人假设、保守与一般情形、本人愿付价和提醒条件。允许只研究、暂不估价。在公司页直接记录等待和原因。
 
-### `v0.7` — Programmable Value Strategy Engine & Paper Broker (`Planned`)
+**验收**　使用虚构的[会员店案例](docs/munger-workflow.md)。每股 3 元乘 15 与 4 元乘 18 分别得 45 和 72 元。未填写愿付价时两者都不触发计划。本人另设 40 元，修改估价后旧决定仍能按当时输入复算。关键数字缺失不得填零或交给模型猜。
 
-Bridge qualitative value research and systematic capital allocation—before risking a dollar of live capital:
+**撤回**　停用新估价和提醒编辑，保留已存假设与历史版本，禁止把默认估价写回本人愿付价。
 
-- **Declarative / Scriptable Strategy Engine**: Express Munger/Buffett-style value rules programmatically (e.g., 5Y ROIC floor, strict Owner Earnings yield, net buyback threshold, Circle-graduation gate, phased scaling into Strike Zones, and falsification exits).
-- **Point-in-Time Historical Backtester**: Replay strategies over years of local SEC EDGAR filings and daily price history in DuckDB/Parquet with strict filing-date anti-lookahead guarantees.
-- **Unified `BrokerAdapter` & Built-In Paper Broker**: Introduce `BrokerAdapter` (`crates/m3-core`) backed first by a zero-credential local `Paper Broker` tracking live paper fills, cash drag, dividends, benchmarks (`^GSPC`), and verified strategy track records.
+## P4
 
----
+### 回来只看重要变化
 
-### `v0.7.5` — Multi-Market & HKEX Expansion (`Planned`, Post-`v0.7`)
+**交付**　“今天”合并简报与事件。先列影响原判断的变化，再列到期问题和新发现。逐条对照过去与现在，选择维持、修订、否决或等下一份资料。后台更新保留阅读位置。
 
-Deferred past `v0.7` to align multi-market financial pipelines with brokerage execution support:
+**验收**　会员店跌至 39 元，同期材料令原估价存疑。先显示经营变化与旧假设。原计划标记为待复查，不能继续用作新增模拟投入的依据。唯一相关公告即使排在全库第 201 条也能看到。重复同步只出现一次，更正公告或条件换版会重新检查。资料未追平时不能宣称平静。
 
-- **Hong Kong Equities (`HKEX`) Filings**: Ingest `HKEX` corporate filings alongside US SEC EDGAR into the shared `m3-core` and DuckDB/Parquet lakehouse.
-- **Dual-Market Data & Multi-Currency Accounting**: Support USD/HKD reporting, FX-aware `rust_decimal` valuation metrics, and unified cross-market Circle screening without compromising single-market provenance.
+**撤回**　保留待复查清单与处理记录，退回按公司查阅原件。关闭失去可靠性保证的自动提醒。
 
----
+## P5
 
-### `v0.8` — Deterministic Rust `RiskEngine` & Live Brokerage Adapters
+### Alan 陪读和质疑
 
-Connect real markets behind non-bypassable deterministic code guardrails:
+**交付**　按[嵌入边界](docs/architecture.md#alan)升级并验证 Alan。先围绕一个具体问题读取获准材料，再给出支持、反例、未知和下一问。用户随时停下，不按答题轮数毕业。
 
-- **Deterministic Rust `RiskEngine`**: Every order intent—whether emitted by a strategy rule or by Alan—must pass a deterministic Rust validation gate that **cannot be overridden by prompts or LLMs**:
-  - Dedicated capital sleeve ceiling (`max_sleeve_capital`)
-  - Single-position weight ceiling (`max_position_pct`) & Circle membership check
-  - Strict zero-margin / zero-naked-leverage enforcement
-  - Limit-only execution with spread & price-collar bounds
-  - Drawdown & daily-turnover circuit breakers
-  - Immutable local audit ledger (`orders`, `fills`, `risk_decisions`)
-  - Instant one-click / CLI **Kill Switch** (`m3 broker halt`)
-- **First Live Brokerage Adapters**:
-  - **Longbridge OpenAPI** (native Rust SDK supporting US + HK equities)
-  - **Alpaca** (clean US paper + live REST API for global open-source contributors)
+**验收**　用模拟模型逐一覆盖正确引用、捏造引文、越权读取另一公司、超时取消、部分失败、连接退役与重启。只有核对过的引文能显示为原文。额度未知时不静默切换计费连接。删除会话后原判断、来源和下一问仍可读。
 
----
+**撤回**　关闭模型入口，回到人工阅读。已核验的资料和个人决定独立可用。保留原连接设置，不改共享默认值。
 
-### `v0.9 – v1.0` — Autonomous Alan Portfolio Sleeves & Closed-Loop Machine
+## P6
 
-Graduate M3 to an autonomous, owner-governed **Money · Making · Machine**:
+### 检验自己的选股标准
 
-- **Owner Investment Mandate & Capital Sleeves**: Partition capital into independent sleeves with explicit autonomy levels for Alan:
-  - `Research Only` — insights and dossier updates only
-  - `Approval Required` — Alan prepares sized limit-order drafts & rationale for one-click owner sign-off
-  - `Autonomous within Mandate` — Alan continuously screens, conducts deep research, rebalances, and executes strategy rules inside the owner's hard `RiskEngine` boundaries
-- **Closed-Loop Attribution**: Track real post-execution cash flows, dividend reinvestment, tax-lot holding periods, opportunity cost vs. cash & index benchmarks, and strategy drift inside one calm obsidian ledger.
+**交付**　先登记一个问题、比较对象和判断标准，再验证。例如只看五年平均赚钱能力，会不会错过新投入已不赚钱的迹象？展示两种筛法各自找到、漏掉和误判的公司，优先解释经营结果。
 
----
+**验收**　二月首次披露、五月更正，重放三月只能看见初版。加入一家后来退市的公司和一项失败试验，结果页必须保留两者。缺历史名单时标明范围受限。名单外公司可以参加比较，不能进入个人模拟组合。重复调参不可把看过的资料重新标成未见。
 
-## Non-Negotiable Architecture Invariants (`0.x → 1.0`)
+**撤回**　暂停运行，保留登记、全部尝试及否定结论，不更改个人选股条件。
 
-1. **Zero-LLM Financial Arithmetic**: All accounting metrics, valuations, backtest returns, position sizing math, and risk checks run deterministically in Rust with `rust_decimal` and SHA-256 provenance.
-2. **Built-In Agent = Alan**: M3 does not invent a separate proprietary agent runtime—all built-in agent capabilities (deep research, Feynman coaching, proactive monitoring, and sleeve execution) run on **Alan**, embedded in-process and strictly scoped by M3 tools and policies.
-3. **Deterministic Execution Gate**: In `v0.8+`, `RiskEngine` sits in deterministic Rust between any Alan/strategy intent and `BrokerAdapter`. No LLM can alter risk limits, increase leverage, or disable the Kill Switch.
-4. **Owner Sovereignty**: The human owner writes the Investment Mandate, risk ceilings, Circle definitions, and `human_judgment`. Autonomy is always opt-in, scoped, and reversible.
-5. **Local-First Ownership**: Filings, DuckDB/Parquet lakehouse, research memos, strategy logs, and keys live on the user's machine—with zero mandatory cloud backend.
+## P7
+
+### 比较同一笔钱的去处
+
+**交付**　对同一笔钱分别演示继续等待、按原计划、另一家已认可企业和宽基基金参照。解释每种选择要放弃什么、主要风险是什么。可以仅比较方案，无须建立账户。
+
+**验收**　四种方案起点、资金流和计价口径一致，单列费用与分红。数据不足时不给出完整收益排名。未确认公司不能成为个人配置选项。参照基金仅供对比。多种假设不能合并成一笔盈利。
+
+**撤回**　停止新计算，保留各方案输入与结果。个人现金和持仓不受影响。
+
+## P8
+
+### 用有限的模拟资金持续复盘
+
+**交付**　一个美元模拟组合，限现金、本人理解并认可的普通股票与非杠杆 ETF。按有效计划记模拟成交，核对现金、持仓、分红、拆股、费用和未成交原因。对比保留现金及事先选定的宽基基金，解释长期差距。先遵守本人设定的风险边界，再看扣除成本后能否长期跑赢宽基。短期落后不触发换仓。
+
+**验收**　同一余额不足以支持两笔计划时不能透支。重复处理一次成交只影响一次余额。休眠错过的时间不补造交易。撤销资格暂停新增，既有持仓不自动卖出。核对期初、逐笔变化和期末，缺报价时标明估值不全。买入、没买和继续等待都能回到原始理由。
+
+**撤回**　冻结新模拟，导出逐笔账、余额和未处理事项。保留独立决定与比较结果，禁止用旧日志补造成交。
+
+## 每阶段怎样判定完成
+
+1. 用固定材料和独立工作区重演本阶段的正常、失败和撤回路径。记录输入来源、操作、预期、实际、未验证项与对应提交。涉及财务数字时附一手资料与独立复算。
+2. 在原生桌面演示用户结果。涉及 CLI 或 MCP 时核对同一记录和权限，涉及持久化时验证重启与恢复。用模拟模型完成自动化验收。
+3. 请使用者不用金融术语讲清这一步得到什么、缺什么、下次何时回来。P4 的整体检查是隔一季仍能还原当时的依据。可用两期材料推进时间，无需等一个季度。
+4. 错写公司、伪造确认、丢失历史、重复记账或越过模拟边界，任一出现即不通过。交付后更新本页状态并链接验收证据。

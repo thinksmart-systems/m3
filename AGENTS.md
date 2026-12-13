@@ -10,18 +10,18 @@
 
 ## 1. 项目阶段与定位
 
-Project M3 当前处于 **`v0.6.5` 统一 Alan 芒格价值研究工作台已交付，迈向 `v0.7 → v1.0` 自主投研与受控程序化交易闭环** 的演进阶段。桌面界面使用 Longbridge NSH `0.9.0` + `nsh-ui-sdk`（`apps/m3-nsh`），确定性内核位于 `crates/m3-core`（macOS 主力 + iOS-ready `M3Paths` 抽象，零 UI 框架依赖），命令行入口位于 `crates/m3-cli`（`m3`）。
+M3 是芒格价值研究工作台。桌面使用 Longbridge NSH `0.9.0` 与 `nsh-ui-sdk`（`apps/m3-nsh`），确定性内核位于 `crates/m3-core`，CLI 和 MCP 位于 `crates/m3-cli`。
 
-- 先读 [README.md](README.md)、[ROADMAP.md](ROADMAP.md)、[CONTEXT.md](CONTEXT.md)、[docs/architecture.md](docs/architecture.md)、[docs/v2-architecture.md](docs/v2-architecture.md) 与 [docs/munger-workflow.md](docs/munger-workflow.md)。
+- 先读 [README.md](README.md)、[ROADMAP.md](ROADMAP.md)、[CONTEXT.md](CONTEXT.md)、[docs/architecture.md](docs/architecture.md) 与 [docs/munger-workflow.md](docs/munger-workflow.md)。
 - 区分已核验的一手财报事实（`data/munger/`）、AI 跨学科草稿（`dossier.draft_source`）、用户确认的判断（`dossier.human_judgment`）与决策账本记录（`workbench/journal.json`）。
 - 原量化原型 `spikes/nautilus-trend/` 与 `docs/research/*` 作为**已归档的否定证据**完整保留，不再继续开发、修改或启动 `m3-paper`。
-- 当前已交付基线（`v0.6.5`）仅运行本地研究与模拟决策账本（`PAPER RESEARCH`），**不连接券商或发起真实交易**；后续 `v0.7 → v1.0` 演进路线见 [ROADMAP.md](ROADMAP.md)。
+- 当前仅支持本地研究和模拟决定。路线图中的 P0–P8 是待验收的设计。具体交付以代码、测试及验收证据为准。旧版湖仓背景见 [docs/v2-architecture.md](docs/v2-architecture.md)。
 
 ## 2. 算术与 LLM 严格隔离（核心原则）
 
 - **财务算术零 LLM 原则**：营收、毛利、EBIT、OCF、CapEx、SBC、回购、债务、股本、ROIC、严苛股东盈余、隐含增速、击球价等全部数值计算，必须由确定性 Rust 代码使用 `rust_decimal` 直接从一手官方财报数据（如 SEC EDGAR Company Facts XBRL）解析并计算，保留源数据 SHA-256 与 XBRL 标签溯源。**禁止让 LLM 估算、补全或口算财务报表数字。**
-- **Alan / Agent 的职责边界**：LLM 仅读取 Rust 生成的结构化 `MungerReport` 与官方原文（10-K 业务描述、财报电话会记录），执行[芒格审讯工作流](docs/munger-workflow.md)（能力圈三句话过滤、跨学科格栅透视、5 年逆向事前验尸、管理层避重就轻检测）。**禁止输出“建议买入/卖出”或替用户给出仓位指令。**
-- **人类主权与费曼防线**：`workbench/dossiers/*.json` 中的 `human_judgment`（`my_stance`、`weight_rationale`、`falsification_metrics`、`feynman_checked_at`）只能由用户本人填写或在与用户费曼问答通过后由用户确认写入；**Agent 不得替用户伪造或代填人类判断。**
+- **Alan / Agent** 只能在获准资料内解释生意、比较同行、查找反例和提出问题。遵循[陪读与复查流程](docs/munger-workflow.md)。禁止给出买卖建议或替用户下达仓位指令。
+- **本人确认**：`human_judgment` 的 `my_stance`、`weight_rationale`、`falsification_metrics`、`feynman_checked_at` 和个人笔记只由本人填写或明确确认。禁止代填、伪造或把旧确认套在新内容上。已读、关注、答辩轮数和旧 `IN` 标签均不能替代本人确认。
 
 ## 3. M3 工程约束
 
@@ -35,10 +35,8 @@ Project M3 当前处于 **`v0.6.5` 统一 Alan 芒格价值研究工作台已交
 
 - 密钥不得进入源码、日志或版本库；保持 `.gitignore` 对 `data/`、`.env`、密钥和日志的隔离。
 - 遵守外部数据源访问条款与 Fair Access 频率限制（SEC EDGAR 请求须带合规 `User-Agent` 并限制并发与频率；遇到 403/429/451 不绕过限制，如实诊断报错）。
-- **分阶段交易安全门控（Staged Safety Gate）**：
-  - `v0.4.x – v0.6.5`：仅限研究与模拟账本（`PAPER RESEARCH`），严禁引入券商密钥或实盘下单。
-  - `v0.7`：落地策略引擎、基于本地湖仓的防前视回测与零门槛内置 `Paper Broker`。
-  - `v0.8 – v1.0`：按 [ROADMAP.md](ROADMAP.md) 接入可选 `BrokerAdapter`（Longbridge / Alpaca）及自主组合管理，所有订单意图必须经过硬编码的确定性 Rust `RiskEngine`（资金池上限、单标上限、禁用裸杠杆、限价保护带、回撤熔断、审计账本、一键 Kill Switch），且必须以人类明确授权的 Mandate 与通过风控门禁测试为前提。
+- **交易边界**：当前与[路线图](ROADMAP.md)全部阶段只允许研究与模拟。禁止引入券商 SDK、交易密钥或实盘下单。个人组合只允许本人确认看懂且愿意拥有的标的。研究样本、AI 输出和模拟成绩不得直接取得投资资格。
+- 未来若另行设计实盘，每笔真实买卖均须本人单独确认和独立的确定性 Rust 风控，保留资金与单标限额、禁用裸杠杆、限价保护、回撤熔断、审计和一键停止。任何一次授权都不能代替后续确认。
 
 ## 5. 决策记录不变性
 

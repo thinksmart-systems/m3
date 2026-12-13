@@ -21,7 +21,7 @@ M3 indexes every US SEC filer on your own Mac (`6,000+` issuers in embedded Duck
   </a>
 </p>
 
-> **Scope (`v0.6.x` · Paper Research)**: Today M3 is strictly a local research, accounting verification, and decision-journaling instrument (`PAPER RESEARCH`) — it stores no brokerage credentials and places no live orders. See [ROADMAP.md](./ROADMAP.md) for upcoming strategy backtesting (`v0.7`) and opt-in risk-gated execution (`v0.8+`).
+> **Paper research only.** M3 checks filings and records decisions locally. It stores no brokerage credentials and places no orders. The [roadmap](./ROADMAP.md) starts with preserving research, understanding businesses and revisiting a price assumption when the evidence changes.
 
 ---
 
@@ -31,8 +31,8 @@ Inspired by Charlie Munger's habit of inverting every thesis before trusting an 
 
 1. **Arithmetic is sacred** — Language models never touch an accounting number. Multi-year ROIC, Strict Owner Earnings (`OCF − CapEx − SBC`), 3-year share count change, reverse-implied growth, Strike Price, and accounting red flags are computed in fixed-point `rust_decimal` directly from primary SEC EDGAR XBRL facts.
 2. **Invert, always invert** — Deep research interrogates where a thesis breaks before asking what it pays (*Moat*, *Accounting Reality*, *Latent Peers*, *5-Year Pre-Mortem*). `TOO HARD` is a first-class outcome.
-3. **Judgment belongs to the owner** — M3 never outputs buy or sell advice. Human fields (`my_stance`, `weight_rationale`, `falsification_metrics`, `feynman_checked_at`, and `## Human Notes`) cannot be overwritten by AI, and moving a company from `WATCH` to `IN` triggers a calm 3-round Socratic Feynman check.
-4. **Sit calmly** — Runs locally on macOS with zero cloud backend. The filing inbox costs zero LLM tokens, proactive Circle triage and deep research sit behind hard daily/monthly caps, and quiet weeks say so plainly: *"No fat pitches · Stay patient."*
+3. **Judgment belongs to the owner.** Embedded Alan preserves personal judgments when drafting a dossier. Full MCP access currently allows changes to falsification criteria. Use `m3 mcp --read-only` for inspection. The three-round coach prompts reflection. Only the owner can confirm understanding.
+4. **Wait patiently.** The filing inbox runs without a model. Optional remote models receive research context. See the [roadmap](ROADMAP.md) for planned improvements to coverage reporting and usage accounting.
 
 ---
 
@@ -59,7 +59,7 @@ Signed release archives and SHA-256 manifests are also available directly on [Gi
   - **L0 Market Lakehouse**: Bulk SEC EDGAR `submissions.zip` & `companyfacts.zip` materialized into immutable ZSTD Parquet generations and embedded `m3.duckdb` with sub-second screening and SIC peer percentiles.
   - **L1 Event Inbox & Hybrid Retrieval**: Zero-token `8-K` / `10-K` / `10-Q` / RSS watcher with local 256-dimensional cosine + BM25 hybrid search (`search_similar`) and verbatim filing evidence cards.
   - **L1.5 & L2 Unified Alan**: Circle-scoped Filing Watchdog (`WATCH + IN` only), calm 3-part daily/weekly briefings, 4-perspective adversarial research, 3-round Socratic Feynman coach, and a Dual-Canvas workspace (`Closed | Split | Immersive`) with pinned context and inline deterministic evidence cards.
-- **Native macOS Workbench (`apps/m3-nsh`)** — Built in Rust on Longbridge NSH `0.7.0`: smoked-glass shell, bilingual English/Chinese UI, `WATCH → IN → OUT → TOO HARD` Circle, Industry Research Studio, Canvas K-line & ROIC scatter charts, `⌘K` Command Palette, Menu Bar keep-alive tray, Storage Manager, and local `control.sock` IPC.
+- **Native macOS Workbench (`apps/m3-nsh`)** — Built in Rust on Longbridge NSH `0.9.0`: smoked-glass shell, bilingual English/Chinese UI, `WATCH → IN → OUT → TOO HARD` Circle, Industry Research Studio, Canvas K-line & ROIC scatter charts, `⌘K` Command Palette, Menu Bar keep-alive tray, Storage Manager, and local `control.sock` IPC.
 - **Agent-Native CLI (`m3`) & 40-Tool MCP Server (`m3 mcp`)** — Structured schema-v1 JSON across every workflow (auto-pretty on TTY, single-line when piped) plus a zero-dependency stdio MCP server (`40` tools default, or `24` strictly read-only tools with `--read-only`).
 
 ---
@@ -83,7 +83,7 @@ m3 briefing latest
 m3 alan --help
 m3 app --help
 
-# Reclaim rebuildable SEC/DuckDB caches (personal workbench files are never deleted)
+# Inspect disk usage and check for updates
 m3 storage status
 m3 update --check
 ```
@@ -108,15 +108,16 @@ For Codex (`~/.codex/config.toml`), Cursor, or Antigravity MCP configuration, se
 | :--- | :--- |
 | [`crates/m3-core`](./crates/m3-core) | Zero-UI deterministic engine: SEC EDGAR sync, `rust_decimal` accounting, `L0`/`L1`/`L1.5`/`L2` lakehouse, proactive watchdog, Feynman coach, Industry Studio, storage manager, i18n, self-updater |
 | [`crates/m3-cli`](./crates/m3-cli) | Schema-v1 JSON CLI (`m3`) and 40-tool stdio MCP server (`m3 mcp`) |
-| [`apps/m3-nsh`](./apps/m3-nsh) | Native macOS desktop workbench (`M3.app`) on Longbridge NSH `0.7.0` with `control.sock` IPC |
+| [`apps/m3-nsh`](./apps/m3-nsh) | Native macOS desktop workbench (`M3.app`) on Longbridge NSH `0.9.0` with `control.sock` IPC |
 | [`website`](./website) | Bilingual financial-newspaper site & interactive UI preview (`m3.thinksmart.systems`, Solid 2 + Vite 8 + Cloudflare Workers) |
 | [`skills`](./skills) | First-party Agent Skills (`m3`, `m3-qa`) |
 | [`docs`](./docs) | Architecture specs, MCP/CLI contracts, Munger human-agent workflow, and pre-registered research reviews |
 | [`scripts`](./scripts) | macOS bundle assembly, `install.sh`, release automation, and SHA-256 manifest generator |
 
-Disk ownership is strictly separated:
+Current storage locations
+
 - `workbench/` — human-owned & curated state (`watchlist.json`, `dossiers/`, `industries/`, `memos/`, `themes.json`, `budget.json`, `journal.json`), never touched by cache cleanup.
-- `data/munger/` — rebuildable SEC archives, `m3.duckdb`, and ZSTD Parquet generations.
+- `data/munger/` — SEC archives, Parquet generations and `m3.duckdb`. **Back up the lakehouse before cleanup.** Rebuilding the market index cannot restore research runs or usage history.
 - `~/Library/Application Support/M3/` — host preferences (`config.json`), updater receipts, and the default standalone workbench.
 
 ---
@@ -152,17 +153,14 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md) for full CI checks and contribution sta
 | `v0.5` | Onboarding & MCP | In-app 5-provider Alan setup, starter workspace, progressive L0 bootstrap, `m3 mcp` & Agent Skill | **Shipped** |
 | `v0.6.0` | Proactive Alan | L1.5 Circle Filing Watchdog, calm daily/weekly briefings, Menu Bar keep-alive, 3-round Feynman coach | **Shipped** |
 | `v0.6.5` | Unified Alan & 40-Tool MCP | Dual-canvas Alan shell, pinned context, inline evidence cards, `m3 alan` / `m3 app` CLI, `control.sock` IPC, 40-tool `m3 mcp` | **Shipped** |
-| `v0.7` | Strategy Engine & Paper Broker | Declarative value strategies, point-in-time DuckDB/Parquet backtesting, built-in local Paper Broker | **Next** |
-| `v0.7.5` | Multi-Market & HKEX | Hong Kong (`HKEX`) filing ingestion and multi-currency deterministic accounting | **Planned** |
-| `v0.8 – v1.0` | Guarded Execution | Hardcoded Rust `RiskEngine`, opt-in Longbridge / Alpaca adapters, owner-mandated portfolio sleeves | **Planned** |
 
-Full milestone details and safety invariants live in [ROADMAP.md](./ROADMAP.md).
+The [roadmap and acceptance criteria](./ROADMAP.md) follow one company from discovery to the next filing review. Later stages add guided reading with Alan, tests of selection criteria and comparisons of how to allocate cash. All stages stop at simulation. Every future real trade would require the owner's separate approval.
 
 ---
 
 ## Documentation
 
-- [Roadmap (`v0.5 → v1.0`)](./ROADMAP.md) · [Changelog](./CHANGELOG.md)
+- [Roadmap](./ROADMAP.md) · [Changelog](./CHANGELOG.md)
 - [MCP Server Reference (`40` Tools)](./docs/mcp-server.md) · [Agent & CLI Contract](./docs/agent-interface.md)
 - [System Architecture](./docs/architecture.md) · [Munger Human-Agent Workflow](./docs/munger-workflow.md)
 - [Pre-Registered Strategy Reviews (Abandoned Short-Horizon Experiments)](./docs/research)
