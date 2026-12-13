@@ -1,6 +1,6 @@
 # Agent 接口：Munger Workbench 数据与 CLI 契约
 
-人类使用 Longbridge NSH `0.7.0` 原生桌面窗口（`open apps/m3-nsh/artifacts/M3.app` 或 `/Applications/M3.app`）浏览、调参和记录判断；Alan / 外部 Agent 可通过 `m3` CLI（`~/.local/bin/m3`、`apps/m3-nsh/m3` 或 `cargo run -p m3-cli --`）、全能力或只读 MCP 服务器（`m3 mcp`，见 [docs/mcp-server.md](mcp-server.md) 与第一方 Agent Skill [skills/m3/SKILL.md](../skills/m3/SKILL.md)），以及可选的桌面控制 IPC（`m3 app` / `control.sock`）与本地工作台协作，**日常研究不依赖屏幕截图或脆弱的坐标点击**（`m3 app screenshot` 仅在需要视觉核查 UI 时使用）。
+人类使用 Longbridge NSH `0.9.0` 原生桌面窗口（`open apps/m3-nsh/artifacts/M3.app` 或 `/Applications/M3.app`）浏览、调参和记录判断；Alan / 外部 Agent 可通过 `m3` CLI（`~/.local/bin/m3`、`apps/m3-nsh/m3` 或 `cargo run -p m3-cli --`）、全能力或只读 MCP 服务器（`m3 mcp`，见 [docs/mcp-server.md](mcp-server.md) 与第一方 Agent Skill [skills/m3/SKILL.md](../skills/m3/SKILL.md)），以及可选的桌面控制 IPC（`m3 app` / `control.sock`）与本地工作台协作，**日常研究不依赖屏幕截图或脆弱的坐标点击**（`m3 app screenshot` 仅在需要视觉核查 UI 时使用）。
 
 ## 1. CLI 命令一览
 
@@ -203,4 +203,4 @@ m3 mcp --read-only --workspace /path/to/m3-workbench
 2. 对筛选出的高质量候选公司，用 `m3 add <TICKER> --bucket watch --circle "..."`（或 `m3_watchlist_add`）加入观察池，再用 `m3 sync --ticker <TICKER>`（或 `m3_sync`）拉取完整财报与日级历史行情。
 3. 运行 `m3 report <TICKER>`（或 `m3_report`）获取确定性多年 ROIC、严苛股东盈余、股本变化、反向隐含增速和自动红黄灯预警（不要绕过 Rust 工具自行抓取或估算财务）。
 4. 通过 `m3 alan ask --scope company:<TICKER> "..."`（或 `m3_alan_ask`）在作用域内审讯公司档案，或用 `m3 research run <TICKER>`（受预算门控）产出 4 视角活研报；审讯结果会附带实时核验的 `[report:TICKER]` `InlineEvidenceCard`，同时保留 `human_judgment` 与 `## Human Notes` 待人类主理人作答。
-5. 引导用户用自己的话完成 3 轮“费曼防线”答辩（可用 `m3_feynman_round` 或桌面端 `费曼答辩` 面板，见 [docs/munger-workflow.md](munger-workflow.md)），由用户亲自确认击球价、签字 `feynman_checked_at` 或通过 `m3 journal record` 记录决策。
+5. 引导用户用自己的话完成 3 轮“费曼防线”答辩（可用 `m3_feynman_round` 或桌面端 `费曼答辩` 面板，当前实现见 [v0.6 设计](v0.6-proactive-alan.md)，后续目标见[用户路径](munger-workflow.md)），由用户亲自确认击球价、签字 `feynman_checked_at` 或通过 `m3 journal record` 记录决策。
