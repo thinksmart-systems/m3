@@ -205,7 +205,7 @@ const en = {
   corrReview: 'Read the review',
 
   roadKicker: 'Roadmap',
-  roadTitle: 'Shipped, so far',
+  roadTitle: 'Releases and plans',
   milestones: [
     { v: 'v0.6.5', date: '27 Nov 2026', title: 'Unified Alan & 40-tool MCP', body: 'Dual-canvas Alan workspace with pinned context, inline evidence cards, desktop control IPC, and a 40-tool `m3 mcp` server (`--read-only` keeps 24).' },
     { v: 'v0.6', date: '26 Nov 2026', title: 'Proactive Alan', body: 'Filing watchdog for WATCH + IN companies, calm daily and weekly briefings, a menu-bar keep-alive and a three-round Feynman coach.' },
@@ -213,7 +213,7 @@ const en = {
     { v: 'v0.4', date: '25 Nov 2026', title: 'Native macOS workbench', body: 'Rewritten on Longbridge NSH with a deterministic core, K-line and ROIC charts, a storage manager and verified in-app updates.' },
   ] as Milestone[],
   roadNext:
-    'Next is point-in-time strategy backtesting and a local paper broker (v0.7), followed by Hong Kong filings. Further out, strictly opt-in broker connections sit behind a deterministic Rust risk gate.',
+    'Next, M3 will preserve your research and help you find businesses worth understanding, even when the price is high. You decide which ones you understand and want to own, set a price and revisit your reasoning when the facts change. Alan will help you read filings and look for counterexamples. You’ll be able to test your criteria and compare ways to put a fixed budget to work, all in simulation.',
   roadLink: 'Read ROADMAP.md',
 
   installKicker: 'Install',
@@ -394,14 +394,14 @@ const zh: typeof en = {
   corrReview: '阅读复盘',
 
   roadKicker: '路线图',
-  roadTitle: '已经发布的',
+  roadTitle: '已发布与下一步',
   milestones: [
     { v: 'v0.6.5', date: '2026-11-27', title: '统一的 Alan 与 40 工具 MCP', body: '双画布 Alan 工作区、上下文锁定、内联证据卡、桌面 IPC 控制，以及 40 工具 `m3 mcp` 服务（`--read-only` 保留 24 个）。' },
     { v: 'v0.6', date: '2026-11-26', title: '主动的 Alan', body: '盯住 WATCH + IN 公司的财报哨兵、平静的日报与周报、菜单栏常驻，以及三轮费曼答辩教练。' },
     { v: 'v0.5', date: '2026-11-26', title: '上手与 MCP', body: '应用内配置五家模型服务、入门工作区、渐进式湖仓初始化，以及 `m3 mcp` 服务。' },
     { v: 'v0.4', date: '2026-11-25', title: '原生 macOS 工作台', body: '基于 Longbridge NSH 重写，确定性内核、K 线与 ROIC 图表、存储管理和校验过的应用内更新。' },
   ],
-  roadNext: '下一步是防前视策略回测与本地模拟盘（v0.7），随后扩展港股财报。更远的计划包含严格选择加入、受确定性 Rust 风控约束的券商连接。',
+  roadNext: '接下来，M3 会先保护已有研究，帮你发现值得读懂的好生意，贵也可以留着看。由你确认自己看懂了、愿意长期拥有，再记下愿付的价格。重要事实变了，就回头检查当初的理由。Alan 会陪你读财报、找反例。你还可以检验自己的选股标准，用有限的模拟资金比较不同选择。所有阶段都只做研究和模拟。',
   roadLink: '阅读 ROADMAP.md',
 
   installKicker: '安装',
