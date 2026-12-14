@@ -15,6 +15,20 @@ use m3_core::understanding::{
 use nsh_core::prelude::*;
 use rust_decimal::Decimal;
 
+/// Wraps `empty_company_state` with scrollable P2+P3 panels when a non-watchlist ticker is
+/// open (e.g. opened from P1 Discovery before adding to the personal watchlist).
+pub fn m2_empty_company_fallback(store: AppStore, empty_state: View) -> AnyElement {
+    if store.selected_ticker.get().trim().is_empty() {
+        return empty_state.into_element();
+    }
+    scroll()
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .child(m2_company_stack(store, None, empty_state))
+        .into_element()
+}
+
 /// Combined M2 P2 (Owner Understanding) + P3 (Valuation Scenarios & Waiting Plan) cards
 /// stacked above the Company Financials & Memo body.
 pub fn m2_company_stack(store: AppStore, current_price: Option<Decimal>, body: View) -> View {
@@ -156,11 +170,17 @@ pub fn understanding_panel(store: AppStore) -> View {
 }
 
 fn render_understanding_body(mut card: View, rec: &CompanyUnderstandingRecord, l: UiLang) -> View {
+    let confirmed_ver_label = rec
+        .history
+        .last()
+        .map(|v| format!("v{} ({})", v.version, v.status))
+        .unwrap_or_else(|| l.t("无已确认版本", "None").to_owned());
     card = card.child(
         text(format!(
-            "v{} · {}: {} · {}: {}",
-            rec.current_version,
-            l.t("确认历史", "History"),
+            "{}: {} · {}: {} · {}: {}",
+            l.t("最新判断版本", "Latest Judgment"),
+            confirmed_ver_label,
+            l.t("历史版本", "History"),
             rec.history.len(),
             l.t("草稿归档", "Archived Drafts"),
             rec.draft_history.len(),
@@ -183,56 +203,111 @@ fn render_understanding_body(mut card: View, rec: &CompanyUnderstandingRecord, l
         );
     }
 
-    let display_ver = rec.active_draft.as_ref().or_else(|| rec.history.last());
-    if let Some(ver) = display_ver {
-        if !ver.notes.how_it_makes_money.is_empty() {
-            card = card.child(
-                text(format!(
-                    "{} {}",
-                    l.t("怎么赚钱：", "How it makes money:"),
-                    ver.notes.how_it_makes_money
-                ))
-                .font_family(FONT_UI)
-                .text_size(px(TEXT_XS))
-                .text_color(rgb(INK_PRIMARY)),
-            );
-        }
-        if !ver.notes.why_customers_stay.is_empty() {
-            card = card.child(
-                text(format!(
-                    "{} {}",
-                    l.t("客户为何留下：", "Why customers stay:"),
-                    ver.notes.why_customers_stay
-                ))
-                .font_family(FONT_UI)
-                .text_size(px(TEXT_XS))
-                .text_color(rgb(INK_PRIMARY)),
-            );
-        }
-        if let Some(ref reason) = ver.notes.rejection_reason {
-            card = card.child(
-                text(format!(
-                    "{} {reason}",
-                    l.t("否决/撤回理由：", "Rejection/revoke reason:")
-                ))
-                .font_family(FONT_UI)
-                .text_size(px(TEXT_XS))
-                .text_color(rgb(CORAL_FG)),
-            );
-        }
-        if !ver.notes.falsification_facts.is_empty() {
-            card = card.child(
-                text(format!(
-                    "{} {}",
-                    l.t("证伪条件：", "Falsification facts:"),
-                    ver.notes.falsification_facts.join(" / ")
-                ))
-                .font_family(FONT_UI)
-                .text_size(px(TEXT_XS))
-                .text_color(rgb(INK_SECONDARY)),
-            );
-        }
+    // 1. Confirmed / historical judgment section (strictly labeled by its own version & origin).
+    if let Some(ver) = rec.history.last() {
+        card = card.child(render_version_block(
+            ver,
+            &format!(
+                "{} v{} · {} · {}",
+                l.t("已记录判断", "Recorded Judgment"),
+                ver.version,
+                ver.status,
+                ver.origin
+            ),
+            l,
+        ));
+    }
+
+    // 2. Active unconfirmed draft section (strictly separated from confirmed judgment).
+    if let Some(ref draft) = rec.active_draft {
+        card = card.child(render_version_block(
+            draft,
+            &format!(
+                "{} v{} · {} · {}",
+                l.t(
+                    "未确认草稿（不含旧签字效力）",
+                    "Unconfirmed Draft (No Prior Sign-Off)"
+                ),
+                draft.version,
+                draft.origin,
+                l.t("待本人确认", "Pending Human Sign-Off"),
+            ),
+            l,
+        ));
     }
 
     card
+}
+
+fn render_version_block(
+    ver: &m3_core::understanding::UnderstandingVersion,
+    heading: &str,
+    l: UiLang,
+) -> View {
+    let mut block = view()
+        .p(px(10.0))
+        .rounded_md()
+        .bg(rgb(BG_WELL))
+        .border_1()
+        .border_color(rgb(BORDER_HAIRLINE))
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            text(heading.to_owned())
+                .font_family(FONT_MONO_NUM)
+                .text_size(px(TEXT_XS))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(INK_HERO)),
+        );
+
+    if !ver.notes.how_it_makes_money.is_empty() {
+        block = block.child(
+            text(format!(
+                "{} {}",
+                l.t("怎么赚钱：", "How it makes money:"),
+                ver.notes.how_it_makes_money
+            ))
+            .font_family(FONT_UI)
+            .text_size(px(TEXT_XS))
+            .text_color(rgb(INK_PRIMARY)),
+        );
+    }
+    if !ver.notes.why_customers_stay.is_empty() {
+        block = block.child(
+            text(format!(
+                "{} {}",
+                l.t("客户为何留下：", "Why customers stay:"),
+                ver.notes.why_customers_stay
+            ))
+            .font_family(FONT_UI)
+            .text_size(px(TEXT_XS))
+            .text_color(rgb(INK_PRIMARY)),
+        );
+    }
+    if let Some(ref reason) = ver.notes.rejection_reason {
+        block = block.child(
+            text(format!(
+                "{} {reason}",
+                l.t("否决/撤回理由：", "Rejection/revoke reason:")
+            ))
+            .font_family(FONT_UI)
+            .text_size(px(TEXT_XS))
+            .text_color(rgb(CORAL_FG)),
+        );
+    }
+    if !ver.notes.falsification_facts.is_empty() {
+        block = block.child(
+            text(format!(
+                "{} {}",
+                l.t("证伪条件：", "Falsification facts:"),
+                ver.notes.falsification_facts.join(" / ")
+            ))
+            .font_family(FONT_UI)
+            .text_size(px(TEXT_XS))
+            .text_color(rgb(INK_SECONDARY)),
+        );
+    }
+
+    block
 }

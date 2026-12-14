@@ -230,9 +230,9 @@ pub fn company_view(store: AppStore) -> impl IntoElement {
         .child(dynamic(move || {
             let l = store.lang.get();
             let Some(rep) = active_report(store) else {
-                return empty_company_state(store, l).into_element();
+                let empty = empty_company_state(store, l);
+                return crate::views::understanding_panel::m2_empty_company_fallback(store, empty);
             };
-
             let body_pane = match store.company_view_tab.get() {
                 CompanyViewTab::FinancialsMemo | CompanyViewTab::DeepResearchAlan => scroll()
                     .flex_1()
