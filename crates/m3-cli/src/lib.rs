@@ -6,6 +6,7 @@ mod evidence_cmd;
 mod help;
 pub mod mcp;
 mod storage_cmd;
+mod valuation_plan_cmd;
 pub(crate) use storage_cmd::{cmd_storage, cmd_storage_with_updater};
 
 use anyhow::{Context, Result, ensure};
@@ -222,6 +223,7 @@ pub fn run(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value>
         "storage" => cmd_storage(paths, rest),
         "backup" => backup_cmd::cmd_backup(paths, rest),
         "evidence" => evidence_cmd::cmd_evidence(paths, rest),
+        "valuation" => valuation_plan_cmd::cmd_valuation(paths, rest),
         "start" => cmd_start(paths),
         _ => anyhow::bail!("unknown command `{sub}`; run 'm3 --help' to see available commands"),
     }
@@ -258,7 +260,6 @@ pub(crate) fn cmd_status(paths: &WorkspacePaths) -> Result<serde_json::Value> {
     let now = store::now_ms();
     let benchmark = store::load_cached_price(paths, &wl.benchmark_symbol)
         .filter(|p| m3_core::market::validate_quote_session(p, now).is_ok());
-
     let summary: Vec<serde_json::Value> = reports
         .iter()
         .map(|r| {
@@ -284,7 +285,6 @@ pub(crate) fn cmd_status(paths: &WorkspacePaths) -> Result<serde_json::Value> {
             })
         })
         .collect();
-
     Ok(json!({
         "schema_version": 1,
         "ok": true,
