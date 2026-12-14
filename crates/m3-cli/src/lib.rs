@@ -7,7 +7,6 @@ pub mod mcp;
 mod storage_cmd;
 mod understanding_cmd;
 mod valuation_plan_cmd;
-pub(crate) use storage_cmd::{cmd_storage, cmd_storage_with_updater};
 use anyhow::{Context, Result, ensure};
 use m3_core::{
     UiLang, alan_connection,

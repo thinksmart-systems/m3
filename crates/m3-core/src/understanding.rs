@@ -366,8 +366,10 @@ pub fn save_understanding_draft(
         );
 
         let now = store::now_ms();
+        let next_version = record.current_version.saturating_add(1);
+        record.current_version = next_version;
         record.active_draft = Some(UnderstandingVersion {
-            version: record.current_version,
+            version: next_version,
             ticker: ticker.clone(),
             understanding: req.understanding,
             willing_to_own: req.willing_to_own,
@@ -443,6 +445,10 @@ pub fn confirm_understanding(
 
         let now = store::now_ms();
         let next_version = record.current_version.saturating_add(1);
+        let merged_notes = match record.active_draft.as_ref() {
+            Some(draft) => merge_notes_with_draft(&req.notes, &draft.notes),
+            None => normalize_notes(&req.notes),
+        };
         record.current_version = next_version;
         record.active_draft = None;
         record.history.push(UnderstandingVersion {
@@ -450,7 +456,7 @@ pub fn confirm_understanding(
             ticker: ticker.clone(),
             understanding: req.understanding,
             willing_to_own: req.willing_to_own,
-            notes: normalize_notes(&req.notes),
+            notes: merged_notes,
             origin: JudgmentOrigin::HumanDirect,
             status: JudgmentStatus::Confirmed,
             evidence_snapshot_id: snapshot_id,
@@ -567,6 +573,34 @@ pub fn resume_next_question(record: &CompanyUnderstandingRecord) -> Option<&str>
         .and_then(|v| v.notes.next_question.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+fn merge_notes_with_draft(
+    override_notes: &SixQuestionNotes,
+    draft_notes: &SixQuestionNotes,
+) -> SixQuestionNotes {
+    let over = normalize_notes(override_notes);
+    let base = normalize_notes(draft_notes);
+    let pick_str = |o: String, b: String| if o.is_empty() { b } else { o };
+    SixQuestionNotes {
+        how_it_makes_money: pick_str(over.how_it_makes_money, base.how_it_makes_money),
+        why_customers_stay: pick_str(over.why_customers_stay, base.why_customers_stay),
+        why_competitors_cant_replace: pick_str(
+            over.why_competitors_cant_replace,
+            base.why_competitors_cant_replace,
+        ),
+        where_cash_goes: pick_str(over.where_cash_goes, base.where_cash_goes),
+        management_trust: pick_str(over.management_trust, base.management_trust),
+        falsification_facts: if over.falsification_facts.is_empty() {
+            base.falsification_facts
+        } else {
+            over.falsification_facts
+        },
+        missing_knowledge: over.missing_knowledge.or(base.missing_knowledge),
+        rejection_reason: over.rejection_reason.or(base.rejection_reason),
+        next_question: over.next_question.or(base.next_question),
+        review_at_hint: over.review_at_hint.or(base.review_at_hint),
+    }
 }
 
 fn normalize_notes(notes: &SixQuestionNotes) -> SixQuestionNotes {
@@ -784,13 +818,56 @@ mod tests {
         )
         .unwrap();
         let draft = with_ai_draft.active_draft.as_ref().unwrap();
+        assert_eq!(with_ai_draft.current_version, 2);
+        assert_eq!(draft.version, 2);
         assert_eq!(draft.status, JudgmentStatus::Draft);
         assert_eq!(draft.origin, JudgmentOrigin::AiDraft);
         assert!(draft.confirmed_at_ms.is_none());
-        // History v1 remains untouched with its original confirmation timestamp.
-        assert_eq!(with_ai_draft.history.len(), 1);
+        // A competing stale draft using expected_version = 1 is rejected!
+        assert!(
+            save_understanding_draft(
+                &paths,
+                &DraftUnderstandingRequest {
+                    ticker: "COST".to_owned(),
+                    expected_version: 1,
+                    origin: JudgmentOrigin::HumanDirect,
+                    understanding: UnderstandingLevel::NotYet,
+                    willing_to_own: OwnershipWillingness::Undecided,
+                    notes: sample_notes("Stale competing draft"),
+                    change_summary: "Should fail stale draft".to_owned(),
+                },
+            )
+            .is_err()
+        );
+        // Confirming with empty notes preserves the version-checked draft's saved notes!
+        let confirmed_from_draft = confirm_understanding(
+            &paths,
+            &ConfirmUnderstandingRequest {
+                ticker: "COST".to_owned(),
+                expected_version: 2,
+                origin: JudgmentOrigin::HumanDirect,
+                understanding: UnderstandingLevel::Understood,
+                willing_to_own: OwnershipWillingness::Yes,
+                notes: SixQuestionNotes::default(),
+                change_summary: "Confirm preserving draft notes".to_owned(),
+                evidence_snapshot_id: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(confirmed_from_draft.current_version, 3);
+        let latest = confirmed_from_draft.history.last().unwrap();
         assert_eq!(
-            with_ai_draft.history[0].confirmed_at_ms,
+            latest.notes.how_it_makes_money,
+            "Membership fees + thin retail markup."
+        );
+        assert_eq!(
+            latest.notes.next_question.as_deref(),
+            Some("AI counter-question")
+        );
+        assert_eq!(latest.notes.falsification_facts.len(), 1);
+        // History v1 remains untouched with its original confirmation timestamp.
+        assert_eq!(
+            confirmed_from_draft.history[0].confirmed_at_ms,
             Some(v1_confirmed_at)
         );
 

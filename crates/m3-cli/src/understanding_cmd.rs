@@ -1,8 +1,14 @@
 //! `m3 understanding` CLI subcommand handlers (`show`, `draft`, `confirm`, `revoke`).
+//!
+//! Security boundary (`AGENTS.md`): `confirm` and `revoke` never trust a caller-supplied
+//! `--origin` flag; they require an interactive human TTY where the owner explicitly types
+//! `CONFIRM <TICKER>` / `REVOKE <TICKER>`. Non-interactive / automated callers may only
+//! save unconfirmed drafts via `m3 understanding draft`.
 
+use std::io::{self, IsTerminal, Write as _};
 use std::str::FromStr;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use m3_core::{
     store::WorkspacePaths,
     understanding::{
@@ -73,7 +79,8 @@ struct ParsedWriteFlags {
 fn parse_write_flags(args: &[String], sub: &str) -> Result<ParsedWriteFlags> {
     let mut ticker: Option<String> = None;
     let mut expected_version: Option<u64> = None;
-    let mut origin = JudgmentOrigin::HumanDirect;
+    // Drafts default to ExternalTool (non-authoritative); confirm never accepts --origin.
+    let mut origin = JudgmentOrigin::ExternalTool;
     let mut level = UnderstandingLevel::Unknown;
     let mut willing = OwnershipWillingness::Undecided;
     let mut notes = SixQuestionNotes::default();
@@ -94,6 +101,11 @@ fn parse_write_flags(args: &[String], sub: &str) -> Result<ParsedWriteFlags> {
                 );
             }
             "--origin" => {
+                if sub == "confirm" {
+                    bail!(
+                        "--origin is not allowed on `m3 understanding confirm`; owner confirmation requires an interactive human TTY"
+                    );
+                }
                 idx += 1;
                 let raw = args.get(idx).context("missing value for --origin")?;
                 origin = JudgmentOrigin::from_str(raw)?;
@@ -231,6 +243,37 @@ fn parse_write_flags(args: &[String], sub: &str) -> Result<ParsedWriteFlags> {
     })
 }
 
+fn require_interactive_owner_phrase(
+    action_verb: &str,
+    ticker: &str,
+    is_interactive_tty: bool,
+    provided_input: Option<&str>,
+) -> Result<()> {
+    ensure!(
+        is_interactive_tty,
+        "owner {action_verb} requires an interactive human terminal; automated callers and agents may only save unconfirmed drafts via `m3 understanding draft`"
+    );
+    let expected = format!("{action_verb} {}", ticker.trim().to_ascii_uppercase());
+    let typed = match provided_input {
+        Some(text) => text.trim().to_owned(),
+        None => {
+            let mut stderr = io::stderr();
+            write!(stderr, "Type `{expected}` to authorize owner sign-off: ")?;
+            stderr.flush()?;
+            let mut line = String::new();
+            io::stdin()
+                .read_line(&mut line)
+                .context("failed to read interactive owner confirmation")?;
+            line.trim().to_owned()
+        }
+    };
+    ensure!(
+        typed == expected,
+        "owner {action_verb} cancelled: expected exact confirmation `{expected}`"
+    );
+    Ok(())
+}
+
 fn cmd_draft(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value> {
     let parsed = parse_write_flags(args, "draft")?;
     let record = understanding::save_understanding_draft(
@@ -257,13 +300,29 @@ fn cmd_draft(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Valu
 }
 
 fn cmd_confirm(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value> {
+    let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
+    cmd_confirm_with_owner_gate(paths, args, interactive, None)
+}
+
+fn cmd_confirm_with_owner_gate(
+    paths: &WorkspacePaths,
+    args: &[String],
+    is_interactive_tty: bool,
+    provided_input: Option<&str>,
+) -> Result<serde_json::Value> {
     let parsed = parse_write_flags(args, "confirm")?;
+    require_interactive_owner_phrase(
+        "CONFIRM",
+        &parsed.ticker,
+        is_interactive_tty,
+        provided_input,
+    )?;
     let record = understanding::confirm_understanding(
         paths,
         &ConfirmUnderstandingRequest {
             ticker: parsed.ticker,
             expected_version: parsed.expected_version,
-            origin: parsed.origin,
+            origin: JudgmentOrigin::HumanDirect,
             understanding: parsed.understanding,
             willing_to_own: parsed.willing_to_own,
             notes: parsed.notes,
@@ -283,9 +342,18 @@ fn cmd_confirm(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Va
 }
 
 fn cmd_revoke(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value> {
+    let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
+    cmd_revoke_with_owner_gate(paths, args, interactive, None)
+}
+
+fn cmd_revoke_with_owner_gate(
+    paths: &WorkspacePaths,
+    args: &[String],
+    is_interactive_tty: bool,
+    provided_input: Option<&str>,
+) -> Result<serde_json::Value> {
     let mut ticker: Option<&str> = None;
     let mut expected_version: Option<u64> = None;
-    let mut origin = JudgmentOrigin::HumanDirect;
     let mut reason: Option<&str> = None;
 
     let mut idx = 0usize;
@@ -302,9 +370,9 @@ fn cmd_revoke(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Val
                 );
             }
             "--origin" => {
-                idx += 1;
-                let raw = args.get(idx).context("missing value for --origin")?;
-                origin = JudgmentOrigin::from_str(raw)?;
+                bail!(
+                    "--origin is not allowed on `m3 understanding revoke`; owner revocation requires an interactive human TTY"
+                );
             }
             "--reason" => {
                 idx += 1;
@@ -328,8 +396,15 @@ fn cmd_revoke(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Val
         .context("missing required --expected-version <N> for understanding revoke")?;
     let reason = reason.context("missing required --reason <TEXT> for understanding revoke")?;
 
-    let record =
-        understanding::revoke_understanding(paths, ticker, expected_version, origin, reason)?;
+    require_interactive_owner_phrase("REVOKE", ticker, is_interactive_tty, provided_input)?;
+
+    let record = understanding::revoke_understanding(
+        paths,
+        ticker,
+        expected_version,
+        JudgmentOrigin::HumanDirect,
+        reason,
+    )?;
     let owner_eligible = understanding::is_owner_eligible(&record);
     Ok(json!({
         "schema_version": 1,
@@ -365,10 +440,10 @@ mod tests {
     }
 
     #[test]
-    fn cli_understanding_draft_confirm_reject_ai_and_revoke_flow() {
+    fn cli_understanding_draft_confirm_reject_noninteractive_and_revoke_flow() {
         let paths = temp_workspace("flow");
 
-        // 1. Draft does not confer eligibility, and rejects --snapshot-id.
+        // 1. Draft does not confer eligibility, advances version to 1, and rejects --snapshot-id.
         assert!(
             cmd_understanding(
                 &paths,
@@ -394,70 +469,132 @@ mod tests {
                 "not_yet",
                 "--willing",
                 "undecided",
+                "--how-makes-money",
+                "Membership fees + low markup",
                 "--next-question",
                 "Check same-club renewal rate",
             ]),
         )
         .unwrap();
         assert_eq!(draft["data"]["owner_eligible"], false);
+        assert_eq!(draft["data"]["record"]["current_version"], 1);
 
-        // 2. AI origin cannot confirm.
+        // 2. Non-interactive / agent CLI confirm and spoofed --origin are structurally rejected.
         assert!(
-            cmd_understanding(
+            cmd_confirm_with_owner_gate(
                 &paths,
                 &s(&[
-                    "confirm",
                     "COST",
                     "--expected-version",
-                    "0",
-                    "--origin",
-                    "ai_draft",
+                    "1",
                     "--understanding",
                     "understood",
                     "--willing",
                     "yes",
                 ]),
+                false,
+                Some("CONFIRM COST"),
+            )
+            .is_err()
+        );
+        assert!(
+            cmd_confirm_with_owner_gate(
+                &paths,
+                &s(&[
+                    "COST",
+                    "--expected-version",
+                    "1",
+                    "--origin",
+                    "human_direct",
+                    "--understanding",
+                    "understood",
+                    "--willing",
+                    "yes",
+                ]),
+                true,
+                Some("CONFIRM COST"),
+            )
+            .is_err()
+        );
+        // Wrong typed phrase on interactive TTY is rejected.
+        assert!(
+            cmd_confirm_with_owner_gate(
+                &paths,
+                &s(&[
+                    "COST",
+                    "--expected-version",
+                    "1",
+                    "--understanding",
+                    "understood",
+                    "--willing",
+                    "yes",
+                ]),
+                true,
+                Some("yes"),
             )
             .is_err()
         );
 
-        // 3. Human direct confirm yields owner_eligible = true.
-        let confirmed = cmd_understanding(
+        // 3. Interactive owner confirm succeeds AND preserves saved draft notes!
+        let confirmed = cmd_confirm_with_owner_gate(
             &paths,
             &s(&[
-                "confirm",
                 "COST",
                 "--expected-version",
-                "0",
+                "1",
                 "--understanding",
                 "understood",
                 "--willing",
                 "yes",
-                "--how-makes-money",
-                "Membership fees",
                 "--summary",
-                "Confirmed v1",
+                "Confirmed v2",
             ]),
+            true,
+            Some("CONFIRM COST"),
         )
         .unwrap();
         assert_eq!(confirmed["data"]["owner_eligible"], true);
-        assert_eq!(confirmed["data"]["record"]["current_version"], 1);
+        assert_eq!(confirmed["data"]["record"]["current_version"], 2);
+        assert_eq!(
+            confirmed["data"]["record"]["history"][0]["notes"]["how_it_makes_money"],
+            "Membership fees + low markup"
+        );
+        assert_eq!(
+            confirmed["data"]["record"]["history"][0]["notes"]["next_question"],
+            "Check same-club renewal rate"
+        );
 
-        // 4. Revoke drops eligibility to false while keeping history.
-        let revoked = cmd_understanding(
+        // 4. Non-interactive revoke is rejected; interactive owner revoke succeeds.
+        assert!(
+            cmd_revoke_with_owner_gate(
+                &paths,
+                &s(&[
+                    "COST",
+                    "--expected-version",
+                    "2",
+                    "--reason",
+                    "Unauthorized automated revoke",
+                ]),
+                false,
+                Some("REVOKE COST"),
+            )
+            .is_err()
+        );
+        let revoked = cmd_revoke_with_owner_gate(
             &paths,
             &s(&[
-                "revoke",
                 "COST",
                 "--expected-version",
-                "1",
+                "2",
                 "--reason",
                 "Renewal cohort trend needs re-check",
             ]),
+            true,
+            Some("REVOKE COST"),
         )
         .unwrap();
         assert_eq!(revoked["data"]["owner_eligible"], false);
-        assert_eq!(revoked["data"]["record"]["current_version"], 2);
+        assert_eq!(revoked["data"]["record"]["current_version"], 3);
 
         // 5. Show reflects current state.
         let shown = cmd_understanding(&paths, &s(&["show", "COST"])).unwrap();

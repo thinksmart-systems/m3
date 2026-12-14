@@ -728,7 +728,7 @@ USAGE:
 
 OPTIONS:
   --expected-version <N>     Optimistic concurrency guard (required on all writes)
-  --origin <ORIGIN>          human_direct (default) | ai_draft | external_tool
+  --origin <ORIGIN>          Draft author only: external_tool (default) | ai_draft | human_direct
   --understanding <LEVEL>    unknown | not_yet | understood
   --willing <WILLINGNESS>    undecided | no | yes
   --how-makes-money <TEXT>   Q1: How the business makes money
