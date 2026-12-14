@@ -16,7 +16,7 @@ use m3_core::alan_connection::AlanConnectionProvider;
 use m3_core::app_config;
 use m3_core::budget::BudgetConfig;
 use m3_core::i18n::UiLang;
-use m3_core::storage::{self, StorageCategory};
+use m3_core::storage::{self, CleanupPolicy, StorageCategory};
 use m3_core::update::{self, ReleaseChannel};
 use nsh_core::prelude::*;
 use rust_decimal::Decimal;
@@ -2114,8 +2114,8 @@ fn storage_category_meta(
             l.t("SEC 批量归档", "SEC Bulk Archives"),
             SKY_FG,
             Some(l.t(
-                "全美股 XBRL / Submissions 压缩包；清理后不影响现有 DuckDB，下次同步重新下载。",
-                "Bulk SEC XBRL & submissions archives. Cleaning keeps existing DuckDB tables; re-downloaded on next sync.",
+                "全美股 XBRL / Submissions 压缩包；清理保留 preserved/ 原件快照与现有 DuckDB，下次同步重新下载。",
+                "Bulk SEC XBRL & submissions archives. Cleaning keeps preserved/ snapshots and existing DuckDB tables; re-downloaded on next sync.",
             )),
         ),
         StorageCategory::SecFilingsCache => (
@@ -2130,8 +2130,8 @@ fn storage_category_meta(
             l.t("DuckDB 湖仓与索引", "DuckDB & Parquet"),
             EMERALD_FG,
             Some(l.t(
-                "全市场 L0 榜单与 L1 语义索引；清理后需重新同步全美股 L0。",
-                "Local L0/L1 DuckDB & Parquet index; rebuildable via US L0 sync.",
+                "当前 m3.duckdb 仍同时保存研究运行记录、分拣历史与简报用量；未与缓存分离前已禁用清理。",
+                "Cleanup is disabled because m3.duckdb currently stores research_runs, signal_triage, and circle_briefings alongside rebuildable L0/L1 indexes.",
             )),
         ),
         StorageCategory::QuotesAndCache => (
@@ -2321,12 +2321,11 @@ fn render_storage_card(store: AppStore) -> View {
                         view().w(px(48.0))
                     }
                 } else {
-                    badge_pill(
-                        l.t("受保护", "Protected").to_owned(),
-                        INK_MUTED,
-                        SLATE_BG,
-                        SLATE_BORDER,
-                    )
+                    let (label, fg) = match cat.policy {
+                        CleanupPolicy::BlockedMixedData => (l.t("暂禁清理", "Disabled"), GOLD_FG),
+                        _ => (l.t("受保护", "Protected"), INK_MUTED),
+                    };
+                    badge_pill(label.to_owned(), fg, SLATE_BG, SLATE_BORDER)
                 };
 
                 let mut row = view()
