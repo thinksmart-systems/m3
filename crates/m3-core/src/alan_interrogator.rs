@@ -433,73 +433,12 @@ impl TreeSnapshot {
             }
         }
 
-        // Read-only briefings/latest.json and events/recent.json from DuckDB with graceful fallback.
-        let (briefing_payload, events_payload) = match LakeDb::open_read_only_if_exists(paths) {
-            Ok(Some(db)) => {
-                let briefing_json = match db.latest_circle_briefing(None) {
-                    Ok(Some(b)) => json!({
-                        "available": true,
-                        "briefing": b,
-                    }),
-                    Ok(None) => json!({
-                        "available": false,
-                        "briefing": Value::Null,
-                        "note": "No persisted circle briefing found yet.",
-                    }),
-                    Err(err) => json!({
-                        "available": false,
-                        "briefing": Value::Null,
-                        "note": format!("Failed to read latest briefing: {err}"),
-                    }),
-                };
-                let signals = db
-                    .list_inbox_signals(None, None, RECENT_EVENTS_MOUNT_CAP)
-                    .unwrap_or_default();
-                let triages = db
-                    .list_signal_triages(None, None, RECENT_EVENTS_MOUNT_CAP)
-                    .unwrap_or_default();
-                let events_json = json!({
-                    "available": true,
-                    "cap": RECENT_EVENTS_MOUNT_CAP,
-                    "count": signals.len(),
-                    "signals": signals,
-                    "triage_count": triages.len(),
-                    "triages": triages,
-                });
-                (briefing_json, events_json)
-            }
-            Ok(None) => (
-                json!({
-                    "available": false,
-                    "briefing": Value::Null,
-                    "note": "Lake database not initialized yet.",
-                }),
-                json!({
-                    "available": false,
-                    "cap": RECENT_EVENTS_MOUNT_CAP,
-                    "count": 0,
-                    "signals": [],
-                    "triage_count": 0,
-                    "triages": [],
-                }),
-            ),
-            Err(err) => (
-                json!({
-                    "available": false,
-                    "briefing": Value::Null,
-                    "note": format!("Lake database unavailable: {err}"),
-                }),
-                json!({
-                    "available": false,
-                    "cap": RECENT_EVENTS_MOUNT_CAP,
-                    "count": 0,
-                    "signals": [],
-                    "triage_count": 0,
-                    "triages": [],
-                    "note": format!("Lake database unavailable: {err}"),
-                }),
-            ),
-        };
+        // Read-only briefings/latest.json and events/recent.json with durable fallback.
+        let (briefing_payload, events_payload) =
+            crate::durable_research::load_alan_mount_briefing_and_events(
+                paths,
+                RECENT_EVENTS_MOUNT_CAP,
+            );
         if let Ok(bytes) = serde_json::to_vec_pretty(&briefing_payload) {
             files.insert("briefings/latest.json".to_string(), bytes);
         }
@@ -3441,26 +3380,12 @@ fn build_briefing_context_preamble(
         trimmed
     };
 
-    let mut briefing_opt = None;
-    let mut recent_signals_count = 0usize;
-    let mut recent_triages_count = 0usize;
-    if let Ok(Some(db)) = LakeDb::open_read_only_if_exists(paths) {
-        if target_id.eq_ignore_ascii_case("latest") {
-            briefing_opt = db.latest_circle_briefing(None).ok().flatten();
-        } else if let Ok(list) = db.list_circle_briefings(None, 25) {
-            briefing_opt = list
-                .into_iter()
-                .find(|b| b.briefing_id == target_id || b.period_key == target_id);
-        }
-        recent_signals_count = db
-            .list_inbox_signals(None, None, RECENT_EVENTS_MOUNT_CAP)
-            .map(|v| v.len())
-            .unwrap_or(0);
-        recent_triages_count = db
-            .list_signal_triages(None, None, RECENT_EVENTS_MOUNT_CAP)
-            .map(|v| v.len())
-            .unwrap_or(0);
-    }
+    let (briefing_opt, recent_signals_count, recent_triages_count) =
+        crate::durable_research::load_alan_briefing_context(
+            paths,
+            target_id,
+            RECENT_EVENTS_MOUNT_CAP,
+        );
 
     match briefing_opt {
         Some(b) => {

@@ -16,8 +16,8 @@ use m3_core::{
     events::{self, EventCatchupOptions},
     industry,
     lake::{LakeDb, UniverseFilter, UniverseSortBy, UniverseSummary},
-    lake_l1::{L1Summary, SignalKind, SignalStatus, SimilarSearchFilter},
-    lake_l2::{self, DEFAULT_STALE_RESEARCH_RUN_MS, ResearchRunStatus},
+    lake_l1::{SignalKind, SignalStatus, SimilarSearchFilter},
+    lake_l2::{self, DEFAULT_STALE_RESEARCH_RUN_MS},
     model::{Bucket, JournalAction, SyncStatusFile, parse_decimal_token},
     proactive::{self, BriefingPeriod, TriageVerdict},
     research::{self, DeepResearchRequest},
@@ -1064,7 +1064,7 @@ pub(crate) fn execute_inbox_list(
             db.l1_summary()?,
             db.list_inbox_signals(status, kind, limit)?,
         ),
-        None => (L1Summary::default(), Vec::new()),
+        None => m3_core::durable_research::list_triaged_inbox_filtered(paths, status, kind, limit),
     };
 
     Ok(json!({
@@ -1124,12 +1124,12 @@ pub(crate) fn execute_inbox_triage(
     promote_watch: bool,
 ) -> Result<serde_json::Value> {
     ensure!(
-        LakeDb::open_read_only_if_exists(paths)?.is_some(),
+        m3_core::durable_research::inbox_triage_path(paths).exists()
+            || LakeDb::open_read_only_if_exists(paths)?.is_some(),
         "universe lake has not been synced yet; run `m3 universe sync` first"
     );
     let db = LakeDb::open(paths)?;
-    let now_ms = store::now_ms();
-    let updated = db.triage_signal(signal_id, target_status, now_ms)?;
+    let updated = db.triage_signal(signal_id, target_status, store::now_ms())?;
     ensure!(updated, "signal '{signal_id}' not found in signal_inbox");
 
     let signal = db
@@ -1326,34 +1326,13 @@ pub(crate) fn execute_research_status(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_uppercase);
-    let mut reclaimed_stale_runs: usize = 0;
-
-    // Opportunistically reclaim stale `running` rows when opening RW DuckDB safely;
-    // ignore harmless lock/RO conflicts gracefully if another process (e.g. desktop app) holds RW lock.
-    let (runs, budget) = if paths.lake_db_path().exists() {
-        match LakeDb::open(paths) {
-            Ok(db) => {
-                if let Ok(reclaimed) =
-                    db.reclaim_stale_running_runs(store::now_ms(), DEFAULT_STALE_RESEARCH_RUN_MS)
-                {
-                    reclaimed_stale_runs = reclaimed;
-                }
-                (
-                    db.list_research_runs(normalized_ticker.as_deref(), limit)?,
-                    db.budget_status_report(paths)?,
-                )
-            }
-            Err(_) => match LakeDb::open_read_only_if_exists(paths)? {
-                Some(db) => (
-                    db.list_research_runs(normalized_ticker.as_deref(), limit)?,
-                    db.budget_status_report(paths)?,
-                ),
-                None => (Vec::new(), lake_l2::fallback_budget_status_report(paths)?),
-            },
-        }
-    } else {
-        (Vec::new(), lake_l2::fallback_budget_status_report(paths)?)
-    };
+    let (runs, budget, reclaimed_stale_runs) =
+        m3_core::durable_research::load_research_status_for_workspace(
+            paths,
+            normalized_ticker.as_deref(),
+            limit,
+            DEFAULT_STALE_RESEARCH_RUN_MS,
+        )?;
 
     let memo_path = normalized_ticker.as_deref().and_then(|sym| {
         let p = research::memo_path_for(paths, sym);
@@ -1534,10 +1513,7 @@ pub(crate) fn execute_briefing_latest(
     paths: &WorkspacePaths,
     period: Option<BriefingPeriod>,
 ) -> Result<serde_json::Value> {
-    let briefing = match LakeDb::open_read_only_if_exists(paths)? {
-        Some(db) => db.latest_circle_briefing(period)?,
-        None => None,
-    };
+    let briefing = m3_core::durable_research::latest_circle_briefing_for_workspace(paths, period)?;
     Ok(json!({
         "schema_version": 1,
         "ok": true,
@@ -1553,10 +1529,8 @@ pub(crate) fn execute_briefing_list(
     period: Option<BriefingPeriod>,
     limit: usize,
 ) -> Result<serde_json::Value> {
-    let briefings = match LakeDb::open_read_only_if_exists(paths)? {
-        Some(db) => db.list_circle_briefings(period, limit)?,
-        None => Vec::new(),
-    };
+    let briefings =
+        m3_core::durable_research::list_circle_briefings_for_workspace(paths, period, limit)?;
     Ok(json!({
         "schema_version": 1,
         "ok": true,
@@ -1651,13 +1625,9 @@ pub(crate) fn execute_triage_list(
     limit: usize,
 ) -> Result<serde_json::Value> {
     let now_ms = store::now_ms();
-    let (triages, triages_today) = match LakeDb::open_read_only_if_exists(paths)? {
-        Some(db) => (
-            db.list_signal_triages(ticker, verdict, limit)?,
-            db.count_triages_today(now_ms)?,
-        ),
-        None => (Vec::new(), 0),
-    };
+    let (triages, triages_today) = m3_core::durable_research::list_triages_for_workspace(
+        paths, ticker, verdict, limit, now_ms,
+    )?;
     let budget_cfg = budget::load_budget_config(paths)?;
     Ok(json!({
         "schema_version": 1,
@@ -2985,30 +2955,28 @@ pub(crate) fn cmd_doctor_for_workspace_with_alan(
         let duckdb_exists = lake_db_path.exists();
         let (l0_companies, l1_signals, running_runs, stale_running_runs, lake_lock_note) =
             match LakeDb::open_read_only_if_exists(paths) {
-                Ok(Some(db)) => {
-                    let l0 = db
-                        .universe_summary()
-                        .map(|u| u.total_companies)
-                        .unwrap_or(0);
-                    let l1 = db.l1_summary().map(|s| s.total_signals).unwrap_or(0);
-                    let runs = db
-                        .list_research_runs(None, MAX_RESEARCH_STATUS_LIMIT)
-                        .unwrap_or_default();
-                    let running_all = runs
-                        .iter()
-                        .filter(|r| r.status == ResearchRunStatus::Running)
-                        .count();
-                    let stale = runs
-                        .iter()
-                        .filter(|r| {
-                            r.status == ResearchRunStatus::Running
-                                && now_ms.saturating_sub(r.started_at_ms)
-                                    >= DEFAULT_STALE_RESEARCH_RUN_MS
+                Ok(db_opt) => {
+                    let (l0, l1) = db_opt
+                        .as_ref()
+                        .map(|db| {
+                            (
+                                db.universe_summary()
+                                    .map(|u| u.total_companies)
+                                    .unwrap_or(0),
+                                db.l1_summary().map(|s| s.total_signals).unwrap_or(0),
+                            )
                         })
-                        .count();
+                        .unwrap_or((0, 0));
+                    let (running_all, stale) =
+                        m3_core::durable_research::count_running_and_stale_runs(
+                            paths,
+                            db_opt.as_ref(),
+                            MAX_RESEARCH_STATUS_LIMIT,
+                            now_ms,
+                            DEFAULT_STALE_RESEARCH_RUN_MS,
+                        );
                     (l0, l1, running_all, stale, None)
                 }
-                Ok(None) => (0, 0, 0, 0, None),
                 Err(err) => (0, 0, 0, 0, Some(format!("{err:#}"))),
             };
         let storage_report = storage::scan_workspace_storage(paths, updater_dir);
@@ -5511,7 +5479,7 @@ mod tests {
                 cost_usd: Decimal::ZERO,
                 started_at_ms: now.saturating_sub(DEFAULT_STALE_RESEARCH_RUN_MS + 60_000),
                 finished_at_ms: None,
-                status: ResearchRunStatus::Running,
+                status: lake_l2::ResearchRunStatus::Running,
                 error: None,
                 memo_path: None,
                 perspectives_json: "[]".into(),
@@ -5600,7 +5568,7 @@ mod tests {
                 cost_usd: Decimal::ZERO,
                 started_at_ms: fresh_now.saturating_sub(30_000),
                 finished_at_ms: None,
-                status: ResearchRunStatus::Running,
+                status: lake_l2::ResearchRunStatus::Running,
                 error: None,
                 memo_path: None,
                 perspectives_json: "[]".into(),

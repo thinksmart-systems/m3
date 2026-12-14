@@ -58,8 +58,8 @@ pub(super) fn load_secondary_startup_snapshot(
     let mut universe_selected_details = None;
     let mut universe_error = None;
     let mut industry_peer_rows = Vec::new();
-    let mut briefings = Vec::new();
-    let mut signal_triages = Vec::new();
+    let briefings;
+    let signal_triages;
 
     if let Some(db) = db_opt {
         match db.load_universe_snapshot(universe_filter, None, 5) {
@@ -83,6 +83,12 @@ pub(super) fn load_secondary_startup_snapshot(
         }
         briefings = db.list_circle_briefings(None, 24).unwrap_or_default();
         signal_triages = db.list_signal_triages(None, None, 200).unwrap_or_default();
+    } else {
+        briefings = m3_core::durable_research::list_circle_briefings(paths, None, None, 24)
+            .unwrap_or_default();
+        signal_triages =
+            m3_core::durable_research::list_signal_triages(paths, None, None, None, 200)
+                .unwrap_or_default();
     }
 
     let alan_conn_status = alan_connection::list_alan_connection_status().ok();

@@ -1856,7 +1856,7 @@ fn settings_storage_signals_scan_and_protect_workbench() {
                 .find(|c| c.category == PersonalWorkbench);
             assert!(wb.is_some_and(|c| !c.cleanable && c.bytes > 0));
             let db = r.categories.iter().find(|c| c.category == DuckDbLakehouse);
-            assert!(db.is_some_and(|c| !c.cleanable));
+            assert!(db.is_some_and(|c| c.cleanable));
         },
     );
     let _ = std::fs::remove_dir_all(&root);

@@ -37,7 +37,6 @@ use m3_core::alan_interrogator::{
 use m3_core::alan_session::{
     self, AlanMessageRole as PersistedAlanRole, PersistedAlanMessage, PersistedAlanSession,
 };
-use m3_core::app_config;
 use m3_core::budget::{self, BudgetConfig, ThemeCluster, ThemesFile};
 use m3_core::events::{
     self, CompanyProfileFetchReport, EventCatchupOptions, EventCatchupReport,
@@ -65,6 +64,7 @@ use m3_core::storage::{self, StorageCategory, StorageReport};
 use m3_core::store::{self, WorkspacePaths};
 use m3_core::universe::{self, UniverseSyncOptions, UniverseSyncProgress, UniverseSyncReport};
 use m3_core::update::{self, PassiveUpdateNotice, ReleaseChannel, UpdateOptions, UpdateReport};
+use m3_core::{app_config, durable_research};
 use nsh_core::prelude::*;
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -392,16 +392,11 @@ fn load_primary_startup_snapshot(
     let selected_memo_parsed = selected_memo_raw.as_deref().map(parse_research_memo);
 
     let mut lake_present = false;
-    let mut inbox_summary = None;
-    let mut inbox_signals = Vec::new();
-    let mut inbox_error = None;
-    let mut inbox_selected_id = None;
-    let mut inbox_cursor_index = 0usize;
-    let mut inbox_selected_details = None;
+    let (mut inbox_summary, mut inbox_signals, mut inbox_error) = (None, Vec::new(), None);
+    let (mut inbox_selected_id, mut inbox_cursor_index) = (None, 0usize);
+    let (mut inbox_selected_details, mut budget_report) = (None, None);
     let mut inbox_selected_business_chunks = Vec::new();
-    let mut budget_report = None;
-    let mut briefings = Vec::new();
-    let mut signal_triages = Vec::new();
+    let (mut briefings, mut signal_triages) = (Vec::new(), Vec::new());
     let mut opened_db: Option<LakeDb> = None;
 
     match LakeDb::open_read_only_if_exists(paths) {
@@ -450,11 +445,15 @@ fn load_primary_startup_snapshot(
         }
     }
 
-    if budget_report.is_none()
-        && !lake_present
-        && let Ok(report) = lake_l2::load_budget_status_report(paths)
-    {
-        budget_report = Some(report);
+    if !lake_present {
+        let s = durable_research::load_startup_durable_snapshot(paths);
+        budget_report = budget_report.or(s.budget_report);
+        (briefings, signal_triages, inbox_summary, inbox_signals) = (
+            s.briefings,
+            s.signal_triages,
+            s.inbox_summary,
+            s.inbox_signals,
+        );
     }
 
     let snap = PrimaryStartupSnapshot {
@@ -1132,31 +1131,29 @@ impl AppStore {
         let ticker_upper = upper.clone();
         run_blocking_result(
             move || {
-                let mut research_runs = Vec::new();
-                let mut peers = None;
-                let mut similar_hits = Vec::new();
-                let mut budget_report = None;
-
-                if let Ok(Some(db)) = LakeDb::open_read_only_if_exists(&paths) {
-                    research_runs = db
-                        .list_research_runs(Some(&ticker_upper), 8)
-                        .unwrap_or_default();
-                    peers = db.query_peers(&ticker_upper, 6).ok();
-                    similar_hits = db
-                        .search_similar(
-                            &ticker_upper,
-                            true,
-                            &SimilarSearchFilter {
-                                exclude_financials: true,
-                                limit: 5,
-                                ..Default::default()
-                            },
+                let (research_runs, peers, similar_hits, budget_report) =
+                    if let Ok(Some(db)) = LakeDb::open_read_only_if_exists(&paths) {
+                        (
+                            db.list_research_runs(Some(&ticker_upper), 8)
+                                .unwrap_or_default(),
+                            db.query_peers(&ticker_upper, 6).ok(),
+                            db.search_similar(
+                                &ticker_upper,
+                                true,
+                                &SimilarSearchFilter {
+                                    exclude_financials: true,
+                                    limit: 5,
+                                    ..Default::default()
+                                },
+                            )
+                            .unwrap_or_default(),
+                            db.budget_status_report(&paths).ok(),
                         )
-                        .unwrap_or_default();
-                    budget_report = db.budget_status_report(&paths).ok();
-                } else if let Ok(report) = lake_l2::load_budget_status_report(&paths) {
-                    budget_report = Some(report);
-                }
+                    } else {
+                        let (runs, budget) =
+                            durable_research::load_research_desk_fallback(&paths, &ticker_upper, 8);
+                        (runs, None, Vec::new(), budget)
+                    };
 
                 (
                     ticker_upper,
@@ -2862,13 +2859,13 @@ impl AppStore {
         let l = self.lang.get_untracked();
         match LakeDb::open_read_only_if_exists(&paths) {
             Ok(None) => {
-                self.inbox_summary.set(None);
-                self.inbox_signals.set(Vec::new());
+                let (s, sigs) =
+                    durable_research::list_triaged_inbox_filtered(&paths, None, None, 500);
+                self.inbox_summary.set((!sigs.is_empty()).then_some(s));
+                self.inbox_signals.set(sigs);
                 self.inbox_error.set(None);
-                self.inbox_state.update(|st| {
-                    st.selected_signal_id = None;
-                    st.cursor_index = 0;
-                });
+                self.sync_inbox_selection();
+                self.reload_proactive_from_lake_sync();
             }
             Ok(Some(db)) => {
                 let summary_res = db.l1_summary();
@@ -5780,14 +5777,13 @@ impl AppStore {
             return;
         }
         let paths = self.paths.get_untracked();
-        let Ok(Some(db)) = LakeDb::open_read_only_if_exists(&paths) else {
-            self.briefings.set(Vec::new());
-            self.signal_triages.set(Vec::new());
-            self.selected_briefing_id.set(None);
-            return;
+        let (briefings, triages) = match LakeDb::open_read_only_if_exists(&paths) {
+            Ok(Some(db)) => (
+                db.list_circle_briefings(None, 24).unwrap_or_default(),
+                db.list_signal_triages(None, None, 200).unwrap_or_default(),
+            ),
+            _ => durable_research::load_proactive_snapshot(&paths),
         };
-        let briefings = db.list_circle_briefings(None, 24).unwrap_or_default();
-        let triages = db.list_signal_triages(None, None, 200).unwrap_or_default();
         self.apply_proactive_snapshot(briefings, triages);
     }
 
@@ -5804,7 +5800,7 @@ impl AppStore {
         run_blocking_result(
             move || {
                 let Ok(Some(db)) = LakeDb::open_read_only_if_exists(&paths) else {
-                    return (Vec::new(), Vec::new());
+                    return durable_research::load_proactive_snapshot(&paths);
                 };
                 let briefings = db.list_circle_briefings(None, 24).unwrap_or_default();
                 let triages = db.list_signal_triages(None, None, 200).unwrap_or_default();

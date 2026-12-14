@@ -15,6 +15,7 @@ pub(crate) mod atomic_io;
 pub mod budget;
 pub mod calculator;
 pub mod domain_types;
+pub mod durable_research;
 pub mod edgar;
 pub mod events;
 pub mod feynman;

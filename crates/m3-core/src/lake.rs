@@ -1,10 +1,11 @@
+#[cfg(test)]
+use crate::proactive::{BriefingPeriod, CircleBriefing, SignalTriageRecord, TriageVerdict};
 use crate::{
     calculator,
     model::{
         AnnualMetricRow, Bucket, FieldProvenance, ValuationAssumptions, WarningFlag, serde_decimal,
         serde_decimal_opt,
     },
-    proactive::{BriefingPeriod, CircleBriefing, SignalTriageRecord, TriageVerdict},
     store::{self, WorkspacePaths},
 };
 use anyhow::{Context, Result, ensure};
@@ -678,6 +679,7 @@ impl Drop for ReadSnapshotTx<'_> {
 
 pub struct LakeDb {
     pub(crate) conn: Connection,
+    pub(crate) paths: WorkspacePaths,
 }
 
 pub(crate) const UNIVERSE_SELECT_COLS: &str = "
@@ -709,8 +711,12 @@ impl LakeDb {
         let cfg = Config::default().with("threads", "2")?;
         let conn = Connection::open_with_flags(&db_path, cfg)
             .with_context(|| format!("failed to open DuckDB at {}", db_path.display()))?;
-        let db = Self { conn };
+        let db = Self {
+            conn,
+            paths: paths.clone(),
+        };
         db.ensure_schema(paths)?;
+        crate::durable_research::sync_on_lake_open(paths, &db.conn)?;
         Ok(db)
     }
 
@@ -736,7 +742,10 @@ impl LakeDb {
             .with("threads", "2")?;
         let conn = Connection::open_with_flags(&db_path, cfg)
             .with_context(|| format!("failed to open DuckDB read-only at {}", db_path.display()))?;
-        Ok(Some(Self { conn }))
+        Ok(Some(Self {
+            conn,
+            paths: paths.clone(),
+        }))
     }
 
     pub(crate) fn needs_schema_migration(&self) -> Result<bool> {
@@ -1543,82 +1552,6 @@ impl LakeDb {
             last_price_sync_ms,
         };
         Ok((summary, strike_zone_ciks))
-    }
-
-    /// Inserts or replaces an L1.5 Circle Filing Watchdog triage record.
-    pub fn upsert_signal_triage(&self, record: &SignalTriageRecord) -> Result<()> {
-        crate::proactive::upsert_signal_triage(&self.conn, record)
-    }
-
-    /// Lists persisted L1.5 triage records newest-first, optionally filtered by ticker or verdict.
-    pub fn list_signal_triages(
-        &self,
-        ticker: Option<&str>,
-        verdict: Option<TriageVerdict>,
-        limit: usize,
-    ) -> Result<Vec<SignalTriageRecord>> {
-        crate::proactive::list_signal_triages(&self.conn, ticker, verdict, limit)
-    }
-
-    /// Fetches a single persisted L1.5 triage record by `signal_id`.
-    pub fn get_signal_triage(&self, signal_id: &str) -> Result<Option<SignalTriageRecord>> {
-        crate::proactive::get_signal_triage(&self.conn, signal_id)
-    }
-
-    /// Inserts or replaces a calm daily/weekly [`CircleBriefing`].
-    pub fn upsert_circle_briefing(&self, briefing: &CircleBriefing) -> Result<()> {
-        crate::proactive::upsert_circle_briefing(&self.conn, briefing)
-    }
-
-    /// Lists persisted calm briefings newest-first, optionally filtered by period.
-    pub fn list_circle_briefings(
-        &self,
-        period: Option<BriefingPeriod>,
-        limit: usize,
-    ) -> Result<Vec<CircleBriefing>> {
-        crate::proactive::list_circle_briefings(&self.conn, period, limit)
-    }
-
-    /// Returns the most recent persisted calm briefing, optionally filtered by period.
-    pub fn latest_circle_briefing(
-        &self,
-        period: Option<BriefingPeriod>,
-    ) -> Result<Option<CircleBriefing>> {
-        crate::proactive::latest_circle_briefing(&self.conn, period)
-    }
-
-    /// Counts non-dry-run L1.5 triage evaluations recorded during the UTC day containing `now_ms`.
-    pub fn count_triages_today(&self, now_ms: u64) -> Result<usize> {
-        crate::proactive::count_triages_since(
-            &self.conn,
-            crate::proactive::utc_day_start_ms(now_ms),
-        )
-    }
-
-    /// Counts LLM-generated briefing summaries recorded during the UTC day containing `now_ms`.
-    pub fn count_briefing_summaries_today(&self, now_ms: u64) -> Result<usize> {
-        crate::proactive::count_briefing_summaries_since(
-            &self.conn,
-            crate::proactive::utc_day_start_ms(now_ms),
-        )
-    }
-
-    /// Sums proactive Alan tokens and USD cost since `month_start_ms`.
-    pub fn monthly_proactive_usage(&self, month_start_ms: u64) -> Result<(u64, Decimal)> {
-        crate::proactive::monthly_proactive_usage(&self.conn, month_start_ms)
-    }
-
-    /// Sums combined AI tokens and USD cost across L2 Deep Research and Proactive Alan for the UTC
-    /// month starting at `month_start_ms`.
-    pub fn monthly_total_ai_usage(&self, month_start_ms: u64) -> Result<(u64, Decimal)> {
-        let research = self.monthly_budget_usage(month_start_ms)?;
-        let (proactive_tokens, proactive_usd) = self.monthly_proactive_usage(month_start_ms)?;
-        let total_tokens = research
-            .total_input_tokens
-            .saturating_add(research.total_output_tokens)
-            .saturating_add(proactive_tokens);
-        let total_usd = (research.total_cost_usd + proactive_usd).normalize();
-        Ok((total_tokens, total_usd))
     }
 
     #[cfg(test)]

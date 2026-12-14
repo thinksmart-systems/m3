@@ -43,10 +43,10 @@ impl StorageCategory {
     /// Returns the P0 cleanup safety policy for this storage category.
     pub const fn cleanup_policy(self) -> CleanupPolicy {
         match self {
-            Self::SecBulkArchives | Self::SecFilingsCache | Self::QuotesAndCache => {
-                CleanupPolicy::SafeRebuildable
-            }
-            Self::DuckDbLakehouse => CleanupPolicy::BlockedMixedData,
+            Self::SecBulkArchives
+            | Self::SecFilingsCache
+            | Self::DuckDbLakehouse
+            | Self::QuotesAndCache => CleanupPolicy::SafeRebuildable,
             Self::PersonalWorkbench => CleanupPolicy::ProtectedPersonal,
         }
     }
@@ -67,7 +67,7 @@ impl StorageCategory {
                 "Rebuildable cached raw 10-K/10-Q/8-K filing texts; re-fetched on demand from SEC EDGAR."
             }
             Self::DuckDbLakehouse => {
-                "Cleanup disabled: m3.duckdb still stores research_runs, signal_triage, and circle_briefings alongside rebuildable L0/L1 indexes."
+                "Rebuildable L0/L1 DuckDB & Parquet indexes; durable research_runs, signal_triage, and circle_briefings live in workbench/research_store/ and are migrated before deletion."
             }
             Self::QuotesAndCache => {
                 "Rebuildable raw quotes, computed reports, sync status, and updater staging files; update-check-cache.json is preserved."
@@ -87,9 +87,7 @@ impl StorageCategory {
             ],
             Self::SecFilingsCache => &[],
             Self::DuckDbLakehouse => &[
-                "m3.duckdb:research_runs (deep research history & token/USD usage)",
-                "m3.duckdb:signal_triage (L1.5 filing triage & verbatim quotes)",
-                "m3.duckdb:circle_briefings (briefing history & summary call count)",
+                "workbench/research_store/ (durable research_runs, signal_triage, and circle_briefings migrated before DuckDB cleanup)",
             ],
             Self::QuotesAndCache => &["updater/update-check-cache.json"],
             Self::PersonalWorkbench => &[
@@ -101,6 +99,7 @@ impl StorageCategory {
                 "workbench/manual_financials/",
                 "workbench/budget.json",
                 "workbench/alan_sessions/",
+                "workbench/research_store/ (durable research_runs, signal_triage, and circle_briefings)",
                 "data/munger/lake/raw/sec/preserved/ (SHA-256 verified raw SEC snapshots)",
             ],
         }
@@ -445,10 +444,10 @@ fn remove_path_if_exists(path: &Path) -> Result<()> {
 
 /// Safely clears a rebuildable cache [`StorageCategory`] and returns bytes freed.
 ///
-/// Refuses [`StorageCategory::PersonalWorkbench`] and [`StorageCategory::DuckDbLakehouse`]
-/// (which currently mixes rebuildable L0/L1 caches with durable `research_runs`,
-/// `signal_triage`, and `circle_briefings` records), and preserves
-/// `data/munger/lake/raw/sec/preserved/` when cleaning SEC bulk archives.
+/// Refuses [`StorageCategory::PersonalWorkbench`], exports any unmigrated legacy durable rows
+/// from `m3.duckdb` into `workbench/research_store/` before cleaning
+/// [`StorageCategory::DuckDbLakehouse`] (refusing deletion if migration fails on a corrupt DB),
+/// and preserves `data/munger/lake/raw/sec/preserved/` when cleaning SEC bulk archives.
 pub fn clean_storage_category(
     paths: &WorkspacePaths,
     updater_dir: Option<&Path>,
@@ -502,7 +501,23 @@ pub fn clean_storage_category(
                 }
             }
         }
-        StorageCategory::DuckDbLakehouse | StorageCategory::PersonalWorkbench => unreachable!(),
+        StorageCategory::DuckDbLakehouse => {
+            crate::durable_research::export_before_duckdb_cleanup(paths)?;
+            remove_path_if_exists(&paths.lake_parquet_dir())?;
+            let lake_dir = paths.lake_dir();
+            if let Ok(entries) = fs::read_dir(&lake_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("m3.duckdb"))
+                    {
+                        remove_path_if_exists(&p)?;
+                    }
+                }
+            }
+        }
+        StorageCategory::PersonalWorkbench => unreachable!(),
     }
 
     let after = measure_category(paths, updater_dir, category).bytes;
@@ -619,8 +634,8 @@ mod tests {
             .find(|c| c.category == StorageCategory::DuckDbLakehouse)
             .unwrap();
         assert_eq!(db.bytes, 400);
-        assert!(!db.cleanable);
-        assert_eq!(db.policy, CleanupPolicy::BlockedMixedData);
+        assert!(db.cleanable);
+        assert_eq!(db.policy, CleanupPolicy::SafeRebuildable);
 
         let quotes = rep
             .categories
@@ -640,8 +655,8 @@ mod tests {
         assert_eq!(wb.policy, CleanupPolicy::ProtectedPersonal);
 
         assert_eq!(rep.total_bytes, 2000 + 500 + 400 + 120 + wl_len + 777);
-        assert_eq!(rep.cleanable_bytes, 2000 + 500 + 120);
-        assert_eq!(rep.protected_bytes, 400 + wl_len + 777);
+        assert_eq!(rep.cleanable_bytes, 2000 + 500 + 400 + 120);
+        assert_eq!(rep.protected_bytes, wl_len + 777);
 
         // Refuses cleaning PersonalWorkbench
         assert!(
@@ -649,10 +664,10 @@ mod tests {
         );
         assert!(watchlist.exists());
 
-        // Refuses cleaning DuckDbLakehouse while research/usage tables still share m3.duckdb
+        // Refuses cleaning DuckDbLakehouse when m3.duckdb is corrupt/unreadable so original is preserved
         let db_err = clean_storage_category(&paths, Some(&upd), StorageCategory::DuckDbLakehouse)
             .unwrap_err();
-        assert!(db_err.to_string().contains("research_runs"));
+        assert!(db_err.to_string().contains("refusing to clean DuckDB"));
         assert!(paths.lake_db_path().exists());
         assert!(paths.lake_parquet_dir().join("part.parquet").exists());
 
@@ -693,24 +708,18 @@ mod tests {
 
         let db = LakeDb::open(&paths).unwrap();
         db.ensure_l2_schema().unwrap();
-        db.insert_research_run(&crate::lake_l2::ResearchRunRow {
-            run_id: "audit-run-1".to_owned(),
-            ticker: "COST".to_owned(),
-            trigger: "manual".to_owned(),
-            focus: None,
-            model: "mock-model".to_owned(),
-            input_tokens: 100,
-            output_tokens: 50,
-            cost_usd: rust_decimal::Decimal::ZERO,
-            started_at_ms: 1_700_000_000_000,
-            finished_at_ms: Some(1_700_000_001_000),
-            status: crate::lake_l2::ResearchRunStatus::Completed,
-            error: None,
-            memo_path: None,
-            perspectives_json: "[]".to_owned(),
-            citations_json: "[]".to_owned(),
-        })
-        .unwrap();
+        // Insert a legacy row directly into m3.duckdb to verify audit reports unmigrated table counts.
+        db.conn
+            .execute(
+                "INSERT INTO research_runs (
+                    run_id, ticker, trigger, focus, model, input_tokens, output_tokens,
+                    cost_usd, started_at_ms, finished_at_ms, status, error, memo_path,
+                    perspectives_json, citations_json
+                 ) VALUES ('audit-run-1', 'COST', 'manual', NULL, 'mock-model', 100, 50,
+                           '0', 1700000000000, 1700000001000, 'completed', NULL, NULL, '[]', '[]')",
+                [],
+            )
+            .unwrap();
         drop(db);
 
         let audit = audit_workspace_storage(&paths, None);
@@ -719,13 +728,11 @@ mod tests {
             vec![
                 StorageCategory::SecBulkArchives,
                 StorageCategory::SecFilingsCache,
+                StorageCategory::DuckDbLakehouse,
                 StorageCategory::QuotesAndCache,
             ]
         );
-        assert_eq!(
-            audit.blocked_categories,
-            vec![StorageCategory::DuckDbLakehouse]
-        );
+        assert!(audit.blocked_categories.is_empty());
         assert_eq!(
             audit.protected_categories,
             vec![StorageCategory::PersonalWorkbench]
@@ -740,14 +747,12 @@ mod tests {
             .unwrap();
         assert_eq!(runs_audit.row_count, Some(1));
 
-        // Corrupt m3.duckdb yields a diagnostic warning instead of panicking or failing the audit.
+        // Corrupt m3.duckdb yields a diagnostic warning and clean_storage_category refuses deletion.
         fs::write(paths.lake_db_path(), b"not-a-valid-duckdb-file").unwrap();
         let corrupt_audit = audit_workspace_storage(&paths, None);
         assert!(corrupt_audit.lake_audit_warning.is_some());
-        assert_eq!(
-            corrupt_audit.blocked_categories,
-            vec![StorageCategory::DuckDbLakehouse]
-        );
+        assert!(clean_storage_category(&paths, None, StorageCategory::DuckDbLakehouse).is_err());
+        assert!(paths.lake_db_path().exists());
 
         let _ = fs::remove_dir_all(&root);
     }
