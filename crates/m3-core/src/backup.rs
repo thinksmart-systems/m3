@@ -584,8 +584,36 @@ fn stage_backup_files(
     let payload_root = backup_dir.join(BACKUP_PAYLOAD_DIR);
     for entry in &manifest.files {
         let clean_rel = validate_relative_path(&entry.relative_path)?;
+        let file_meta =
+            check_no_symlink_components(&payload_root, &clean_rel).with_context(|| {
+                format!(
+                    "backup file `{}` changed during staging",
+                    entry.relative_path
+                )
+            })?;
+        ensure!(
+            file_meta.is_file(),
+            "backup payload entry `{}` is no longer a regular file during staging",
+            entry.relative_path
+        );
         let bytes = fs::read(payload_root.join(&clean_rel))
             .with_context(|| format!("read verified backup file `{}`", entry.relative_path))?;
+        let actual_len = bytes.len() as u64;
+        ensure!(
+            actual_len == entry.byte_len,
+            "byte length mismatch during restore staging for `{}`: manifest={}, actual={}",
+            entry.relative_path,
+            entry.byte_len,
+            actual_len
+        );
+        let actual_sha = sha256_hex(&bytes);
+        ensure!(
+            actual_sha == entry.sha256,
+            "SHA-256 mismatch during restore staging for `{}`: manifest={}, actual={}",
+            entry.relative_path,
+            entry.sha256,
+            actual_sha
+        );
         write_atomic(&staging_root.join(&clean_rel), &bytes)?;
     }
     Ok(())
