@@ -72,28 +72,24 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
-
 mod secondary_startup;
 use secondary_startup::{SecondaryStartupSnapshot, load_secondary_startup_snapshot};
-
 const AUTO_CATCHUP_INTERVAL: Duration = Duration::from_secs(20 * 60);
-
 enum CatchupMsg {
     Progress(String),
     Finished(Box<Result<EventCatchupReport, String>>),
 }
-
 enum UniverseSyncMsg {
     Progress(UniverseSyncProgress),
     Finished(Box<Result<UniverseSyncReport, String>>),
 }
-
 /// Complete reactive store for the M3 NSH application.
 #[derive(Clone, Copy)]
 pub struct AppStore {
     // ── Global / Shell / Navigation ──────────────────────────────────────────
     pub lang: Signal<UiLang>,
     pub paths: Signal<WorkspacePaths>,
+    pub m2: crate::stores::M2Store,
     pub active_tab: Signal<WorkspaceTab>,
     pub company_open: Signal<bool>,
     pub company_view_tab: Signal<CompanyViewTab>,
@@ -505,18 +501,18 @@ impl AppStore {
         drop(db_opt);
         store.apply_primary_startup_snapshot(primary);
         store.hydrate_secondary_startup_async();
+        let init_ticker = store.selected_ticker.get_untracked();
+        store.m2.hydrate_startup(primary_paths, init_ticker);
         #[cfg(not(test))]
         store.start_proactive_background_loop();
         store
     }
-
     /// Creates a store bound to `paths` and loads synchronous disk/lake snapshots (used by tests).
     pub fn new(paths: WorkspacePaths) -> Self {
         let store = Self::new_empty(paths);
         store.reload_all();
         store
     }
-
     fn new_empty(paths: WorkspacePaths) -> Self {
         let (effective_ch, _) = update::effective_channel();
         let initial_lang = app_config::read_ui_language();
@@ -536,10 +532,10 @@ impl AppStore {
             positions: Vec::new(),
             entries: Vec::new(),
         };
-
         Self {
             lang: signal(initial_lang),
             paths: signal_with(paths, SignalEquals::Never),
+            m2: crate::stores::M2Store::new(),
             active_tab: signal(WorkspaceTab::Inbox),
             company_open: signal(false),
             company_view_tab: signal(CompanyViewTab::FinancialsMemo),
@@ -1041,6 +1037,7 @@ impl AppStore {
             self.selected_research_runs.set(Vec::new());
             self.selected_peers.set(None);
             self.selected_similar_hits.set(Vec::new());
+            self.m2.clear_company_m2_state();
             return;
         }
         let switched = !self
@@ -1048,6 +1045,7 @@ impl AppStore {
             .get_untracked()
             .eq_ignore_ascii_case(trimmed);
         let paths = self.paths.get_untracked();
+        self.m2.load_company_m2_state(paths.clone(), trimmed);
         self.selected_ticker.set(trimmed.to_owned());
         self.alan_handle.with(|opt| {
             if let Some(handle) = opt {
@@ -1623,9 +1621,7 @@ impl AppStore {
             },
         );
     }
-
     // ── Workspace Switch & Settings ──────────────────────────────────────────
-
     pub fn switch_workspace_to(self, dir: &Path) {
         let l = self.lang.get_untracked();
         match app_config::ensure_initialized_workspace(dir)
@@ -1643,6 +1639,8 @@ impl AppStore {
                 self.company_open.set(false);
                 self.onboarding_dismissed.set(false);
                 self.reload_all();
+                let p = self.paths.get_untracked();
+                self.m2.reset_for_workspace(p, String::new());
                 self.refresh_storage_report();
                 self.set_info_notice(format!(
                     "{}: {}",
@@ -1658,7 +1656,6 @@ impl AppStore {
             }
         }
     }
-
     pub fn reset_workspace_to_default(self) {
         let l = self.lang.get_untracked();
         let res = app_config::clear_workspace_root()
@@ -1677,6 +1674,8 @@ impl AppStore {
                 self.company_open.set(false);
                 self.onboarding_dismissed.set(false);
                 self.reload_all();
+                let p = self.paths.get_untracked();
+                self.m2.reset_for_workspace(p, String::new());
                 self.refresh_storage_report();
                 self.set_info_notice(format!(
                     "{}: {}",
@@ -2504,7 +2503,6 @@ impl AppStore {
             )
             .to_owned(),
         );
-
         let root = self.paths.get_untracked().repo_root;
         run_blocking_result(
             move || {
@@ -2572,7 +2570,6 @@ impl AppStore {
             )
             .to_owned(),
         );
-
         let root = self.paths.get_untracked().repo_root;
         run_blocking_result(
             move || {
@@ -3550,7 +3547,6 @@ impl AppStore {
             )
             .to_owned(),
         );
-
         let root = self.paths.get_untracked().repo_root;
         run_streamed_blocking(
             move |tx| {
@@ -3585,6 +3581,10 @@ impl AppStore {
                     self.universe_sync_progress.set(None);
                     self.universe_sync_progress_detail.set(None);
                     let l = self.lang.get_untracked();
+                    let p = self.paths.get_untracked();
+                    let c = self.inbox_catching_up.get_untracked();
+                    self.m2
+                        .refresh_discovery_guarded(p, false, c, res.as_ref().err().cloned());
                     match res {
                         Ok(report) => {
                             self.reload_universe_from_lake();
@@ -3607,7 +3607,6 @@ impl AppStore {
             },
         );
     }
-
     fn format_universe_sync_banner(report: &UniverseSyncReport, lang: UiLang) -> (String, bool) {
         let base = match lang {
             UiLang::Zh => format!(
@@ -3636,7 +3635,6 @@ impl AppStore {
             None => (base, false),
         }
     }
-
     /// Promotes a non-watchlist ticker (from Company Desk preview / external trigger)
     /// into `[WATCH]` and reloads deterministic reports so full Research Desk renders.
     pub fn promote_ticker_to_watch(
@@ -3793,7 +3791,6 @@ impl AppStore {
             )
             .to_owned(),
         );
-
         let root = self.paths.get_untracked().repo_root;
         run_blocking_result(
             move || {

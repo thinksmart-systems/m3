@@ -13,6 +13,8 @@ pub mod theme;
 pub mod views;
 
 #[cfg(test)]
+mod m2_tests;
+#[cfg(test)]
 mod tests;
 
 use nsh_core::prelude::*;

@@ -32,18 +32,15 @@ use rust_decimal::Decimal;
 /// Registers the `Company` section controls (`Company View Tabs`, `Active Company Ticker`,
 /// and `Use TTM Valuation Basis`) as composable headless Parts on the active owner.
 pub fn register_company_controls(store: AppStore) {
-    use std::collections::BTreeMap;
-
     use nsh_ui_sdk::{
         ActionOutcome, AgentItem, AgentScope, ComboboxPartsConfig, SwitchPartsConfig,
         TabsPartsConfig, use_combobox_parts, use_switch_parts, use_tabs_parts, with_agent_scope,
     };
     use serde_json::Value;
-
+    use std::collections::BTreeMap;
     let ids_tabs = crate::agent_bridge::ids::COMPANY_TABS;
     let ids_ticker = crate::agent_bridge::ids::COMPANY_TICKER;
     let ids_basis = crate::agent_bridge::ids::COMPANY_BASIS;
-
     with_agent_scope(AgentScope::section("Company"), move || {
         let _ = use_tabs_parts(
             TabsPartsConfig::from_choice(
@@ -89,7 +86,6 @@ pub fn register_company_controls(store: AppStore) {
                 ActionOutcome::Ok
             }),
         );
-
         let _ = use_combobox_parts(
             ComboboxPartsConfig::new(
                 ids_ticker,
@@ -234,21 +230,25 @@ pub fn company_view(store: AppStore) -> impl IntoElement {
         .child(dynamic(move || {
             let l = store.lang.get();
             let Some(rep) = active_report(store) else {
-                return empty_company_state(store, l).into_element();
+                let empty = empty_company_state(store, l);
+                return crate::views::understanding_panel::m2_empty_company_fallback(store, empty);
             };
-
             let body_pane = match store.company_view_tab.get() {
                 CompanyViewTab::FinancialsMemo | CompanyViewTab::DeepResearchAlan => scroll()
                     .flex_1()
                     .min_w(px(0.0))
                     .min_h(px(0.0))
-                    .child(financials_memo_body(
+                    .child(crate::views::understanding_panel::m2_company_stack(
                         store,
-                        &rep,
-                        mult_text,
-                        ret_text,
-                        gro_text,
-                        metric_draft,
+                        rep.price.as_ref().map(|p| p.price),
+                        financials_memo_body(
+                            store,
+                            &rep,
+                            mult_text,
+                            ret_text,
+                            gro_text,
+                            metric_draft,
+                        ),
                     ))
                     .into_element(),
                 CompanyViewTab::XbrlInspector => scroll()

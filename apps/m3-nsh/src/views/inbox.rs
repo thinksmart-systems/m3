@@ -29,7 +29,6 @@ use std::collections::HashMap;
 /// Renders the Event-Driven L1 Briefing Inbox (`⌘1`).
 pub fn inbox_view(store: AppStore) -> impl IntoElement {
     use nsh_ui_sdk::{AgentScope, TabsPartsConfig, use_tabs_parts, with_agent_scope};
-
     let filter_tabs = with_agent_scope(
         AgentScope::section("Workspace")
             .reveal_by(crate::agent_bridge::ids::WORKSPACE_TABS, "inbox"),
@@ -52,7 +51,6 @@ pub fn inbox_view(store: AppStore) -> impl IntoElement {
             ))
         },
     );
-
     view()
         .flex_1()
         .min_h(px(0.0))
@@ -1241,7 +1239,9 @@ fn render_stream_view(store: AppStore, l: UiLang) -> View {
         if show_onboarding {
             content = content.child(onboarding_card(store));
         }
-        content = content.child(render_inbox_empty_lake_state(store, l));
+        content = content
+            .child(crate::views::discovery_panel::discovery_panel(store))
+            .child(render_inbox_empty_lake_state(store, l));
         return view()
             .flex_1()
             .min_h(px(0.0))
@@ -1249,7 +1249,6 @@ fn render_stream_view(store: AppStore, l: UiLang) -> View {
             .flex_col()
             .child(scroll().flex_1().min_h(px(0.0)).child(content));
     }
-
     let triage_map: HashMap<&str, &SignalTriageRecord> = triages
         .iter()
         .map(|tr| (tr.signal_id.as_str(), tr))
@@ -1260,7 +1259,8 @@ fn render_stream_view(store: AppStore, l: UiLang) -> View {
         resolve_active_inbox_signal(&visible, st.selected_signal_id.as_deref(), st.cursor_index);
 
     let list_inner = if visible.is_empty() {
-        render_inbox_empty_filter_state(store, st.filter, l)
+        let empty_view = render_inbox_empty_filter_state(store, st.filter, l);
+        crate::views::discovery_panel::discovery_with_empty_filter(store, empty_view)
     } else {
         let active_id = active.map(|(_, a)| a.signal_id.clone());
         let mut alerts_material: Vec<(usize, &SignalInboxRow, &SignalTriageRecord)> = Vec::new();

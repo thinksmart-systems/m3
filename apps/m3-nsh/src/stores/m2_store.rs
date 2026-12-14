@@ -1,0 +1,291 @@
+//! Reactive M2 (P1 Discovery + P2 Owner Understanding + P3 Valuation Plans) store slice.
+//!
+//! All disk/DuckDB reads run strictly off-thread via [`run_blocking_result`] and are guarded
+//! by monotonic generation counters + canonical ticker matching so rapid company switching
+//! never suffers cross-company state bleed.
+
+use crate::stores::async_bridge::{can_open_duckdb_read_only, run_blocking_result};
+use m3_core::discovery::{self, DiscoveryFeed, DiscoveryOptions};
+use m3_core::store::WorkspacePaths;
+use m3_core::understanding::{self, CompanyUnderstandingRecord};
+use m3_core::valuation_plan::{self, CompanyValuationHistory};
+use nsh_core::prelude::*;
+
+/// Copyable reactive handle owning M2 P1–P3 state inside [`crate::stores::AppStore`].
+#[derive(Clone, Copy)]
+pub struct M2Store {
+    // ── P1: First-Run Discovery (strictly read-only) ─────────────────────────
+    pub discovery_feed: Signal<Option<DiscoveryFeed>>,
+    pub discovery_loading: Signal<bool>,
+    pub discovery_error: Signal<Option<String>>,
+    pub discovery_demo_mode: Signal<bool>,
+    pub discovery_query: Signal<String>,
+    pub discovery_excluded: Signal<Vec<String>>,
+    discovery_gen: Signal<u64>,
+
+    // ── P2: Versioned Owner Understanding (ticker-bound) ─────────────────────
+    pub understanding_ticker: Signal<Option<String>>,
+    pub understanding_record: Signal<Option<CompanyUnderstandingRecord>>,
+    pub understanding_loading: Signal<bool>,
+    pub understanding_error: Signal<Option<String>>,
+    understanding_gen: Signal<u64>,
+
+    // ── P3: Deterministic Valuation Scenarios & Waiting Plan (ticker-bound) ──
+    pub valuation_ticker: Signal<Option<String>>,
+    pub valuation_history: Signal<Option<CompanyValuationHistory>>,
+    pub valuation_loading: Signal<bool>,
+    pub valuation_error: Signal<Option<String>>,
+    valuation_gen: Signal<u64>,
+}
+
+impl Default for M2Store {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl M2Store {
+    pub fn new() -> Self {
+        Self {
+            discovery_feed: signal_with(None, SignalEquals::Never),
+            discovery_loading: signal(false),
+            discovery_error: signal(None),
+            discovery_demo_mode: signal(false),
+            discovery_query: signal(String::new()),
+            discovery_excluded: signal_with(Vec::new(), SignalEquals::Never),
+            discovery_gen: signal(0),
+
+            understanding_ticker: signal(None),
+            understanding_record: signal_with(None, SignalEquals::Never),
+            understanding_loading: signal(false),
+            understanding_error: signal(None),
+            understanding_gen: signal(0),
+
+            valuation_ticker: signal(None),
+            valuation_history: signal_with(None, SignalEquals::Never),
+            valuation_loading: signal(false),
+            valuation_error: signal(None),
+            valuation_gen: signal(0),
+        }
+    }
+
+    /// Runs initial read-only P1 discovery and, if a company is already selected at startup,
+    /// loads its P2 understanding and P3 valuation plan off-thread.
+    pub fn hydrate_startup(self, paths: WorkspacePaths, initial_ticker: String) {
+        self.refresh_discovery(paths.clone(), false, None);
+        if !initial_ticker.trim().is_empty() {
+            self.load_company_m2_state(paths, &initial_ticker);
+        }
+    }
+
+    /// Resets workspace-scoped P1 discovery and P2/P3 company state when switching workspaces,
+    /// invalidating any in-flight reads from the previous workspace before reloading.
+    pub fn reset_for_workspace(self, paths: WorkspacePaths, initial_ticker: String) {
+        self.discovery_gen
+            .set(self.discovery_gen.get_untracked().wrapping_add(1));
+        self.discovery_feed.set(None);
+        self.discovery_error.set(None);
+        self.discovery_loading.set(false);
+        self.discovery_excluded.set(Vec::new());
+        self.clear_company_m2_state();
+        self.hydrate_startup(paths, initial_ticker);
+    }
+
+    /// Coordinates P1 discovery reads with exclusive DuckDB writers (`universe_syncing` /
+    /// `inbox_catching_up`): defers DuckDB opens while a writer holds the database so neither
+    /// the reader nor the writer fails with a lock conflict.
+    pub fn refresh_discovery_guarded(
+        self,
+        paths: WorkspacePaths,
+        universe_syncing: bool,
+        inbox_catching_up: bool,
+        offline_reason: Option<String>,
+    ) {
+        if !self.discovery_demo_mode.get_untracked()
+            && !can_open_duckdb_read_only(universe_syncing, inbox_catching_up)
+        {
+            self.discovery_loading.set(false);
+            return;
+        }
+        self.refresh_discovery(paths, universe_syncing, offline_reason);
+    }
+
+    /// Loads the read-only P1 discovery feed off-thread without creating or mutating any
+    /// personal workspace files (`watchlist.json`, `dossiers/`, `journal.json`, `m3.duckdb`).
+    pub fn refresh_discovery(
+        self,
+        paths: WorkspacePaths,
+        is_scanning: bool,
+        offline_reason: Option<String>,
+    ) {
+        let next_gen = self.discovery_gen.get_untracked().wrapping_add(1);
+        self.discovery_gen.set(next_gen);
+        self.discovery_loading.set(true);
+        self.discovery_error.set(None);
+
+        let demo = self.discovery_demo_mode.get_untracked();
+        let query = self.discovery_query.get_untracked();
+        let excluded = self.discovery_excluded.get_untracked();
+        let opts = DiscoveryOptions {
+            limit: 5,
+            query: (!query.trim().is_empty()).then_some(query),
+            is_scanning,
+            offline_reason,
+            demo,
+            exclude_tickers: excluded,
+        };
+
+        run_blocking_result(
+            move || {
+                discovery::build_discovery_feed(&paths, None, &opts)
+                    .map_err(|err| format!("{err:#}"))
+            },
+            move |res| {
+                if self.discovery_gen.get_untracked() != next_gen {
+                    return;
+                }
+                self.discovery_loading.set(false);
+                match res {
+                    Ok(feed) => {
+                        self.discovery_feed.set(Some(feed));
+                        self.discovery_error.set(None);
+                    }
+                    Err(err) => {
+                        self.discovery_error.set(Some(err));
+                    }
+                }
+            },
+        );
+    }
+
+    /// Toggles isolated read-only demo discovery mode and refreshes immediately.
+    pub fn set_discovery_demo(self, paths: WorkspacePaths, demo: bool) {
+        self.discovery_demo_mode.set(demo);
+        self.refresh_discovery(paths, false, None);
+    }
+
+    /// Hides a discovery candidate in-memory (strictly read-only; never mutates `watchlist.json`).
+    pub fn exclude_discovery_ticker(self, paths: WorkspacePaths, ticker: &str) {
+        self.exclude_discovery_ticker_guarded(paths, ticker, false, false);
+    }
+
+    /// Guarded variant of [`Self::exclude_discovery_ticker`] that coordinates with active DuckDB writers.
+    pub fn exclude_discovery_ticker_guarded(
+        self,
+        paths: WorkspacePaths,
+        ticker: &str,
+        universe_syncing: bool,
+        inbox_catching_up: bool,
+    ) {
+        let upper = ticker.trim().to_ascii_uppercase();
+        if upper.is_empty() {
+            return;
+        }
+        self.discovery_excluded.update(|list| {
+            if !list.iter().any(|t| t.eq_ignore_ascii_case(&upper)) {
+                list.push(upper);
+            }
+        });
+        self.refresh_discovery_guarded(paths, universe_syncing, inbox_catching_up, None);
+    }
+
+    /// Loads P2 owner understanding and P3 valuation history for `ticker` off-thread.
+    ///
+    /// Immediately clears any previously loaded company's records so switching between two
+    /// companies can never display stale data from the previous company.
+    pub fn load_company_m2_state(self, paths: WorkspacePaths, ticker: &str) {
+        let upper = ticker.trim().to_ascii_uppercase();
+        if upper.is_empty() {
+            self.clear_company_m2_state();
+            return;
+        }
+
+        // P2 Understanding load (generation-guarded + ticker-bound)
+        let u_gen = self.understanding_gen.get_untracked().wrapping_add(1);
+        self.understanding_gen.set(u_gen);
+        self.understanding_ticker.set(Some(upper.clone()));
+        self.understanding_record.set(None);
+        self.understanding_loading.set(true);
+        self.understanding_error.set(None);
+
+        let u_paths = paths.clone();
+        let u_ticker = upper.clone();
+        let u_ticker_check = upper.clone();
+        run_blocking_result(
+            move || {
+                understanding::load_understanding(&u_paths, &u_ticker)
+                    .map_err(|err| format!("{err:#}"))
+            },
+            move |res| {
+                if self.understanding_gen.get_untracked() != u_gen
+                    || self.understanding_ticker.get_untracked().as_deref()
+                        != Some(u_ticker_check.as_str())
+                {
+                    return;
+                }
+                self.understanding_loading.set(false);
+                match res {
+                    Ok(rec) => {
+                        self.understanding_record.set(rec);
+                        self.understanding_error.set(None);
+                    }
+                    Err(err) => {
+                        self.understanding_error.set(Some(err));
+                    }
+                }
+            },
+        );
+
+        // P3 Valuation Plan load (generation-guarded + ticker-bound)
+        let v_gen = self.valuation_gen.get_untracked().wrapping_add(1);
+        self.valuation_gen.set(v_gen);
+        self.valuation_ticker.set(Some(upper.clone()));
+        self.valuation_history.set(None);
+        self.valuation_loading.set(true);
+        self.valuation_error.set(None);
+
+        let v_ticker = upper.clone();
+        let v_ticker_check = upper;
+        run_blocking_result(
+            move || {
+                valuation_plan::load_valuation_history(&paths, &v_ticker)
+                    .map_err(|err| format!("{err:#}"))
+            },
+            move |res| {
+                if self.valuation_gen.get_untracked() != v_gen
+                    || self.valuation_ticker.get_untracked().as_deref()
+                        != Some(v_ticker_check.as_str())
+                {
+                    return;
+                }
+                self.valuation_loading.set(false);
+                match res {
+                    Ok(hist) => {
+                        self.valuation_history.set(hist);
+                        self.valuation_error.set(None);
+                    }
+                    Err(err) => {
+                        self.valuation_error.set(Some(err));
+                    }
+                }
+            },
+        );
+    }
+
+    /// Clears company-scoped P2/P3 state and invalidates in-flight loads.
+    pub fn clear_company_m2_state(self) {
+        self.understanding_gen
+            .set(self.understanding_gen.get_untracked().wrapping_add(1));
+        self.understanding_ticker.set(None);
+        self.understanding_record.set(None);
+        self.understanding_loading.set(false);
+        self.understanding_error.set(None);
+
+        self.valuation_gen
+            .set(self.valuation_gen.get_untracked().wrapping_add(1));
+        self.valuation_ticker.set(None);
+        self.valuation_history.set(None);
+        self.valuation_loading.set(false);
+        self.valuation_error.set(None);
+    }
+}
