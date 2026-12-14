@@ -313,6 +313,41 @@ fn ensure_preserved_sec_ref(
                 }));
             }
         }
+
+        // 4. Fallback to the active bulk `companyfacts.zip` archive when the standalone raw SEC
+        // cache is absent, copying SHA-verified issuer bytes into preserved/.
+        let mut archive_candidates = Vec::new();
+        if let Ok(Some(active_zip)) = paths.resolve_active_sec_raw_file_checked("companyfacts.zip")
+        {
+            archive_candidates.push(active_zip);
+        }
+        let direct_zip = paths.lake_raw_sec_dir().join("companyfacts.zip");
+        if !archive_candidates.contains(&direct_zip) {
+            archive_candidates.push(direct_zip);
+        }
+        let entry_name = format!("CIK{cik_raw}.json");
+        for zip_path in archive_candidates {
+            if let Ok(meta) = fs::symlink_metadata(&zip_path)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+                && let Ok(file) = fs::File::open(&zip_path)
+                && let Ok(mut archive) = zip::ZipArchive::new(file)
+                && let Ok(mut entry) = archive.by_name(&entry_name)
+            {
+                let mut bytes = Vec::new();
+                if std::io::Read::read_to_end(&mut entry, &mut bytes).is_ok() {
+                    let actual_sha = sha256_hex(&bytes);
+                    if actual_sha == sha_lower {
+                        write_atomic(&canonical_path, &bytes)?;
+                        return Ok(Some(PreservedSecRef {
+                            relative_path: format!("{PRESERVED_SEC_PREFIX}/{canonical_file_name}"),
+                            sha256: actual_sha,
+                            byte_len: bytes.len() as u64,
+                        }));
+                    }
+                }
+            }
+        }
     }
     Ok(None)
 }
@@ -987,6 +1022,35 @@ mod tests {
                 .strike_price_override,
             Some(Decimal::from(750))
         );
+
+        // Bulk companyfacts.zip-only SEC original is extracted into preserved/ and survives SecBulkArchives cleanup.
+        let bulk_bytes = br#"{"cik":"0000320193","source":"companyfacts.zip"}"#;
+        let bulk_sha = sha256_hex(bulk_bytes);
+        fs::create_dir_all(paths.lake_raw_sec_dir())?;
+        let bulk_zip_path = paths.lake_raw_sec_dir().join("companyfacts.zip");
+        {
+            let zip_file = fs::File::create(&bulk_zip_path)?;
+            let mut writer = zip::ZipWriter::new(zip_file);
+            writer.start_file(
+                "CIK0000320193.json",
+                zip::write::SimpleFileOptions::default(),
+            )?;
+            std::io::Write::write_all(&mut writer, bulk_bytes)?;
+            writer.finish()?;
+        }
+        let bulk_report = sample_report(
+            "AAPL",
+            "0000320193",
+            &bulk_sha,
+            "2025-09-27",
+            391_000_000_000,
+            230,
+        );
+        let bulk_snap = capture_evidence_snapshot(&paths, &bulk_report)?;
+        assert!(bulk_snap.raw_sec_preserved_ref.is_some());
+        clean_storage_category(&paths, None, StorageCategory::SecBulkArchives)?;
+        assert!(!bulk_zip_path.exists());
+        assert!(verify_evidence_snapshot(&paths, &bulk_snap.snapshot_id)?.preserved_sec_verified);
 
         let _ = fs::remove_dir_all(&paths.repo_root);
         Ok(())
