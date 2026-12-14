@@ -33,7 +33,7 @@ use zip::ZipArchive;
 
 mod parse;
 mod scoring;
-mod sec_staging;
+pub(crate) mod sec_staging;
 mod sic;
 
 #[cfg(test)]

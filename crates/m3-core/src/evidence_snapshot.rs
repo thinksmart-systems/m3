@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -588,6 +589,44 @@ pub fn list_evidence_snapshots(
     Ok(summaries)
 }
 
+/// Returns the set of filenames under `data/munger/lake/raw/sec/preserved/` currently pinned by
+/// immutable evidence snapshots so universe-sync pruning never deletes historical originals.
+pub fn referenced_preserved_sec_filenames(paths: &WorkspacePaths) -> Result<HashSet<String>> {
+    let dir = evidence_snapshots_dir(paths);
+    match fs::symlink_metadata(&dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(err) => return Err(err).with_context(|| format!("inspect {}", dir.display())),
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink() && meta.is_dir(),
+                "evidence snapshots path {} must be a directory",
+                dir.display()
+            );
+        }
+    }
+    let mut pinned = HashSet::new();
+    for entry in fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
+        let entry = entry.with_context(|| format!("iterate {}", dir.display()))?;
+        let path = entry.path();
+        let meta =
+            fs::symlink_metadata(&path).with_context(|| format!("inspect {}", path.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let snapshot: EvidenceSnapshot = read_json(&path)?;
+        if let Some(ref preserved) = snapshot.raw_sec_preserved_ref {
+            let clean_rel = validate_preserved_rel_path(&preserved.relative_path)?;
+            if let Some(name) = clean_rel.file_name().and_then(|n| n.to_str()) {
+                pinned.insert(name.to_owned());
+            }
+        }
+    }
+    Ok(pinned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -819,7 +858,20 @@ mod tests {
             Some(Decimal::from(254_000_000_000_i64))
         );
 
-        // 3. Clean all rebuildable caches + backup/restore -> v1 & v2 snapshots stay intact & verifiable.
+        // 3. Universe-sync pruning must NEVER delete preserved SEC originals pinned by snapshots,
+        // while still pruning unreferenced superseded files.
+        let unreferenced_sec = paths.lake_preserved_raw_sec_dir().join(
+            "CIK0000909832-0000000000000000000000000000000000000000000000000000000000000000.json",
+        );
+        write_atomic(&unreferenced_sec, b"{}")?;
+        crate::universe::sec_staging::prune_preserved_raw_issuer_bytes(
+            &paths,
+            &std::collections::HashMap::new(),
+        )?;
+        assert!(!unreferenced_sec.exists());
+        assert!(verify_evidence_snapshot(&paths, &snap_id_v1)?.preserved_sec_verified);
+
+        // 4. Clean all rebuildable caches + backup/restore -> v1 & v2 snapshots stay intact & verifiable.
         for category in [
             StorageCategory::SecBulkArchives,
             StorageCategory::SecFilingsCache,

@@ -1341,7 +1341,7 @@ pub(super) fn stage_preserved_raw_issuer_bytes(
     Ok(())
 }
 
-pub(super) fn prune_preserved_raw_issuer_bytes(
+pub(crate) fn prune_preserved_raw_issuer_bytes(
     paths: &WorkspacePaths,
     keep_preserved: &HashMap<String, Vec<Option<String>>>,
 ) -> Result<()> {
@@ -1349,6 +1349,8 @@ pub(super) fn prune_preserved_raw_issuer_bytes(
     if !preserved_dir.exists() {
         return Ok(());
     }
+    let snapshot_pinned = crate::evidence_snapshot::referenced_preserved_sec_filenames(paths)
+        .context("load evidence-snapshot pinned preserved SEC originals before pruning")?;
     for entry in fs::read_dir(&preserved_dir)
         .with_context(|| format!("read preserved SEC dir {}", preserved_dir.display()))?
     {
@@ -1360,6 +1362,9 @@ pub(super) fn prune_preserved_raw_issuer_bytes(
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        if snapshot_pinned.contains(name) {
+            continue;
+        }
         let Some(stem) = name
             .strip_prefix("CIK")
             .and_then(|s| s.strip_suffix(".json"))
