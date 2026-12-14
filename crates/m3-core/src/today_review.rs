@@ -124,6 +124,9 @@ pub struct TodayReviewLedger {
     pub schema_version: u32,
     #[serde(default)]
     pub resolutions: BTreeMap<String, ReviewResolutionRecord>,
+    /// Append-only audit trail of all recorded resolutions (negative/reject decisions never erased).
+    #[serde(default)]
+    pub resolution_history: Vec<ReviewResolutionRecord>,
 }
 
 impl Default for TodayReviewLedger {
@@ -131,6 +134,7 @@ impl Default for TodayReviewLedger {
         Self {
             schema_version: TODAY_REVIEWS_SCHEMA_VERSION,
             resolutions: BTreeMap::new(),
+            resolution_history: Vec::new(),
         }
     }
 }
@@ -334,16 +338,28 @@ pub fn resolve_today_review_item(
 
     with_today_reviews_lock(paths, || {
         let mut ledger = load_today_review_ledger(paths)?;
+        let trimmed_note = note.trim();
+        if let Some(existing) = ledger.resolutions.get(trimmed_key) {
+            if existing.resolution == resolution && existing.note == trimmed_note {
+                return Ok(existing.clone());
+            }
+            bail!(
+                "review item `{trimmed_key}` is already resolved as {:?} at {}; prior resolutions are immutable",
+                existing.resolution,
+                existing.resolved_at_ms
+            );
+        }
         let record = ReviewResolutionRecord {
             item_key: trimmed_key.to_owned(),
             ticker: parsed_ticker.as_str().to_owned(),
             resolution,
-            note: note.trim().to_owned(),
+            note: trimmed_note.to_owned(),
             resolved_at_ms: now_ms(),
         };
         ledger
             .resolutions
             .insert(trimmed_key.to_owned(), record.clone());
+        ledger.resolution_history.push(record.clone());
         let path = today_reviews_path(paths);
         write_json_atomic(&path, &ledger)?;
         Ok(record)
@@ -664,35 +680,76 @@ pub fn build_today_review_queue(
         });
 
         let Some(price) = price_opt else {
-            if let Some(exp) = latest.waiting_plan.expires_at_ms
-                && current_ms >= exp
-                && let Some(wp) = latest.waiting_plan.willing_price
-            {
-                let item_key =
-                    build_item_key("plan_due", ticker, "valuation_plan", "expired", jv, pv);
-                let resolution = ledger.resolutions.get(&item_key).cloned();
-                dedup_items
-                    .entry(item_key.clone())
-                    .or_insert(TodayReviewItem {
-                        item_key,
-                        category: ReviewCategory::PlanDueOrPriceReached,
-                        ticker: ticker.clone(),
-                        source_id: "valuation_plan".to_owned(),
-                        source_revision: "expired".to_owned(),
-                        judgment_version: jv,
-                        plan_version: pv,
-                        condition_outcome: ConditionCheckOutcome::Triggered,
-                        headline: format!(
-                            "{ticker} waiting plan (willing {}) expired; renew or revise",
-                            wp.normalize()
-                        ),
-                        prior_assumption: Some(latest.waiting_plan.waiting_reason.clone()),
-                        new_evidence: Some(format!("expired_at_ms={exp}")),
-                        price_vs_willing: None,
-                        plan_paused_for_review: has_open_operating_change
-                            || latest.waiting_plan.needs_review,
-                        resolution,
-                    });
+            if let Some(wp) = latest.waiting_plan.willing_price {
+                if let Some(exp) = latest.waiting_plan.expires_at_ms
+                    && current_ms >= exp
+                {
+                    let item_key =
+                        build_item_key("plan_due", ticker, "valuation_plan", "expired", jv, pv);
+                    let resolution = ledger.resolutions.get(&item_key).cloned();
+                    dedup_items
+                        .entry(item_key.clone())
+                        .or_insert(TodayReviewItem {
+                            item_key,
+                            category: ReviewCategory::PlanDueOrPriceReached,
+                            ticker: ticker.clone(),
+                            source_id: "valuation_plan".to_owned(),
+                            source_revision: "expired".to_owned(),
+                            judgment_version: jv,
+                            plan_version: pv,
+                            condition_outcome: ConditionCheckOutcome::Triggered,
+                            headline: format!(
+                                "{ticker} waiting plan (willing {}) expired; renew or revise",
+                                wp.normalize()
+                            ),
+                            prior_assumption: Some(latest.waiting_plan.waiting_reason.clone()),
+                            new_evidence: Some(format!("expired_at_ms={exp}")),
+                            price_vs_willing: None,
+                            plan_paused_for_review: has_open_operating_change
+                                || latest.waiting_plan.needs_review,
+                            resolution,
+                        });
+                } else {
+                    let gap_msg = format!(
+                        "price_quote:{ticker}: missing or stale quote; willing {} unchecked",
+                        wp.normalize()
+                    );
+                    missing_or_stale_sources.push(gap_msg.clone());
+                    let item_key = build_item_key(
+                        "price_gap",
+                        ticker,
+                        "market_prices",
+                        "missing_quote",
+                        jv,
+                        pv,
+                    );
+                    let resolution = ledger.resolutions.get(&item_key).cloned();
+                    dedup_items
+                        .entry(item_key.clone())
+                        .or_insert(TodayReviewItem {
+                            item_key,
+                            category: ReviewCategory::DataGapOrStale,
+                            ticker: ticker.clone(),
+                            source_id: "market_prices".to_owned(),
+                            source_revision: "missing_quote".to_owned(),
+                            judgment_version: jv,
+                            plan_version: pv,
+                            condition_outcome: ConditionCheckOutcome::NeedsVerification {
+                                missing_items: vec![gap_msg],
+                            },
+                            headline: format!(
+                                "{ticker} quote missing or stale (willing {} unchecked)",
+                                wp.normalize()
+                            ),
+                            prior_assumption: (!latest.waiting_plan.waiting_reason.is_empty())
+                                .then(|| latest.waiting_plan.waiting_reason.clone()),
+                            new_evidence: Some("quote absent or failed session check".to_owned()),
+                            price_vs_willing: None,
+                            plan_paused_for_review: has_open_operating_change
+                                || latest.waiting_plan.needs_review,
+                            resolution,
+                        });
+                }
             }
             continue;
         };
@@ -941,7 +998,8 @@ pub fn build_today_review_queue(
 }
 
 /// Builds a [`TodayReviewQueue`] directly from the persisted local workspace state
-/// (`watchlist.json`, `sync_status.json`, `workbench/understanding/`, `workbench/valuation_plans/`).
+/// (`watchlist.json`, `sync_status.json`, `m3.duckdb` L1 filing events,
+/// `workbench/understanding/`, `workbench/valuation_plans/`).
 pub fn build_today_review_from_workspace(
     paths: &WorkspacePaths,
     current_ms: u64,
@@ -951,22 +1009,123 @@ pub fn build_today_review_from_workspace(
     } else {
         current_ms
     };
+    let scoped_tickers = resolve_scoped_tickers(paths, &[]);
     let sync_status: Option<SyncStatusFile> = read_json(&paths.sync_status_path()).ok();
     let stale_7d_ms = 7 * 24 * 60 * 60 * 1000;
-    let source_coverage = vec![SourceCoverageStatus {
-        source_name: "workspace_sync".to_owned(),
-        checked_scope: "SEC EDGAR XBRL + daily prices".to_owned(),
-        last_success_ms: sync_status.as_ref().map(|s| s.synced_at_ms),
-        required: true,
-        stale_after_ms: Some(stale_7d_ms),
-        gap_reason: sync_status
-            .as_ref()
-            .and_then(|s| s.benchmark_error.clone())
-            .filter(|e| !e.trim().is_empty()),
-    }];
+
+    let mut sync_gaps: Vec<String> = Vec::new();
+    if let Some(ref st) = sync_status {
+        if let Some(ref err) = st.benchmark_error
+            && !err.trim().is_empty()
+        {
+            sync_gaps.push(format!("benchmark: {}", err.trim()));
+        }
+        let by_ticker: BTreeMap<String, &crate::model::SyncTickerStatus> = st
+            .tickers
+            .iter()
+            .map(|t| (t.ticker.trim().to_ascii_uppercase(), t))
+            .collect();
+        for ticker in &scoped_tickers {
+            match by_ticker.get(ticker) {
+                None => sync_gaps.push(format!("{ticker}: unchecked in sync_status")),
+                Some(entry) if !entry.financials_ok || !entry.price_ok || entry.error.is_some() => {
+                    let detail = entry
+                        .error
+                        .as_deref()
+                        .filter(|e| !e.trim().is_empty())
+                        .unwrap_or("financials_ok or price_ok false");
+                    sync_gaps.push(format!("{ticker}: {detail}"));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    let mut corpus_filings: Vec<ReviewFilingSignal> = Vec::new();
+    let filing_coverage = match crate::lake::LakeDb::open_read_only_if_exists(paths) {
+        Ok(Some(db)) => {
+            let mut latest_ev_ms: Option<u64> = None;
+            let mut query_err: Option<String> = None;
+            for ticker in &scoped_tickers {
+                match db.list_events(Some(ticker), None, false, 1_000) {
+                    Ok(events) => {
+                        for ev in events {
+                            latest_ev_ms = Some(
+                                latest_ev_ms
+                                    .map_or(ev.occurred_at_ms, |m| m.max(ev.occurred_at_ms)),
+                            );
+                            let et = ev.event_type.to_ascii_lowercase();
+                            if et.starts_with("sec_") || et.contains("filing") {
+                                let rev = ev
+                                    .filing_date
+                                    .clone()
+                                    .filter(|d| !d.trim().is_empty())
+                                    .unwrap_or_else(|| ev.occurred_at_ms.to_string());
+                                corpus_filings.push(ReviewFilingSignal {
+                                    ticker: ticker.clone(),
+                                    source_id: ev.event_id,
+                                    source_revision: rev,
+                                    headline: ev.title,
+                                    new_evidence: ev.summary,
+                                    prior_assumption: None,
+                                    undermines_assumption: true,
+                                    missing_fields: Vec::new(),
+                                    global_rank: None,
+                                    published_at_ms: ev.occurred_at_ms,
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        query_err = Some(format!("query events for {ticker}: {err}"));
+                        break;
+                    }
+                }
+            }
+            let summary_ts = db
+                .l1_summary()
+                .ok()
+                .and_then(|s| s.last_catchup_ms.or(s.last_sec_bootstrap_ms))
+                .or(latest_ev_ms);
+            SourceCoverageStatus {
+                source_name: "sec_filing_events".to_owned(),
+                checked_scope: "L1 SEC filing events for scoped tickers".to_owned(),
+                last_success_ms: summary_ts,
+                required: true,
+                stale_after_ms: Some(stale_7d_ms),
+                gap_reason: query_err.or_else(|| {
+                    summary_ts
+                        .is_none()
+                        .then(|| "L1 SEC filing event index has no synced events yet".to_owned())
+                }),
+            }
+        }
+        Ok(None) | Err(_) => SourceCoverageStatus {
+            source_name: "sec_filing_events".to_owned(),
+            checked_scope: "L1 SEC filing events for scoped tickers".to_owned(),
+            last_success_ms: None,
+            required: true,
+            stale_after_ms: Some(stale_7d_ms),
+            gap_reason: Some("L1 SEC filing event index not synced yet".to_owned()),
+        },
+    };
+
+    let source_coverage = vec![
+        SourceCoverageStatus {
+            source_name: "workspace_sync".to_owned(),
+            checked_scope: "SEC EDGAR XBRL + daily prices".to_owned(),
+            last_success_ms: sync_status.as_ref().map(|s| s.synced_at_ms),
+            required: true,
+            stale_after_ms: Some(stale_7d_ms),
+            gap_reason: (!sync_gaps.is_empty()).then(|| sync_gaps.join("; ")),
+        },
+        filing_coverage,
+    ];
 
     let input = TodayReviewInput {
         now_ms: ts,
+        scoped_tickers: scoped_tickers.into_iter().collect(),
+        corpus_filings,
         source_coverage,
         ..TodayReviewInput::default()
     };
@@ -993,256 +1152,5 @@ pub fn parse_resolution_action(action: &str, reason: &str) -> Result<ReviewResol
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::valuation_plan::OwnerWaitingPlan;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_ws(label: &str) -> WorkspacePaths {
-        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "m3-today-review-{label}-{}-{}-{seq}",
-            std::process::id(),
-            now_ms()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        let paths = WorkspacePaths::from_root(root);
-        let _ = fs::create_dir_all(&paths.workbench_dir);
-        paths
-    }
-
-    fn seed_qinghe_plan(paths: &WorkspacePaths) -> Result<ValuationPlanVersion> {
-        valuation_plan::save_valuation_plan(
-            paths,
-            &SaveValuationPlanRequest {
-                ticker: "QINGHE".to_owned(),
-                expected_version: 0,
-                scenarios: vec![ValuationScenarioInput {
-                    label: "conservative".to_owned(),
-                    per_share_owner_earnings: Some(Decimal::from(3)),
-                    multiple: Some(Decimal::from(15)),
-                    assumptions_source: "FY2025 10-K".to_owned(),
-                    maintenance_capex_note: Some("Assumed new CapEx is expansion".to_owned()),
-                }],
-                waiting_plan: OwnerWaitingPlan {
-                    willing_price: Some(Decimal::from(40)),
-                    alert_price: Some(Decimal::from(40)),
-                    waiting_reason: "Wait for 40".to_owned(),
-                    ..OwnerWaitingPlan::default()
-                },
-                formula_description: None,
-            },
-        )
-    }
-
-    #[test]
-    fn qinghe_operating_change_precedes_price_trigger_and_pauses_plan() -> Result<()> {
-        let paths = temp_ws("qinghe-order");
-        let _ = seed_qinghe_plan(&paths)?;
-
-        let mut prices = BTreeMap::new();
-        prices.insert("QINGHE".to_owned(), Decimal::from(39));
-
-        let now = 2_000_000_000_000u64;
-        let input = TodayReviewInput {
-            now_ms: now,
-            scoped_tickers: vec!["QINGHE".to_owned()],
-            corpus_filings: vec![ReviewFilingSignal {
-                ticker: "QINGHE".to_owned(),
-                source_id: "10-K-2026".to_owned(),
-                source_revision: "rev1".to_owned(),
-                headline: "Older store renovation CapEx sharply higher".to_owned(),
-                new_evidence: "Maintenance CapEx now consumes 40% of OCF".to_owned(),
-                prior_assumption: Some("Assumed new CapEx is mostly expansion".to_owned()),
-                undermines_assumption: true,
-                missing_fields: Vec::new(),
-                global_rank: Some(1),
-                published_at_ms: now - 1000,
-            }],
-            current_prices: prices,
-            source_coverage: vec![SourceCoverageStatus {
-                source_name: "sec_filings".to_owned(),
-                checked_scope: "watched tickers".to_owned(),
-                last_success_ms: Some(now - 500),
-                required: true,
-                stale_after_ms: Some(86_400_000),
-                gap_reason: None,
-            }],
-            ..TodayReviewInput::default()
-        };
-
-        let queue = build_today_review_queue(&paths, &input)?;
-        assert_eq!(queue.pending_items.len(), 2);
-        // OperatingChange MUST precede PlanDueOrPriceReached.
-        assert_eq!(
-            queue.pending_items[0].category,
-            ReviewCategory::OperatingChange
-        );
-        assert_eq!(
-            queue.pending_items[1].category,
-            ReviewCategory::PlanDueOrPriceReached
-        );
-        assert!(queue.pending_items[0].plan_paused_for_review);
-        assert!(queue.pending_items[1].plan_paused_for_review);
-
-        // Durable helper flags the valuation plan with needs_review = true without mutating v1.
-        let paused_ver = pause_valuation_plan_for_review(
-            &paths,
-            "QINGHE",
-            "Maintenance CapEx undermines conservative scenario",
-        )?
-        .context("expected paused plan version")?;
-        assert_eq!(paused_ver.version, 2);
-        assert!(paused_ver.waiting_plan.needs_review);
-        let trigger = valuation_plan::evaluate_plan_trigger(&paused_ver, Decimal::from(39), now)?;
-        assert!(matches!(trigger, WaitingTrigger::PausedNeedsReview { .. }));
-
-        let _ = fs::remove_dir_all(&paths.repo_root);
-        Ok(())
-    }
-
-    #[test]
-    fn scoped_query_surfaces_rank_201_filing_and_dedups_until_revision_or_version_bump()
-    -> Result<()> {
-        let paths = temp_ws("rank-201-dedup");
-        let _ = seed_qinghe_plan(&paths)?;
-        let now = 2_000_000_000_000u64;
-
-        // Build 250 global filings; the ONLY relevant QINGHE filing is at global index 200 (rank #201).
-        let mut filings = Vec::with_capacity(250);
-        for idx in 1..=250usize {
-            let is_target = idx == 201;
-            filings.push(ReviewFilingSignal {
-                ticker: if is_target {
-                    "QINGHE".to_owned()
-                } else {
-                    format!("OTH{idx}")
-                },
-                source_id: format!("8-K-{idx}"),
-                source_revision: "rev1".to_owned(),
-                headline: if is_target {
-                    "Sole relevant QINGHE filing at global rank #201".to_owned()
-                } else {
-                    format!("Unrelated filing #{idx}")
-                },
-                new_evidence: "Evidence body".to_owned(),
-                prior_assumption: Some("Prior assumption".to_owned()),
-                undermines_assumption: true,
-                missing_fields: Vec::new(),
-                global_rank: Some(idx),
-                published_at_ms: now - 1000,
-            });
-        }
-        // Duplicate the target filing to verify deduplication on repeated syncs.
-        let dup = filings[200].clone();
-        filings.push(dup);
-
-        let input = TodayReviewInput {
-            now_ms: now,
-            scoped_tickers: vec!["QINGHE".to_owned()],
-            corpus_filings: filings.clone(),
-            page_offset: 0,
-            page_limit: Some(20), // Small page limit AFTER scoping must still include rank #201!
-            source_coverage: vec![SourceCoverageStatus {
-                source_name: "sec_filings".to_owned(),
-                checked_scope: "QINGHE".to_owned(),
-                last_success_ms: Some(now - 100),
-                required: true,
-                stale_after_ms: Some(86_400_000),
-                gap_reason: None,
-            }],
-            ..TodayReviewInput::default()
-        };
-
-        let q1 = build_today_review_queue(&paths, &input)?;
-        assert_eq!(q1.pending_items.len(), 1);
-        assert_eq!(q1.pending_items[0].ticker, "QINGHE");
-        assert_eq!(q1.pending_items[0].source_id, "8-K-201");
-        let first_key = q1.pending_items[0].item_key.clone();
-
-        // Resolve the item -> persists across reload; re-syncing same revision stays resolved.
-        let _ = resolve_today_review_item(
-            &paths,
-            &first_key,
-            "QINGHE",
-            ReviewResolution::WaitNextFiling {
-                reason: "Wait for Q2 footnote breakdown".to_owned(),
-            },
-            "Checked footnote 12",
-        )?;
-        let q2 = build_today_review_queue(&paths, &input)?;
-        assert!(q2.pending_items.is_empty());
-        assert_eq!(q2.resolved_items.len(), 1);
-        assert!(matches!(
-            q2.quiet_state,
-            TodayQuietState::AllQuietVerified { .. }
-        ));
-
-        // Amended filing (source_revision changes to rev2) MUST produce a fresh pending item.
-        let mut amended_input = input.clone();
-        amended_input.corpus_filings[200].source_revision = "rev2".to_owned();
-        amended_input.corpus_filings.pop();
-        let q3 = build_today_review_queue(&paths, &amended_input)?;
-        assert_eq!(q3.pending_items.len(), 1);
-        assert_ne!(q3.pending_items[0].item_key, first_key);
-        assert_eq!(q3.pending_items[0].source_revision, "rev2");
-
-        // Bumping valuation plan version on original revision ALSO produces a fresh pending item.
-        let _ = pause_valuation_plan_for_review(&paths, "QINGHE", "Re-check after revision")?;
-        let q4 = build_today_review_queue(&paths, &input)?;
-        assert!(
-            q4.pending_items.iter().any(|i| i.source_id == "8-K-201"
-                && i.plan_version == 2
-                && i.item_key != first_key)
-        );
-
-        let _ = fs::remove_dir_all(&paths.repo_root);
-        Ok(())
-    }
-
-    #[test]
-    fn incomplete_or_stale_coverage_never_claims_all_quiet() -> Result<()> {
-        let paths = temp_ws("honest-quiet");
-        let now = 2_000_000_000_000u64;
-
-        let input = TodayReviewInput {
-            now_ms: now,
-            scoped_tickers: vec!["COST".to_owned()],
-            source_coverage: vec![
-                SourceCoverageStatus {
-                    source_name: "sec_filings".to_owned(),
-                    checked_scope: "COST".to_owned(),
-                    last_success_ms: Some(now - 1_000),
-                    required: true,
-                    stale_after_ms: Some(86_400_000),
-                    gap_reason: None,
-                },
-                SourceCoverageStatus {
-                    source_name: "market_prices".to_owned(),
-                    checked_scope: "COST".to_owned(),
-                    last_success_ms: None,
-                    required: true,
-                    stale_after_ms: Some(86_400_000),
-                    gap_reason: Some("Yahoo quote feed timed out".to_owned()),
-                },
-            ],
-            ..TodayReviewInput::default()
-        };
-
-        let queue = build_today_review_queue(&paths, &input)?;
-        match &queue.quiet_state {
-            TodayQuietState::CoverageIncomplete {
-                missing_or_stale_sources,
-            } => {
-                assert_eq!(missing_or_stale_sources.len(), 1);
-                assert!(missing_or_stale_sources[0].contains("market_prices"));
-            }
-            other => bail!("expected CoverageIncomplete, got {other:?}"),
-        }
-
-        let _ = fs::remove_dir_all(&paths.repo_root);
-        Ok(())
-    }
-}
+#[path = "today_review_tests.rs"]
+mod tests;
