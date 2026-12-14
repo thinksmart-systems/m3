@@ -1,10 +1,10 @@
 #![deny(unsafe_code)]
 
 mod backup_cmd;
+mod discovery_cmd;
 mod help;
 pub mod mcp;
 mod storage_cmd;
-
 pub(crate) use storage_cmd::{cmd_storage, cmd_storage_with_updater};
 
 use anyhow::{Context, Result, ensure};
@@ -113,7 +113,6 @@ fn maybe_handle_help(args: &[String], format: OutputFormat) -> Option<i32> {
 /// print the output to stdout, and return the process exit code (`0` or `1`).
 pub fn run_cli_args(args: &[String]) -> Result<i32> {
     let (format, forwarded) = extract_global_format(args);
-
     if forwarded == ["-V"] {
         println!("m3 {}", update::current_binary_version());
         return Ok(0);
@@ -125,17 +124,18 @@ pub fn run_cli_args(args: &[String]) -> Result<i32> {
     if let Some(help_code) = maybe_handle_help(&forwarded, format) {
         return Ok(help_code);
     }
-
     if forwarded.first().map(String::as_str) == Some("mcp") {
         return mcp::run_cli_mcp(&forwarded[1..]);
     }
-
+    if forwarded.first().map(String::as_str) == Some("discovery") {
+        let res = discovery_cmd::cmd_discovery_standalone(&forwarded[1..]);
+        return Ok(print_cli_result(res, format));
+    }
     if !forwarded.is_empty()
         && let Some(standalone) = run_standalone(&forwarded)
     {
         return Ok(print_cli_result(standalone, format));
     }
-
     let repo_root = store::resolve_repo_root()?;
     let paths = WorkspacePaths::from_root(repo_root);
     Ok(print_cli_result(run(&paths, &forwarded), format))
@@ -217,13 +217,13 @@ pub fn run(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value>
         "falsification" => cmd_falsification(paths, rest),
         "alan" => cmd_alan(paths, rest),
         "themes" => cmd_themes(paths, rest),
+        "discovery" => discovery_cmd::cmd_discovery(paths, rest),
         "storage" => cmd_storage(paths, rest),
         "backup" => backup_cmd::cmd_backup(paths, rest),
         "start" => cmd_start(paths),
         _ => anyhow::bail!("unknown command `{sub}`; run 'm3 --help' to see available commands"),
     }
 }
-
 fn valid_report_price(
     report: &m3_core::model::MungerReport,
     now_ms: u64,

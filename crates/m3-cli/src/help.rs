@@ -46,6 +46,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--anchor",
     "--prompt",
     "--target",
+    "--exclude",
+    "--offline",
 ];
 
 /// Returns true when the CLI flag at `flag_idx` consumes the immediately following token as a value.
@@ -87,6 +89,7 @@ COMMANDS:
     start             Launch the M3 desktop app (macOS)
 
   Lakehouse & Events:
+    discovery         First-run zero-LLM discovery feed for empty or active workspaces
     universe          Full-US DuckDB/Parquet lakehouse sync, screen, peers, similar
     events            Catch up and inspect L1 SEC filing / news event stream
     inbox             List and triage L1 Inbox signals
@@ -622,6 +625,27 @@ USAGE:
 
 EXAMPLES:
   m3 start
+"
+        }
+        "discovery" => {
+            "m3 discovery — Zero-LLM, read-only first-run business discovery (P1)
+
+USAGE:
+  m3 discovery [--limit <N>] [--query <TEXT>] [--demo] [--exclude <TICKER>]
+               [--scanning] [--offline <REASON>]
+
+OPTIONS:
+  --limit <N>           Maximum curated candidates to return (default: 5, max: 50)
+  --query <TEXT>        Filter full scanned library by ticker, name, or SIC industry
+  --demo                Render isolated read-only demo fixture without touching watchlist
+  --exclude <TICKER>    Hide a ticker in-memory without mutating personal watchlist
+  --scanning            Surface explicit `scanning` state while sync is in progress
+  --offline <REASON>    Surface explicit `offline` state when network is unavailable
+
+EXAMPLES:
+  m3 discovery
+  m3 discovery --limit 5 --query retail
+  m3 discovery --demo
 "
         }
         "help" => {
