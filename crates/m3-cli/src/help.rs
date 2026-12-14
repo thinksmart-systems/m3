@@ -1,5 +1,64 @@
 use m3_core::update;
 
+const VALUE_FLAGS: &[&str] = &[
+    "--ticker",
+    "--bucket",
+    "--circle",
+    "--name",
+    "--reason",
+    "--action",
+    "--note",
+    "--shares",
+    "--falsification",
+    "--min-roic",
+    "--max-sbc-ocf",
+    "--max-share-change-3y",
+    "--max-net-debt-to-oe",
+    "--min-years",
+    "--query",
+    "--sort",
+    "--limit",
+    "--prices-top",
+    "--max-ciks",
+    "--max-docs",
+    "--max-news-tickers",
+    "--type",
+    "--status",
+    "--kind",
+    "--focus",
+    "--trigger",
+    "--channel",
+    "--version",
+    "--app-dir",
+    "--bin-dir",
+    "--manifest-url",
+    "--workspace",
+    "--period",
+    "--verdict",
+    "--scope",
+    "--lang",
+    "--timeout",
+    "--profile",
+    "--tab",
+    "--industry",
+    "--mode",
+    "--pin",
+    "--anchor",
+    "--prompt",
+    "--target",
+];
+
+/// Returns true when the CLI flag at `flag_idx` consumes the immediately following token as a value.
+pub(crate) fn flag_takes_value(args: &[String], flag_idx: usize) -> bool {
+    let flag = args[flag_idx].as_str();
+    let is_universe_similar = args.first().map(String::as_str) == Some("universe")
+        && args.get(1).map(String::as_str) == Some("similar");
+    if flag == "--ticker" && is_universe_similar {
+        return false;
+    }
+    VALUE_FLAGS.contains(&flag)
+}
+
 /// Returns top-level CLI help text formatted for terminal readability.
 pub fn render_root_help() -> String {
     let ver = update::current_binary_version();
@@ -49,6 +108,7 @@ COMMANDS:
 
   System & Maintenance:
     storage           Inspect and clean local SEC/DuckDB/cache storage footprint
+    backup            Create, verify, and safely restore protected workspace backups
     doctor            Check binary, workspace, lakehouse, storage, and host tools
     workspace         Show or set persistent workbench root path
     update            Check or apply signed/verified macOS app & CLI updates
@@ -469,6 +529,30 @@ EXAMPLES:
   m3 storage audit
   m3 storage clean all --dry-run
   m3 storage clean sec_bulk_archives
+"
+        }
+        "backup" => {
+            "m3 backup — Create, verify, and safely restore protected workspace backups
+
+USAGE:
+  m3 backup create <DEST_DIR>
+  m3 backup verify <BACKUP_DIR>
+  m3 backup restore <BACKUP_DIR> --target <TARGET_DIR> [--replace]
+
+SUBCOMMANDS:
+  create              Snapshot protected workbench/ and preserved SEC snapshots with SHA-256 manifest
+  verify              Verify manifest schema, file sizes, SHA-256 digests, and reject tampering
+  restore             Restore a verified backup into a fresh copy (default) or replace in place
+
+OPTIONS (restore):
+  --target <DIR>      Destination workspace root directory (required)
+  --replace           Replace protected subtrees in an existing workspace (saves pre-restore snapshot)
+
+EXAMPLES:
+  m3 backup create ~/Desktop/m3-backup-2026-12-14
+  m3 backup verify ~/Desktop/m3-backup-2026-12-14
+  m3 backup restore ~/Desktop/m3-backup-2026-12-14 --target /tmp/m3-restored-copy
+  m3 backup restore ~/Desktop/m3-backup-2026-12-14 --target ~/Documents/m3-workbench --replace
 "
         }
         "doctor" => {

@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 
+mod backup_cmd;
 mod help;
 pub mod mcp;
 mod storage_cmd;
@@ -42,62 +43,6 @@ enum OutputFormat {
     Compact,
 }
 
-fn flag_takes_value(args: &[String], flag_idx: usize) -> bool {
-    let flag = args[flag_idx].as_str();
-    let is_universe_similar = args.first().map(String::as_str) == Some("universe")
-        && args.get(1).map(String::as_str) == Some("similar");
-    if flag == "--ticker" && is_universe_similar {
-        return false;
-    }
-    matches!(
-        flag,
-        "--ticker"
-            | "--bucket"
-            | "--circle"
-            | "--name"
-            | "--reason"
-            | "--action"
-            | "--note"
-            | "--shares"
-            | "--falsification"
-            | "--min-roic"
-            | "--max-sbc-ocf"
-            | "--max-share-change-3y"
-            | "--max-net-debt-to-oe"
-            | "--min-years"
-            | "--query"
-            | "--sort"
-            | "--limit"
-            | "--prices-top"
-            | "--max-ciks"
-            | "--max-docs"
-            | "--max-news-tickers"
-            | "--type"
-            | "--status"
-            | "--kind"
-            | "--focus"
-            | "--trigger"
-            | "--channel"
-            | "--version"
-            | "--app-dir"
-            | "--bin-dir"
-            | "--manifest-url"
-            | "--workspace"
-            | "--period"
-            | "--verdict"
-            | "--scope"
-            | "--lang"
-            | "--timeout"
-            | "--profile"
-            | "--tab"
-            | "--industry"
-            | "--mode"
-            | "--pin"
-            | "--anchor"
-            | "--prompt"
-    )
-}
-
 fn extract_global_format(args: &[String]) -> (OutputFormat, Vec<String>) {
     let mut format = OutputFormat::Auto;
     let mut cleaned = Vec::with_capacity(args.len());
@@ -120,7 +65,7 @@ fn extract_global_format(args: &[String]) -> (OutputFormat, Vec<String>) {
             }
             _ => {}
         }
-        if flag_takes_value(args, idx) {
+        if help::flag_takes_value(args, idx) {
             skip_next = true;
         }
         cleaned.push(arg.clone());
@@ -240,6 +185,10 @@ pub fn run_standalone(args: &[String]) -> Option<Result<serde_json::Value>> {
             "status" | "test" => Some(cmd_alan_standalone(rest)),
             _ => None,
         },
+        "backup" => match rest.first().map(String::as_str) {
+            Some("verify" | "restore") => Some(backup_cmd::cmd_backup_standalone(rest)),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -269,6 +218,7 @@ pub fn run(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value>
         "alan" => cmd_alan(paths, rest),
         "themes" => cmd_themes(paths, rest),
         "storage" => cmd_storage(paths, rest),
+        "backup" => backup_cmd::cmd_backup(paths, rest),
         "start" => cmd_start(paths),
         _ => anyhow::bail!("unknown command `{sub}`; run 'm3 --help' to see available commands"),
     }

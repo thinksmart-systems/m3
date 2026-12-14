@@ -12,6 +12,7 @@ pub mod alan_session;
 pub mod app_config;
 pub mod app_control;
 pub(crate) mod atomic_io;
+pub mod backup;
 pub mod budget;
 pub mod calculator;
 pub mod domain_types;
