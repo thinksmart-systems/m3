@@ -466,6 +466,33 @@ pub fn capture_evidence_snapshot(
     Ok(snapshot)
 }
 
+/// Captures an optional evidence snapshot for a decision journal entry, suppressing
+/// price-dependent valuation fields whenever quote-freshness or share-class guards rejected them.
+pub(crate) fn capture_journal_evidence_snapshot(
+    paths: &WorkspacePaths,
+    candidate: Option<(&MungerReport, bool, bool)>,
+) -> Result<Option<String>> {
+    let Some((report, price_valid, share_mismatch)) = candidate else {
+        return Ok(None);
+    };
+    let snap = if price_valid && !share_mismatch {
+        capture_evidence_snapshot(paths, report)?
+    } else {
+        let mut sanitized = report.clone();
+        if !price_valid {
+            sanitized.price = None;
+            sanitized.fy_valuation = None;
+            sanitized.ttm_valuation = None;
+        }
+        if share_mismatch {
+            sanitized.fy_valuation = None;
+            sanitized.ttm_valuation = None;
+        }
+        capture_evidence_snapshot(paths, &sanitized)?
+    };
+    Ok(Some(snap.snapshot_id))
+}
+
 /// Captures an evidence snapshot for `ticker` if a computed [`MungerReport`] is available.
 pub fn capture_evidence_snapshot_for_ticker(
     paths: &WorkspacePaths,
@@ -482,7 +509,22 @@ pub fn capture_evidence_snapshot_for_ticker(
     let Some(report) = report.filter(|r| r.ticker.eq_ignore_ascii_case(&upper)) else {
         return Ok(None);
     };
-    capture_evidence_snapshot(paths, &report).map(Some)
+    let now = now_ms();
+    let price_valid = report.price.as_ref().is_some_and(|snap| {
+        snap.symbol.eq_ignore_ascii_case(&upper)
+            && crate::market::validate_quote_session(snap, now).is_ok()
+    });
+    let share_mismatch = crate::calculator::is_share_basis_mismatched(&upper, false)
+        || report
+            .warnings
+            .iter()
+            .any(|w| w.code == "SHARE_BASIS_MISMATCH");
+    let Some(id) =
+        capture_journal_evidence_snapshot(paths, Some((&report, price_valid, share_mismatch)))?
+    else {
+        return Ok(None);
+    };
+    load_evidence_snapshot(paths, &id).map(Some)
 }
 
 /// Loads a persisted [`EvidenceSnapshot`] by ID without mutating disk state.
@@ -1062,6 +1104,16 @@ mod tests {
         clean_storage_category(&paths, None, StorageCategory::SecBulkArchives)?;
         assert!(!bulk_zip_path.exists());
         assert!(verify_evidence_snapshot(&paths, &bulk_snap.snapshot_id)?.preserved_sec_verified);
+
+        // Journal snapshot capture suppresses rejected quote/valuation fields when guards fail.
+        let guarded_id =
+            capture_journal_evidence_snapshot(&paths, Some((&bulk_report, false, true)))?
+                .context("expected guarded journal snapshot id")?;
+        let guarded_snap = load_evidence_snapshot(&paths, &guarded_id)?;
+        assert_eq!(guarded_snap.report_summary.price, None);
+        assert_eq!(guarded_snap.report_summary.strict_fcf_yield_pct, None);
+        assert_eq!(guarded_snap.report_summary.fy_valuation, None);
+        assert_eq!(guarded_snap.report_summary.ttm_valuation, None);
 
         let _ = fs::remove_dir_all(&paths.repo_root);
         Ok(())

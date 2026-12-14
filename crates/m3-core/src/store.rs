@@ -1864,29 +1864,23 @@ pub fn record_journal_entry(
         .iter()
         .any(|c| c.ticker.eq_ignore_ascii_case(&upper));
 
-    let (price, strict_yield, report_for_snapshot) = if in_watchlist {
+    let (price, report_for_snapshot) = if in_watchlist {
         let rep = load_or_recompute_ticker(paths, &upper)?;
-        let valid_price = rep.price.as_ref().filter(|snap| {
-            snap.symbol.eq_ignore_ascii_case(&upper)
-                && market::validate_quote_session(snap, now).is_ok()
-        });
+        let valid_price = rep
+            .price
+            .as_ref()
+            .filter(|snap| {
+                snap.symbol.eq_ignore_ascii_case(&upper)
+                    && market::validate_quote_session(snap, now).is_ok()
+            })
+            .map(|snap| snap.price);
         let share_mismatch = calculator::is_share_basis_mismatched(&upper, false)
             || rep
                 .warnings
                 .iter()
                 .any(|w| w.code == "SHARE_BASIS_MISMATCH");
-        let y = if valid_price.is_some()
-            && !share_mismatch
-            && rep.ticker.eq_ignore_ascii_case(&upper)
-        {
-            rep.ttm_valuation
-                .as_ref()
-                .or(rep.fy_valuation.as_ref())
-                .and_then(|v| v.strict_fcf_yield_mcap_pct)
-        } else {
-            None
-        };
-        (valid_price.map(|snap| snap.price), y, Some(rep))
+        let price_ok = valid_price.is_some() && rep.ticker.eq_ignore_ascii_case(&upper);
+        (valid_price, Some((rep, price_ok, share_mismatch)))
     } else {
         let price_snap = load_cached_price(paths, &upper).filter(|p| {
             p.symbol.eq_ignore_ascii_case(&upper) && market::validate_quote_session(p, now).is_ok()
@@ -1898,29 +1892,25 @@ pub fn record_journal_entry(
                     && r.ticker.eq_ignore_ascii_case(&upper)
                     && !r.warnings.iter().any(|w| w.code == "SHARE_BASIS_MISMATCH")
             });
-        let aligned_yield = (!calculator::is_share_basis_mismatched(&upper, false))
-            .then_some(report.as_ref())
-            .flatten()
-            .filter(|r| {
-                price_snap.is_some()
-                    && price_matches_observation(r.price.as_ref(), price_snap.as_ref())
-            })
-            .and_then(|r| {
-                r.ttm_valuation
-                    .as_ref()
-                    .or(r.fy_valuation.as_ref())
-                    .and_then(|v| v.strict_fcf_yield_mcap_pct)
-            });
-        (price_snap.as_ref().map(|p| p.price), aligned_yield, report)
+        let share_mismatch = calculator::is_share_basis_mismatched(&upper, false);
+        let price_ok = report.as_ref().is_some_and(|r| {
+            price_snap.is_some() && price_matches_observation(r.price.as_ref(), price_snap.as_ref())
+        });
+        (
+            price_snap.as_ref().map(|p| p.price),
+            report.map(|r| (r, price_ok, share_mismatch)),
+        )
     };
-    let evidence_snapshot_id = report_for_snapshot
+    let strict_yield = report_for_snapshot
         .as_ref()
-        .map(|rep| crate::evidence_snapshot::capture_evidence_snapshot(paths, rep))
-        .transpose()?
-        .map(|snap| snap.snapshot_id);
-
+        .filter(|(_, price_ok, share_mismatch)| *price_ok && !*share_mismatch)
+        .and_then(|(r, _, _)| r.ttm_valuation.as_ref().or(r.fy_valuation.as_ref()))
+        .and_then(|v| v.strict_fcf_yield_mcap_pct);
+    let evidence_snapshot_id = crate::evidence_snapshot::capture_journal_evidence_snapshot(
+        paths,
+        report_for_snapshot.as_ref().map(|(r, p, s)| (r, *p, *s)),
+    )?;
     let recorded_at = civil_today_iso();
-
     let entry = JournalEntry {
         id: format!("j-{}-{}", now_ms(), market::safe_symbol_filename(&upper)),
         recorded_at,

@@ -22,4 +22,4 @@ crates/m3-core/src/lake_l1.rs 2139
 crates/m3-core/src/latent.rs 1719
 crates/m3-core/src/proactive.rs 2377
 crates/m3-core/src/research.rs 2185
-crates/m3-core/src/store.rs 4231
+crates/m3-core/src/store.rs 4221
