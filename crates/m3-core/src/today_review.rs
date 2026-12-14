@@ -1044,18 +1044,27 @@ pub fn build_today_review_from_workspace(
     let mut corpus_filings: Vec<ReviewFilingSignal> = Vec::new();
     let filing_coverage = match crate::lake::LakeDb::open_read_only_if_exists(paths) {
         Ok(Some(db)) => {
-            let mut latest_ev_ms: Option<u64> = None;
             let mut query_err: Option<String> = None;
             for ticker in &scoped_tickers {
                 match db.list_events(Some(ticker), None, false, 1_000) {
                     Ok(events) => {
                         for ev in events {
-                            latest_ev_ms = Some(
-                                latest_ev_ms
-                                    .map_or(ev.occurred_at_ms, |m| m.max(ev.occurred_at_ms)),
-                            );
-                            let et = ev.event_type.to_ascii_lowercase();
-                            if et.starts_with("sec_") || et.contains("filing") {
+                            let et = ev.event_type.trim().to_ascii_lowercase();
+                            let is_sec_filing = ev.source.eq_ignore_ascii_case("sec_edgar")
+                                && matches!(
+                                    et.as_str(),
+                                    "10-k"
+                                        | "10-k/a"
+                                        | "10-q"
+                                        | "10-q/a"
+                                        | "8-k"
+                                        | "8-k/a"
+                                        | "20-f"
+                                        | "20-f/a"
+                                        | "6-k"
+                                        | "def 14a"
+                                );
+                            if is_sec_filing {
                                 let rev = ev
                                     .filing_date
                                     .clone()
@@ -1082,21 +1091,17 @@ pub fn build_today_review_from_workspace(
                     }
                 }
             }
-            let summary_ts = db
-                .l1_summary()
-                .ok()
-                .and_then(|s| s.last_catchup_ms.or(s.last_sec_bootstrap_ms))
-                .or(latest_ev_ms);
+            let sec_sync_ts = db.l1_summary().ok().and_then(|s| s.last_sec_bootstrap_ms);
             SourceCoverageStatus {
                 source_name: "sec_filing_events".to_owned(),
-                checked_scope: "L1 SEC filing events for scoped tickers".to_owned(),
-                last_success_ms: summary_ts,
+                checked_scope: "L1 SEC EDGAR filing events for scoped tickers".to_owned(),
+                last_success_ms: sec_sync_ts,
                 required: true,
                 stale_after_ms: Some(stale_7d_ms),
                 gap_reason: query_err.or_else(|| {
-                    summary_ts
+                    sec_sync_ts
                         .is_none()
-                        .then(|| "L1 SEC filing event index has no synced events yet".to_owned())
+                        .then(|| "L1 SEC EDGAR filing sync has not completed yet".to_owned())
                 }),
             }
         }

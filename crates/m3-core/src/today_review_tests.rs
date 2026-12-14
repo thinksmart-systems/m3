@@ -352,3 +352,48 @@ fn enforces_immutable_resolutions_missing_quote_gap_and_per_ticker_sync_coverage
     let _ = fs::remove_dir_all(&paths.repo_root);
     Ok(())
 }
+
+#[test]
+fn workspace_adapter_surfaces_sec_edgar_10k_events_and_requires_sec_watermark() -> Result<()> {
+    let paths = temp_ws("l1-sec-events");
+    let _ = seed_qinghe_plan(&paths)?;
+    let now = 2_000_000_000_000u64;
+
+    // Seed an L1 DuckDB with a real `sec_edgar` `10-K` filing event and NO `last_sec_bootstrap_ms`.
+    let db = crate::lake::LakeDb::open(&paths)?;
+    db.ensure_l1_schema(&paths)?;
+    db.upsert_events(&[crate::lake_l1::LakeEventRow {
+        event_id: "sec:0000123456:0000123456-26-000001".to_owned(),
+        source: "sec_edgar".to_owned(),
+        cik: Some("0000123456".to_owned()),
+        ticker: Some("QINGHE".to_owned()),
+        event_type: "10-K".to_owned(),
+        occurred_at_ms: now - 5_000,
+        filing_date: Some("2026-03-01".to_owned()),
+        title: "QINGHE FY2025 10-K".to_owned(),
+        summary: "Renovation CapEx increased sharply".to_owned(),
+        url: "https://www.sec.gov/Archives/edgar/data/123456/10k.htm".to_owned(),
+        metadata_json: "{}".to_owned(),
+        processed_mask: 0,
+    }])?;
+    drop(db);
+
+    let queue = build_today_review_from_workspace(&paths, now)?;
+    // The real `sec_edgar` `10-K` filing MUST surface as an OperatingChange.
+    assert!(queue.pending_items.iter().any(|i| {
+        i.category == ReviewCategory::OperatingChange
+            && i.ticker == "QINGHE"
+            && i.source_id == "sec:0000123456:0000123456-26-000001"
+    }));
+    // And without `last_sec_bootstrap_ms`, `sec_filing_events` coverage MUST remain incomplete.
+    let sec_cov = queue
+        .checked_sources
+        .iter()
+        .find(|s| s.source_name == "sec_filing_events")
+        .context("expected sec_filing_events coverage entry")?;
+    assert!(sec_cov.last_success_ms.is_none());
+    assert!(sec_cov.gap_reason.is_some());
+
+    let _ = fs::remove_dir_all(&paths.repo_root);
+    Ok(())
+}
