@@ -361,6 +361,7 @@ pub(crate) fn settle_research_run_unlocked(
 pub(crate) fn reconcile_terminal_run_unlocked(
     paths: &WorkspacePaths,
     row: &crate::lake_l2::ResearchRunRow,
+    usage_unknown: bool,
 ) -> Result<()> {
     if !row.status.is_terminal() {
         return Ok(());
@@ -382,7 +383,7 @@ pub(crate) fn reconcile_terminal_run_unlocked(
         row.input_tokens,
         row.output_tokens,
         row.cost_usd,
-        false,
+        usage_unknown,
         row.error.as_deref(),
     )?;
     Ok(())

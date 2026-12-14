@@ -5,7 +5,7 @@
 //! rebuildable `m3.duckdb` + `lake/parquet/` analytical cache, and transparently
 //! backfills any legacy rows stored inside `m3.duckdb`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -55,6 +55,8 @@ pub(crate) fn with_store_write_lock<T>(
 struct ResearchRunsFile {
     schema_version: u32,
     runs: BTreeMap<String, ResearchRunRow>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    usage_unknown_run_ids: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,24 +150,24 @@ fn normalize_usd_cost(value: Decimal) -> Decimal {
     value.round_dp(6).normalize()
 }
 
-fn load_research_runs_map(paths: &WorkspacePaths) -> Result<BTreeMap<String, ResearchRunRow>> {
+fn load_research_runs_file(paths: &WorkspacePaths) -> Result<ResearchRunsFile> {
     let path = research_runs_path(paths);
     if !path.exists() {
-        return Ok(BTreeMap::new());
+        return Ok(ResearchRunsFile {
+            schema_version: DURABLE_RESEARCH_SCHEMA_VERSION,
+            runs: BTreeMap::new(),
+            usage_unknown_run_ids: BTreeSet::new(),
+        });
     }
-    let file: ResearchRunsFile = store::read_json(&path)?;
-    Ok(file.runs)
+    store::read_json(&path)
 }
 
-fn save_research_runs_map(
-    paths: &WorkspacePaths,
-    runs: &BTreeMap<String, ResearchRunRow>,
-) -> Result<()> {
-    let file = ResearchRunsFile {
-        schema_version: DURABLE_RESEARCH_SCHEMA_VERSION,
-        runs: runs.clone(),
-    };
-    store::write_json_atomic(&research_runs_path(paths), &file)
+fn load_research_runs_map(paths: &WorkspacePaths) -> Result<BTreeMap<String, ResearchRunRow>> {
+    Ok(load_research_runs_file(paths)?.runs)
+}
+
+fn save_research_runs_file(paths: &WorkspacePaths, file: &ResearchRunsFile) -> Result<()> {
+    store::write_json_atomic(&research_runs_path(paths), file)
 }
 
 fn load_signal_triages_map(paths: &WorkspacePaths) -> Result<BTreeMap<String, SignalTriageRecord>> {
@@ -471,15 +473,15 @@ fn migrate_from_conn_unlocked(
     if table_row_count(conn, "research_runs")? > 0 {
         let legacy = crate::lake_l2::read_legacy_research_runs_from_conn(conn)?;
         if !legacy.is_empty() {
-            let mut map = load_research_runs_map(paths)?;
+            let mut file = load_research_runs_file(paths)?;
             for row in legacy {
-                if !map.contains_key(&row.run_id) {
-                    map.insert(row.run_id.clone(), row);
+                if !file.runs.contains_key(&row.run_id) {
+                    file.runs.insert(row.run_id.clone(), row);
                     summary.research_runs_migrated += 1;
                 }
             }
             if summary.research_runs_migrated > 0 {
-                save_research_runs_map(paths, &map)?;
+                save_research_runs_file(paths, &file)?;
             }
         }
     }
@@ -648,14 +650,19 @@ pub fn reserve_research_run(
         if let Some(conn) = legacy_conn {
             migrate_from_conn_unlocked(paths, conn)?;
         }
-        let mut map = load_research_runs_map(paths)?;
+        let mut file = load_research_runs_file(paths)?;
         let mut normalized = row.clone();
         normalized.ticker = normalized.ticker.trim().to_ascii_uppercase();
         normalized.cost_usd = normalized.cost_usd.normalize();
 
-        if let Some(existing) = map.get_mut(&normalized.run_id) {
+        if let Some(existing) = file.runs.get_mut(&normalized.run_id) {
             if existing.status.is_terminal() {
-                crate::usage_ledger::reconcile_terminal_run_unlocked(paths, existing)?;
+                let usage_unknown = file.usage_unknown_run_ids.contains(&existing.run_id);
+                crate::usage_ledger::reconcile_terminal_run_unlocked(
+                    paths,
+                    existing,
+                    usage_unknown,
+                )?;
                 return Ok(crate::usage_ledger::ReserveOutcome::AlreadySettled);
             }
             if normalized.status.is_terminal() {
@@ -679,7 +686,7 @@ pub fn reserve_research_run(
                     existing.cost_usd,
                     existing.error.clone(),
                 );
-                save_research_runs_map(paths, &map)?;
+                save_research_runs_file(paths, &file)?;
                 let _ = crate::usage_ledger::settle_research_run_unlocked(
                     paths,
                     &normalized.run_id,
@@ -715,7 +722,7 @@ pub fn reserve_research_run(
                     existing.cost_usd,
                     existing.error.clone(),
                 );
-                save_research_runs_map(paths, &map)?;
+                save_research_runs_file(paths, &file)?;
                 let _ = crate::usage_ledger::sync_research_run_insert_unlocked(
                     paths,
                     &normalized.run_id,
@@ -746,8 +753,8 @@ pub fn reserve_research_run(
             normalized.cost_usd,
             normalized.error.as_deref(),
         )?;
-        map.insert(normalized.run_id.clone(), normalized);
-        save_research_runs_map(paths, &map)?;
+        file.runs.insert(normalized.run_id.clone(), normalized);
+        save_research_runs_file(paths, &file)?;
         Ok(outcome)
     })
 }
@@ -788,12 +795,17 @@ pub fn finish_research_run_detailed(
         if let Some(conn) = legacy_conn {
             migrate_from_conn_unlocked(paths, conn)?;
         }
-        let mut map = load_research_runs_map(paths)?;
-        let Some(existing) = map.get_mut(run_id) else {
+        let mut file = load_research_runs_file(paths)?;
+        let Some(existing) = file.runs.get_mut(run_id) else {
             return Ok(crate::usage_ledger::SettleOutcome::NotFound);
         };
         if existing.status.is_terminal() {
-            crate::usage_ledger::reconcile_terminal_run_unlocked(paths, existing)?;
+            let persisted_unknown = file.usage_unknown_run_ids.contains(run_id);
+            crate::usage_ledger::reconcile_terminal_run_unlocked(
+                paths,
+                existing,
+                persisted_unknown,
+            )?;
             return Ok(crate::usage_ledger::SettleOutcome::DuplicateIgnored);
         }
         existing.status = status;
@@ -816,7 +828,12 @@ pub fn finish_research_run_detailed(
             existing.output_tokens,
             existing.cost_usd,
         );
-        save_research_runs_map(paths, &map)?;
+        if usage_unknown {
+            file.usage_unknown_run_ids.insert(run_id.to_owned());
+        } else {
+            file.usage_unknown_run_ids.remove(run_id);
+        }
+        save_research_runs_file(paths, &file)?;
 
         crate::usage_ledger::settle_research_run_unlocked(
             paths,
@@ -886,14 +903,15 @@ pub fn reclaim_stale_running_runs(
         if now_ms < stale_after_ms {
             return Ok(0);
         }
-        let mut map = load_research_runs_map(paths)?;
+        let mut file = load_research_runs_file(paths)?;
         let note = "Interrupted before completion (stale running run reclaimed).";
         let cutoff_ms = now_ms.saturating_sub(stale_after_ms);
         let mut updated = 0usize;
 
-        for row in map.values_mut() {
+        for row in file.runs.values_mut() {
             if row.status.is_terminal() {
-                crate::usage_ledger::reconcile_terminal_run_unlocked(paths, row)?;
+                let usage_unknown = file.usage_unknown_run_ids.contains(&row.run_id);
+                crate::usage_ledger::reconcile_terminal_run_unlocked(paths, row, usage_unknown)?;
                 continue;
             }
             if !row.status.is_active() {
@@ -922,7 +940,7 @@ pub fn reclaim_stale_running_runs(
         }
 
         if updated > 0 {
-            save_research_runs_map(paths, &map)?;
+            save_research_runs_file(paths, &file)?;
         }
         Ok(updated)
     })

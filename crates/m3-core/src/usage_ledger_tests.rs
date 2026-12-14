@@ -574,5 +574,56 @@ fn crash_between_two_file_settlement_repairs_ledger_and_zero_token_failure_flags
     );
     assert_eq!(db.count_briefing_summaries_today(now + 600).unwrap(), 1);
 
+    // 4. Split-brain settlement with partial consumption + usage_unknown=true preserves
+    //    UnknownPendingReconciliation when repaired via reclaim/retry.
+    let partial_unknown = sample_run(
+        "run-split-unknown",
+        "MSFT",
+        ResearchRunStatus::Running,
+        now + 700,
+    );
+    db.insert_research_run(&partial_unknown).unwrap();
+    assert_eq!(
+        db.finish_research_run_with_usage_unknown(
+            "run-split-unknown",
+            ResearchRunStatus::Completed,
+            4_000,
+            900,
+            Decimal::new(7, 2),
+            now + 5_000,
+            None,
+            None,
+            "[]",
+            "[]",
+            true,
+        )
+        .unwrap(),
+        SettleOutcome::Settled
+    );
+    // Simulate crash after research_runs.json saved but before usage_ledger.json updated.
+    let mut ledger_file: serde_json::Value = store::read_json(&usage_ledger_path(&paths)).unwrap();
+    ledger_file["entries"]["run-split-unknown"]["lifecycle"] = serde_json::json!("running");
+    ledger_file["entries"]["run-split-unknown"]["usage_status"] = serde_json::json!("reserved");
+    ledger_file["entries"]["run-split-unknown"]["input_tokens"] = serde_json::json!(0);
+    ledger_file["entries"]["run-split-unknown"]["output_tokens"] = serde_json::json!(0);
+    ledger_file["entries"]["run-split-unknown"]["cost_usd"] = serde_json::json!("0");
+    store::write_json_atomic(&usage_ledger_path(&paths), &ledger_file).unwrap();
+
+    assert_eq!(
+        db.reclaim_stale_running_runs(now + 60_000, 1_000).unwrap(),
+        0
+    );
+    let repaired_unknown = get_usage_entry(&paths, "run-split-unknown")
+        .unwrap()
+        .unwrap();
+    assert_eq!(repaired_unknown.lifecycle, UsageLifecycleState::Completed);
+    assert_eq!(
+        repaired_unknown.usage_status,
+        UsageStatus::UnknownPendingReconciliation
+    );
+    assert_eq!(repaired_unknown.input_tokens, 4_000);
+    assert_eq!(repaired_unknown.output_tokens, 900);
+    assert_eq!(repaired_unknown.cost_usd, Decimal::new(7, 2));
+
     let _ = fs::remove_dir_all(&paths.repo_root);
 }
