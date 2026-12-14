@@ -1049,29 +1049,44 @@ pub fn build_today_review_from_workspace(
         Ok(Some(db)) => {
             let mut query_err: Option<String> = None;
             'outer: for ticker in &scoped_tickers {
+                let plan_created_at_ms = valuation_plan::load_valuation_history(paths, ticker)?
+                    .and_then(|h| h.versions.last().map(|v| v.created_at_ms));
                 for form in SEC_FILING_FORMS {
                     match db.list_events(Some(ticker), Some(form), false, usize::MAX) {
                         Ok(events) => {
                             for ev in events {
-                                if ev.source.eq_ignore_ascii_case("sec_edgar") {
-                                    let rev = ev
-                                        .filing_date
-                                        .clone()
-                                        .filter(|d| !d.trim().is_empty())
-                                        .unwrap_or_else(|| ev.occurred_at_ms.to_string());
-                                    corpus_filings.push(ReviewFilingSignal {
-                                        ticker: ticker.clone(),
-                                        source_id: ev.event_id,
-                                        source_revision: rev,
-                                        headline: ev.title,
-                                        new_evidence: ev.summary,
-                                        prior_assumption: None,
-                                        undermines_assumption: true,
-                                        missing_fields: Vec::new(),
-                                        global_rank: None,
-                                        published_at_ms: ev.occurred_at_ms,
-                                    });
+                                if !ev.source.eq_ignore_ascii_case("sec_edgar") {
+                                    continue;
                                 }
+                                // Do not re-flag historical filings already predating the current plan.
+                                if let Some(plan_ts) = plan_created_at_ms
+                                    && ev.occurred_at_ms <= plan_ts
+                                {
+                                    continue;
+                                }
+                                let rev = ev
+                                    .filing_date
+                                    .clone()
+                                    .filter(|d| !d.trim().is_empty())
+                                    .unwrap_or_else(|| ev.occurred_at_ms.to_string());
+                                // Raw L1 filing metadata has not yet been compared against saved
+                                // premises; surface as NeedsVerification rather than an established
+                                // OperatingChange.
+                                corpus_filings.push(ReviewFilingSignal {
+                                    ticker: ticker.clone(),
+                                    source_id: ev.event_id,
+                                    source_revision: rev.clone(),
+                                    headline: ev.title,
+                                    new_evidence: ev.summary,
+                                    prior_assumption: None,
+                                    undermines_assumption: false,
+                                    missing_fields: vec![format!(
+                                        "Compare {} ({rev}) against saved understanding & valuation premises",
+                                        ev.event_type
+                                    )],
+                                    global_rank: None,
+                                    published_at_ms: ev.occurred_at_ms,
+                                });
                             }
                         }
                         Err(err) => {
@@ -1081,6 +1096,9 @@ pub fn build_today_review_from_workspace(
                     }
                 }
             }
+            // Global L1 watermarks (`WM_L1_BOOTSTRAP`/`WM_L1_CATCHUP`) track rotation attempts
+            // rather than guaranteed per-ticker SEC filing coverage, so keep coverage explicitly
+            // incomplete whenever scoped tickers exist instead of falsely claiming AllQuietVerified.
             let bootstrap_ts = db
                 .read_watermark(crate::events::WM_L1_BOOTSTRAP)
                 .ok()
@@ -1097,17 +1115,25 @@ pub fn build_today_review_from_workspace(
                 (None, Some(b)) => Some(b),
                 (None, None) => None,
             };
+            let gap_reason = query_err.or_else(|| {
+                if sec_sync_ts.is_none() {
+                    Some("L1 SEC EDGAR filing sync has not completed yet".to_owned())
+                } else if !scoped_tickers.is_empty() {
+                    Some(
+                        "per-ticker L1 SEC filing coverage is not individually verified for all scoped tickers"
+                            .to_owned(),
+                    )
+                } else {
+                    None
+                }
+            });
             SourceCoverageStatus {
                 source_name: "sec_filing_events".to_owned(),
                 checked_scope: "L1 SEC EDGAR filing events for scoped tickers".to_owned(),
                 last_success_ms: sec_sync_ts,
                 required: true,
                 stale_after_ms: Some(stale_7d_ms),
-                gap_reason: query_err.or_else(|| {
-                    sec_sync_ts
-                        .is_none()
-                        .then(|| "L1 SEC EDGAR filing sync has not completed yet".to_owned())
-                }),
+                gap_reason,
             }
         }
         Ok(None) | Err(_) => SourceCoverageStatus {

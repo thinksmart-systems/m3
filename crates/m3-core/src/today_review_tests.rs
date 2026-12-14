@@ -356,52 +356,78 @@ fn enforces_immutable_resolutions_missing_quote_gap_and_per_ticker_sync_coverage
 #[test]
 fn workspace_adapter_surfaces_sec_edgar_10k_events_and_requires_sec_watermark() -> Result<()> {
     let paths = temp_ws("l1-sec-events");
-    let _ = seed_qinghe_plan(&paths)?;
-    let now = 2_000_000_000_000u64;
+    let plan_v1 = seed_qinghe_plan(&paths)?;
+    let now = plan_v1.created_at_ms + 10_000;
 
-    // Seed an L1 DuckDB with a real `sec_edgar` `10-K` filing event and NO `last_sec_bootstrap_ms`.
+    // Seed an L1 DuckDB with:
+    // 1) a historical 10-K predating the saved plan (must NOT falsely trigger/pause), and
+    // 2) a newer 10-K published AFTER the saved plan (must surface as NeedsVerification).
     let db = crate::lake::LakeDb::open(&paths)?;
     db.ensure_l1_schema(&paths)?;
-    db.upsert_events(&[crate::lake_l1::LakeEventRow {
-        event_id: "sec:0000123456:0000123456-26-000001".to_owned(),
-        source: "sec_edgar".to_owned(),
-        cik: Some("0000123456".to_owned()),
-        ticker: Some("QINGHE".to_owned()),
-        event_type: "10-K".to_owned(),
-        occurred_at_ms: now - 5_000,
-        filing_date: Some("2026-03-01".to_owned()),
-        title: "QINGHE FY2025 10-K".to_owned(),
-        summary: "Renovation CapEx increased sharply".to_owned(),
-        url: "https://www.sec.gov/Archives/edgar/data/123456/10k.htm".to_owned(),
-        metadata_json: "{}".to_owned(),
-        processed_mask: 0,
-    }])?;
+    db.upsert_events(&[
+        crate::lake_l1::LakeEventRow {
+            event_id: "sec:0000123456:0000123456-25-000001".to_owned(),
+            source: "sec_edgar".to_owned(),
+            cik: Some("0000123456".to_owned()),
+            ticker: Some("QINGHE".to_owned()),
+            event_type: "10-K".to_owned(),
+            occurred_at_ms: plan_v1.created_at_ms.saturating_sub(5_000),
+            filing_date: Some("2025-03-01".to_owned()),
+            title: "QINGHE FY2024 10-K (historical)".to_owned(),
+            summary: "Prior year filing already incorporated into plan".to_owned(),
+            url: "https://www.sec.gov/Archives/edgar/data/123456/10k-2024.htm".to_owned(),
+            metadata_json: "{}".to_owned(),
+            processed_mask: 0,
+        },
+        crate::lake_l1::LakeEventRow {
+            event_id: "sec:0000123456:0000123456-26-000001".to_owned(),
+            source: "sec_edgar".to_owned(),
+            cik: Some("0000123456".to_owned()),
+            ticker: Some("QINGHE".to_owned()),
+            event_type: "10-K".to_owned(),
+            occurred_at_ms: plan_v1.created_at_ms + 5_000,
+            filing_date: Some("2026-03-01".to_owned()),
+            title: "QINGHE FY2025 10-K".to_owned(),
+            summary: "New annual report filed after plan creation".to_owned(),
+            url: "https://www.sec.gov/Archives/edgar/data/123456/10k-2025.htm".to_owned(),
+            metadata_json: "{}".to_owned(),
+            processed_mask: 0,
+        },
+    ])?;
     drop(db);
 
     let queue = build_today_review_from_workspace(&paths, now)?;
-    // The real `sec_edgar` `10-K` filing MUST surface as an OperatingChange.
-    assert!(queue.pending_items.iter().any(|i| {
-        i.category == ReviewCategory::OperatingChange
-            && i.ticker == "QINGHE"
-            && i.source_id == "sec:0000123456:0000123456-26-000001"
-    }));
-    // And without `WM_L1_BOOTSTRAP`/`WM_L1_CATCHUP`, `sec_filing_events` coverage MUST remain incomplete.
+    // Historical 10-K predating the plan MUST NOT be flagged.
+    assert!(
+        !queue
+            .pending_items
+            .iter()
+            .any(|i| i.source_id == "sec:0000123456:0000123456-25-000001")
+    );
+    // Newer 10-K MUST surface as NeedsVerification (not falsely auto-pausing without comparison).
+    let newer = queue
+        .pending_items
+        .iter()
+        .find(|i| i.source_id == "sec:0000123456:0000123456-26-000001")
+        .context("expected newer 10-K review item")?;
+    assert_eq!(newer.category, ReviewCategory::DataGapOrStale);
+    assert!(matches!(
+        newer.condition_outcome,
+        ConditionCheckOutcome::NeedsVerification { .. }
+    ));
+
+    // And without per-ticker SEC verification, `sec_filing_events` coverage MUST remain incomplete.
     let sec_cov = queue
         .checked_sources
         .iter()
         .find(|s| s.source_name == "sec_filing_events")
         .context("expected sec_filing_events coverage entry")?;
-    assert!(sec_cov.last_success_ms.is_none());
     assert!(sec_cov.gap_reason.is_some());
 
-    // And the valuation plan MUST be durably paused (`needs_review = true`) on disk so
-    // `valuation_plan::evaluate_plan_trigger` refuses to trigger even at price 39.
+    // Plan v1 remains untouched (not falsely paused by raw uncompared metadata).
     let plan = valuation_plan::load_valuation_history(&paths, "QINGHE")?
         .context("expected QINGHE valuation history")?;
-    let latest_plan = plan.versions.last().context("expected latest version")?;
-    assert!(latest_plan.waiting_plan.needs_review);
-    let trigger = valuation_plan::evaluate_plan_trigger(latest_plan, Decimal::from(39), now)?;
-    assert!(matches!(trigger, WaitingTrigger::PausedNeedsReview { .. }));
+    assert_eq!(plan.current_version, 1);
 
     let _ = fs::remove_dir_all(&paths.repo_root);
     Ok(())
