@@ -1,10 +1,10 @@
 #![deny(unsafe_code)]
 
 mod backup_cmd;
+mod discovery_cmd;
 mod help;
 pub mod mcp;
 mod storage_cmd;
-
 pub(crate) use storage_cmd::{cmd_storage, cmd_storage_with_updater};
 
 use anyhow::{Context, Result, ensure};
@@ -217,13 +217,13 @@ pub fn run(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value>
         "falsification" => cmd_falsification(paths, rest),
         "alan" => cmd_alan(paths, rest),
         "themes" => cmd_themes(paths, rest),
+        "discovery" => discovery_cmd::cmd_discovery(paths, rest),
         "storage" => cmd_storage(paths, rest),
         "backup" => backup_cmd::cmd_backup(paths, rest),
         "start" => cmd_start(paths),
         _ => anyhow::bail!("unknown command `{sub}`; run 'm3 --help' to see available commands"),
     }
 }
-
 fn valid_report_price(
     report: &m3_core::model::MungerReport,
     now_ms: u64,
