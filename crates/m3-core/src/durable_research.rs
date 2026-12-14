@@ -25,7 +25,10 @@ use crate::store::{self, WorkspacePaths};
 const DURABLE_RESEARCH_SCHEMA_VERSION: u32 = 1;
 static STORE_WRITE_MUTEX: Mutex<()> = Mutex::new(());
 
-fn with_store_write_lock<T>(paths: &WorkspacePaths, op: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn with_store_write_lock<T>(
+    paths: &WorkspacePaths,
+    op: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     let _in_proc_guard = STORE_WRITE_MUTEX
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -225,6 +228,36 @@ fn save_briefing_usage_map(
         entries: entries.clone(),
     };
     store::write_json_atomic(&briefing_usage_path(paths), &file)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_briefing_usage_entry_unlocked(
+    paths: &WorkspacePaths,
+    entry_id: &str,
+    briefing_id: &str,
+    period: BriefingPeriod,
+    period_key: &str,
+    recorded_at_ms: u64,
+    tokens_used: u64,
+    cost_usd: Decimal,
+) -> Result<()> {
+    let mut usage = load_briefing_usage_map(paths)?;
+    if usage.contains_key(entry_id) {
+        return Ok(());
+    }
+    usage.insert(
+        entry_id.to_owned(),
+        BriefingSummaryUsageEntry {
+            entry_id: entry_id.to_owned(),
+            briefing_id: briefing_id.to_owned(),
+            period,
+            period_key: period_key.to_owned(),
+            recorded_at_ms,
+            tokens_used,
+            cost_usd: normalize_usd_cost(cost_usd),
+        },
+    );
+    save_briefing_usage_map(paths, &usage)
 }
 
 fn load_inbox_triage_map(paths: &WorkspacePaths) -> Result<BTreeMap<String, SignalInboxRow>> {
@@ -603,12 +636,13 @@ fn merged_briefing_usage(
     Ok(usage)
 }
 
-/// Inserts or replaces a durable [`ResearchRunRow`] in `workbench/research_store/research_runs.json`.
-pub fn insert_research_run(
+/// Idempotently reserves or starts a [`ResearchRunRow`] keyed by `run_id`.
+/// Re-submitting an already-settled `run_id` is a no-op and never resets settled usage.
+pub fn reserve_research_run(
     paths: &WorkspacePaths,
     legacy_conn: Option<&Connection>,
     row: &ResearchRunRow,
-) -> Result<()> {
+) -> Result<crate::usage_ledger::ReserveOutcome> {
     with_store_write_lock(paths, || {
         if let Some(conn) = legacy_conn {
             migrate_from_conn_unlocked(paths, conn)?;
@@ -617,8 +651,113 @@ pub fn insert_research_run(
         let mut normalized = row.clone();
         normalized.ticker = normalized.ticker.trim().to_ascii_uppercase();
         normalized.cost_usd = normalized.cost_usd.normalize();
+
+        let outcome = crate::usage_ledger::sync_research_run_insert_unlocked(
+            paths,
+            &normalized.run_id,
+            &normalized.ticker,
+            &normalized.model,
+            normalized.status,
+            normalized.started_at_ms,
+            normalized.finished_at_ms,
+            normalized.input_tokens,
+            normalized.output_tokens,
+            normalized.cost_usd,
+            normalized.error.as_deref(),
+        )?;
+
+        if let Some(existing) = map.get(&normalized.run_id)
+            && existing.status.is_terminal()
+        {
+            return Ok(crate::usage_ledger::ReserveOutcome::AlreadySettled);
+        }
+        if let Some(existing) = map.get(&normalized.run_id)
+            && existing.status == ResearchRunStatus::Running
+            && normalized.status == ResearchRunStatus::Reserved
+        {
+            return Ok(crate::usage_ledger::ReserveOutcome::AlreadyActive);
+        }
         map.insert(normalized.run_id.clone(), normalized);
-        save_research_runs_map(paths, &map)
+        save_research_runs_map(paths, &map)?;
+        Ok(outcome)
+    })
+}
+
+/// Inserts a durable [`ResearchRunRow`] idempotently by `run_id` into `workbench/research_store/`.
+pub fn insert_research_run(
+    paths: &WorkspacePaths,
+    legacy_conn: Option<&Connection>,
+    row: &ResearchRunRow,
+) -> Result<()> {
+    let _ = reserve_research_run(paths, legacy_conn, row)?;
+    Ok(())
+}
+
+/// Idempotently settles an existing durable [`ResearchRunRow`], ignoring duplicate settlements
+/// for already-terminal runs and flagging missing telemetry in `usage_ledger.json`.
+#[allow(clippy::too_many_arguments)]
+pub fn finish_research_run_detailed(
+    paths: &WorkspacePaths,
+    legacy_conn: Option<&Connection>,
+    run_id: &str,
+    status: ResearchRunStatus,
+    input_tokens: u64,
+    output_tokens: u64,
+    cost_usd: Decimal,
+    finished_at_ms: u64,
+    error: Option<&str>,
+    memo_path: Option<&str>,
+    perspectives_json: &str,
+    citations_json: &str,
+    usage_unknown: bool,
+) -> Result<crate::usage_ledger::SettleOutcome> {
+    with_store_write_lock(paths, || {
+        if let Some(conn) = legacy_conn {
+            migrate_from_conn_unlocked(paths, conn)?;
+        }
+        let mut map = load_research_runs_map(paths)?;
+        let Some(existing) = map.get_mut(run_id) else {
+            return Ok(crate::usage_ledger::SettleOutcome::NotFound);
+        };
+        if existing.status.is_terminal() {
+            return Ok(crate::usage_ledger::SettleOutcome::DuplicateIgnored);
+        }
+        existing.status = status;
+        existing.input_tokens = existing.input_tokens.max(input_tokens);
+        existing.output_tokens = existing.output_tokens.max(output_tokens);
+        existing.cost_usd = existing.cost_usd.max(cost_usd.normalize()).normalize();
+        existing.finished_at_ms = Some(finished_at_ms);
+        existing.error = error.map(ToOwned::to_owned);
+        existing.memo_path = memo_path.map(ToOwned::to_owned);
+        existing.perspectives_json = perspectives_json.to_owned();
+        existing.citations_json = citations_json.to_owned();
+
+        let (ticker, model, started) = (
+            existing.ticker.clone(),
+            existing.model.clone(),
+            existing.started_at_ms,
+        );
+        let (final_in, final_out, final_cost) = (
+            existing.input_tokens,
+            existing.output_tokens,
+            existing.cost_usd,
+        );
+        save_research_runs_map(paths, &map)?;
+
+        crate::usage_ledger::settle_research_run_unlocked(
+            paths,
+            run_id,
+            &ticker,
+            &model,
+            status,
+            started,
+            finished_at_ms,
+            final_in,
+            final_out,
+            final_cost,
+            usage_unknown,
+            error,
+        )
     })
 }
 
@@ -638,29 +777,28 @@ pub fn finish_research_run(
     perspectives_json: &str,
     citations_json: &str,
 ) -> Result<bool> {
-    with_store_write_lock(paths, || {
-        if let Some(conn) = legacy_conn {
-            migrate_from_conn_unlocked(paths, conn)?;
-        }
-        let mut map = load_research_runs_map(paths)?;
-        let Some(existing) = map.get_mut(run_id) else {
-            return Ok(false);
-        };
-        existing.status = status;
-        existing.input_tokens = input_tokens;
-        existing.output_tokens = output_tokens;
-        existing.cost_usd = cost_usd.normalize();
-        existing.finished_at_ms = Some(finished_at_ms);
-        existing.error = error.map(ToOwned::to_owned);
-        existing.memo_path = memo_path.map(ToOwned::to_owned);
-        existing.perspectives_json = perspectives_json.to_owned();
-        existing.citations_json = citations_json.to_owned();
-        save_research_runs_map(paths, &map)?;
-        Ok(true)
-    })
+    Ok(matches!(
+        finish_research_run_detailed(
+            paths,
+            legacy_conn,
+            run_id,
+            status,
+            input_tokens,
+            output_tokens,
+            cost_usd,
+            finished_at_ms,
+            error,
+            memo_path,
+            perspectives_json,
+            citations_json,
+            false,
+        )?,
+        crate::usage_ledger::SettleOutcome::Settled
+    ))
 }
 
-/// Marks stale `running` rows in the durable store as `failed`.
+/// Marks stale `reserved`/`running` rows in the durable store as `failed`, preserving any
+/// already-recorded usage and flagging zero-telemetry mid-flight crashes for reconciliation.
 pub fn reclaim_stale_running_runs(
     paths: &WorkspacePaths,
     legacy_conn: Option<&Connection>,
@@ -680,7 +818,7 @@ pub fn reclaim_stale_running_runs(
         let mut updated = 0usize;
 
         for row in map.values_mut() {
-            if row.status != ResearchRunStatus::Running {
+            if !row.status.is_active() {
                 continue;
             }
             if stale_after_ms == 0 || row.started_at_ms <= cutoff_ms {
@@ -689,6 +827,18 @@ pub fn reclaim_stale_running_runs(
                 if row.error.as_deref().map(str::trim).unwrap_or("").is_empty() {
                     row.error = Some(note.to_owned());
                 }
+                crate::usage_ledger::mark_reclaimed_research_run_unlocked(
+                    paths,
+                    &row.run_id,
+                    &row.ticker,
+                    &row.model,
+                    row.started_at_ms,
+                    now_ms,
+                    row.input_tokens,
+                    row.output_tokens,
+                    row.cost_usd,
+                    row.error.as_deref().unwrap_or(note),
+                )?;
                 updated += 1;
             }
         }
@@ -761,7 +911,7 @@ pub fn monthly_budget_usage(
                 ResearchRunStatus::Completed => usage.completed_runs += 1,
                 ResearchRunStatus::BlockedBudget => usage.blocked_runs += 1,
                 ResearchRunStatus::Failed => usage.failed_runs += 1,
-                ResearchRunStatus::Running => {}
+                ResearchRunStatus::Reserved | ResearchRunStatus::Running => {}
             }
             usage.total_input_tokens = usage.total_input_tokens.saturating_add(row.input_tokens);
             usage.total_output_tokens = usage.total_output_tokens.saturating_add(row.output_tokens);
@@ -794,6 +944,7 @@ pub fn upsert_signal_triage(
         let mut normalized = record.clone();
         normalized.ticker = normalized.ticker.trim().to_ascii_uppercase();
         normalized.cost_usd = normalize_usd_cost(normalized.cost_usd);
+        let _ = crate::usage_ledger::sync_signal_triage_unlocked(paths, &normalized)?;
         map.insert(normalized.signal_id.clone(), normalized);
         save_signal_triages_map(paths, &map)
     })
@@ -879,10 +1030,16 @@ pub fn upsert_circle_briefing(
         normalized.summary_cost_usd = normalize_usd_cost(normalized.summary_cost_usd);
         if let Some(entry) = usage_entry_from_briefing(&normalized) {
             let mut usage = load_briefing_usage_map(paths)?;
-            if usage.get(&entry.entry_id) != Some(&entry) || !briefing_usage_path(paths).exists() {
-                usage.insert(entry.entry_id.clone(), entry);
+            if !usage.contains_key(&entry.entry_id) || !briefing_usage_path(paths).exists() {
+                usage.insert(entry.entry_id.clone(), entry.clone());
                 save_briefing_usage_map(paths, &usage)?;
             }
+            let _ = crate::usage_ledger::sync_briefing_summary_unlocked(
+                paths,
+                &entry.entry_id,
+                &normalized,
+                false,
+            )?;
         }
         map.insert(normalized.briefing_id.clone(), normalized);
         save_circle_briefings_map(paths, &map)
@@ -1076,224 +1233,9 @@ pub fn list_triaged_inbox_filtered(
     (summary, rows)
 }
 
-/// Builds Alan's read-only `/mnt/m3/briefings/latest.json` and `/mnt/m3/events/recent.json`
-/// payloads, falling back to protected `workbench/research_store/` when `m3.duckdb` is absent.
-pub fn load_alan_mount_briefing_and_events(
-    paths: &WorkspacePaths,
-    cap: usize,
-) -> (serde_json::Value, serde_json::Value) {
-    use serde_json::{Value, json};
-
-    let format_briefing = |res: Result<Option<CircleBriefing>>| match res {
-        Ok(Some(b)) => json!({ "available": true, "briefing": b }),
-        Ok(None) => json!({
-            "available": false,
-            "briefing": Value::Null,
-            "note": "No persisted circle briefing found yet.",
-        }),
-        Err(err) => json!({
-            "available": false,
-            "briefing": Value::Null,
-            "note": format!("Failed to read latest briefing: {err}"),
-        }),
-    };
-
-    match LakeDb::open_read_only_if_exists(paths) {
-        Ok(Some(db)) => {
-            let briefing_json = format_briefing(db.latest_circle_briefing(None));
-            let signals = db.list_inbox_signals(None, None, cap).unwrap_or_default();
-            let triages = db.list_signal_triages(None, None, cap).unwrap_or_default();
-            let events_json = json!({
-                "available": true,
-                "cap": cap,
-                "count": signals.len(),
-                "signals": signals,
-                "triage_count": triages.len(),
-                "triages": triages,
-            });
-            (briefing_json, events_json)
-        }
-        Ok(None) => {
-            let briefing_json = format_briefing(latest_circle_briefing(paths, None, None));
-            let signals = list_triaged_inbox_signals(paths, cap);
-            let triages = list_signal_triages(paths, None, None, None, cap).unwrap_or_default();
-            let events_json = json!({
-                "available": !signals.is_empty() || !triages.is_empty(),
-                "cap": cap,
-                "count": signals.len(),
-                "signals": signals,
-                "triage_count": triages.len(),
-                "triages": triages,
-            });
-            (briefing_json, events_json)
-        }
-        Err(err) => (
-            json!({
-                "available": false,
-                "briefing": Value::Null,
-                "note": format!("Lake database unavailable: {err}"),
-            }),
-            json!({
-                "available": false,
-                "cap": cap,
-                "count": 0,
-                "signals": [],
-                "triage_count": 0,
-                "triages": [],
-                "note": format!("Lake database unavailable: {err}"),
-            }),
-        ),
-    }
-}
-
-/// Loads briefing context and recent signal/triage counts for Alan's briefing preamble,
-/// falling back to protected `workbench/research_store/` when `m3.duckdb` is absent.
-pub fn load_alan_briefing_context(
-    paths: &WorkspacePaths,
-    target_id: &str,
-    cap: usize,
-) -> (Option<CircleBriefing>, usize, usize) {
-    if let Ok(Some(db)) = LakeDb::open_read_only_if_exists(paths) {
-        let briefing_opt = if target_id.eq_ignore_ascii_case("latest") {
-            db.latest_circle_briefing(None).ok().flatten()
-        } else {
-            db.list_circle_briefings(None, 25).ok().and_then(|list| {
-                list.into_iter()
-                    .find(|b| b.briefing_id == target_id || b.period_key == target_id)
-            })
-        };
-        let signals_count = db
-            .list_inbox_signals(None, None, cap)
-            .map(|v| v.len())
-            .unwrap_or(0);
-        let triages_count = db
-            .list_signal_triages(None, None, cap)
-            .map(|v| v.len())
-            .unwrap_or(0);
-        return (briefing_opt, signals_count, triages_count);
-    }
-
-    let briefing_opt = if target_id.eq_ignore_ascii_case("latest") {
-        latest_circle_briefing(paths, None, None).ok().flatten()
-    } else {
-        list_circle_briefings(paths, None, None, 25)
-            .ok()
-            .and_then(|list| {
-                list.into_iter()
-                    .find(|b| b.briefing_id == target_id || b.period_key == target_id)
-            })
-    };
-    let signals_count = list_triaged_inbox_signals(paths, cap).len();
-    let triages_count = list_signal_triages(paths, None, None, None, cap)
-        .map(|v| v.len())
-        .unwrap_or(0);
-    (briefing_opt, signals_count, triages_count)
-}
-
-/// Loads durable research runs and budget status when `m3.duckdb` does not exist,
-/// opportunistically reclaiming stale `running` entries.
-pub fn load_research_status_standalone(
-    paths: &WorkspacePaths,
-    ticker: Option<&str>,
-    limit: usize,
-    stale_after_ms: u64,
-) -> Result<(
-    Vec<ResearchRunRow>,
-    crate::lake_l2::BudgetStatusReport,
-    usize,
-)> {
-    let reclaimed =
-        reclaim_stale_running_runs(paths, None, store::now_ms(), stale_after_ms).unwrap_or(0);
-    let runs = list_research_runs(paths, None, ticker, limit)?;
-    let budget = crate::lake_l2::fallback_budget_status_report(paths)?;
-    Ok((runs, budget, reclaimed))
-}
-
-/// Lists durable triages and counts today's non-dry-run evaluations without DuckDB.
-pub fn list_triages_and_today_count_standalone(
-    paths: &WorkspacePaths,
-    ticker: Option<&str>,
-    verdict: Option<TriageVerdict>,
-    limit: usize,
-    now_ms: u64,
-) -> Result<(Vec<SignalTriageRecord>, usize)> {
-    let triages = list_signal_triages(paths, None, ticker, verdict, limit)?;
-    let today = count_triages_since(paths, None, proactive::utc_day_start_ms(now_ms))?;
-    Ok((triages, today))
-}
-
-/// Workspace-level research status loader that works with or without `m3.duckdb`.
-pub fn load_research_status_for_workspace(
-    paths: &WorkspacePaths,
-    ticker: Option<&str>,
-    limit: usize,
-    stale_after_ms: u64,
-) -> Result<(
-    Vec<ResearchRunRow>,
-    crate::lake_l2::BudgetStatusReport,
-    usize,
-)> {
-    if paths.lake_db_path().exists() {
-        match LakeDb::open(paths) {
-            Ok(db) => {
-                let reclaimed = db
-                    .reclaim_stale_running_runs(store::now_ms(), stale_after_ms)
-                    .unwrap_or(0);
-                let runs = db.list_research_runs(ticker, limit)?;
-                let budget = db.budget_status_report(paths)?;
-                return Ok((runs, budget, reclaimed));
-            }
-            Err(_) => {
-                if let Some(db) = LakeDb::open_read_only_if_exists(paths)? {
-                    let runs = db.list_research_runs(ticker, limit)?;
-                    let budget = db.budget_status_report(paths)?;
-                    return Ok((runs, budget, 0));
-                }
-            }
-        }
-    }
-    load_research_status_standalone(paths, ticker, limit, stale_after_ms)
-}
-
-/// Workspace-level latest briefing lookup (merges legacy DuckDB rows if present).
-pub fn latest_circle_briefing_for_workspace(
-    paths: &WorkspacePaths,
-    period: Option<BriefingPeriod>,
-) -> Result<Option<CircleBriefing>> {
-    match LakeDb::open_read_only_if_exists(paths)? {
-        Some(db) => db.latest_circle_briefing(period),
-        None => latest_circle_briefing(paths, None, period),
-    }
-}
-
-/// Workspace-level briefing list (merges legacy DuckDB rows if present).
-pub fn list_circle_briefings_for_workspace(
-    paths: &WorkspacePaths,
-    period: Option<BriefingPeriod>,
-    limit: usize,
-) -> Result<Vec<CircleBriefing>> {
-    match LakeDb::open_read_only_if_exists(paths)? {
-        Some(db) => db.list_circle_briefings(period, limit),
-        None => list_circle_briefings(paths, None, period, limit),
-    }
-}
-
-/// Workspace-level triage list and daily count (merges legacy DuckDB rows if present).
-pub fn list_triages_for_workspace(
-    paths: &WorkspacePaths,
-    ticker: Option<&str>,
-    verdict: Option<TriageVerdict>,
-    limit: usize,
-    now_ms: u64,
-) -> Result<(Vec<SignalTriageRecord>, usize)> {
-    match LakeDb::open_read_only_if_exists(paths)? {
-        Some(db) => Ok((
-            db.list_signal_triages(ticker, verdict, limit)?,
-            db.count_triages_today(now_ms)?,
-        )),
-        None => list_triages_and_today_count_standalone(paths, ticker, verdict, limit, now_ms),
-    }
-}
+#[path = "durable_research_readers.rs"]
+mod readers;
+pub use readers::*;
 
 impl LakeDb {
     /// Inserts or replaces an L1.5 Circle Filing Watchdog triage record.

@@ -18,6 +18,7 @@ use crate::store::{self, WorkspacePaths};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResearchRunStatus {
+    Reserved,
     Running,
     Completed,
     BlockedBudget,
@@ -30,11 +31,20 @@ pub const DEFAULT_STALE_RESEARCH_RUN_MS: u64 = 15 * 60 * 1000;
 impl ResearchRunStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::Reserved => "reserved",
             Self::Running => "running",
             Self::Completed => "completed",
             Self::BlockedBudget => "blocked_budget",
             Self::Failed => "failed",
         }
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::BlockedBudget | Self::Failed)
+    }
+
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Reserved | Self::Running)
     }
 }
 
@@ -49,12 +59,13 @@ impl FromStr for ResearchRunStatus {
 
     fn from_str(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "reserved" => Ok(Self::Reserved),
             "running" => Ok(Self::Running),
             "completed" => Ok(Self::Completed),
             "blocked_budget" => Ok(Self::BlockedBudget),
             "failed" => Ok(Self::Failed),
             other => anyhow::bail!(
-                "unknown research run status '{other}'; expected running|completed|blocked_budget|failed"
+                "unknown research run status '{other}'; expected reserved|running|completed|blocked_budget|failed"
             ),
         }
     }
@@ -147,9 +158,50 @@ impl LakeDb {
         Ok(count > 0)
     }
 
+    /// Idempotently reserves/records a `research_runs` row keyed by `run_id` in protected storage.
+    pub fn reserve_research_run(
+        &self,
+        row: &ResearchRunRow,
+    ) -> Result<crate::usage_ledger::ReserveOutcome> {
+        durable_research::reserve_research_run(&self.paths, Some(&self.conn), row)
+    }
+
     /// Inserts a new `research_runs` audit row into protected `workbench/research_store/`.
     pub fn insert_research_run(&self, row: &ResearchRunRow) -> Result<()> {
         durable_research::insert_research_run(&self.paths, Some(&self.conn), row)
+    }
+
+    /// Idempotently settles a `research_runs` row with explicit `usage_unknown` reconciliation flag.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_research_run_with_usage_unknown(
+        &self,
+        run_id: &str,
+        status: ResearchRunStatus,
+        input_tokens: u64,
+        output_tokens: u64,
+        cost_usd: Decimal,
+        finished_at_ms: u64,
+        error: Option<&str>,
+        memo_path: Option<&str>,
+        perspectives_json: &str,
+        citations_json: &str,
+        usage_unknown: bool,
+    ) -> Result<crate::usage_ledger::SettleOutcome> {
+        durable_research::finish_research_run_detailed(
+            &self.paths,
+            Some(&self.conn),
+            run_id,
+            status,
+            input_tokens,
+            output_tokens,
+            cost_usd,
+            finished_at_ms,
+            error,
+            memo_path,
+            perspectives_json,
+            citations_json,
+            usage_unknown,
+        )
     }
 
     /// Updates a `research_runs` row with final execution metrics and outcome.
