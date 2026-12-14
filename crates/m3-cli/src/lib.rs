@@ -1,14 +1,12 @@
 #![deny(unsafe_code)]
-
 mod backup_cmd;
 mod discovery_cmd;
 mod evidence_cmd;
 mod help;
 pub mod mcp;
 mod storage_cmd;
+mod understanding_cmd;
 mod valuation_plan_cmd;
-pub(crate) use storage_cmd::{cmd_storage, cmd_storage_with_updater};
-
 use anyhow::{Context, Result, ensure};
 use m3_core::{
     UiLang, alan_connection,
@@ -37,6 +35,7 @@ use std::{
     str::FromStr,
     time::{Duration, Instant},
 };
+pub(crate) use storage_cmd::{cmd_storage, cmd_storage_with_updater};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputFormat {
@@ -223,6 +222,7 @@ pub fn run(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value>
         "storage" => cmd_storage(paths, rest),
         "backup" => backup_cmd::cmd_backup(paths, rest),
         "evidence" => evidence_cmd::cmd_evidence(paths, rest),
+        "understanding" => understanding_cmd::cmd_understanding(paths, rest),
         "valuation" => valuation_plan_cmd::cmd_valuation(paths, rest),
         "start" => cmd_start(paths),
         _ => anyhow::bail!("unknown command `{sub}`; run 'm3 --help' to see available commands"),

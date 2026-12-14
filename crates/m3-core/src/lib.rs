@@ -40,6 +40,7 @@ pub mod research;
 pub mod starter;
 pub mod storage;
 pub mod store;
+pub mod understanding;
 pub mod universe;
 pub mod update;
 pub mod usage_ledger;
