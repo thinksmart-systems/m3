@@ -1560,7 +1560,7 @@ impl AppStore {
     /// Safely cleans a rebuildable local storage bucket and updates Settings telemetry.
     pub fn clean_storage_category(self, category: StorageCategory) {
         let l = self.lang.get_untracked();
-        if category == StorageCategory::PersonalWorkbench {
+        if !category.is_cleanable() {
             return;
         }
         if self.sync_running.get_untracked()

@@ -1845,22 +1845,18 @@ fn settings_storage_signals_scan_and_protect_workbench() {
     run_with_reactive_runtime(
         move || AppStore::new(paths),
         |store| {
-            let ws = store.paths.get_untracked();
-            let rep = m3_core::storage::scan_workspace_storage(&ws, None);
-            store.storage_report.set(Some(rep.clone()));
-
-            let fetched = store
-                .storage_report
-                .get_untracked()
-                .expect("storage report");
-            assert_eq!(fetched.categories.len(), 5);
-            let wb = fetched
+            use m3_core::storage::StorageCategory::{DuckDbLakehouse, PersonalWorkbench};
+            let rep = m3_core::storage::scan_workspace_storage(&store.paths.get_untracked(), None);
+            store.storage_report.set(Some(rep));
+            let r = store.storage_report.get_untracked().expect("report");
+            assert_eq!(r.categories.len(), 5);
+            let wb = r
                 .categories
                 .iter()
-                .find(|c| c.category == m3_core::storage::StorageCategory::PersonalWorkbench)
-                .expect("workbench category");
-            assert!(!wb.cleanable);
-            assert!(wb.bytes > 0);
+                .find(|c| c.category == PersonalWorkbench);
+            assert!(wb.is_some_and(|c| !c.cleanable && c.bytes > 0));
+            let db = r.categories.iter().find(|c| c.category == DuckDbLakehouse);
+            assert!(db.is_some_and(|c| !c.cleanable));
         },
     );
     let _ = std::fs::remove_dir_all(&root);

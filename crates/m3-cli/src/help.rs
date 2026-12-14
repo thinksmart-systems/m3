@@ -444,28 +444,31 @@ EXAMPLES:
 "
         }
         "storage" => {
-            "m3 storage — Inspect and clean local SEC, DuckDB, and cache storage
+            "m3 storage — Inspect, audit, and safely clean local SEC, DuckDB, and cache storage
 
 USAGE:
   m3 storage [status]
-  m3 storage clean <CATEGORY>
+  m3 storage audit
+  m3 storage clean <CATEGORY|all> [--dry-run]
 
 SUBCOMMANDS:
-  status              Report disk usage across all local M3 storage buckets (default)
-  clean <CATEGORY>    Reclaim rebuildable cache data for a single category or `all`
+  status                    Report disk usage and cleanup policy across all storage buckets (default)
+  audit                     Pre-cleanup risk audit (policies, preserved SEC snapshots, mixed m3.duckdb tables)
+  clean <CATEGORY|all>      Reclaim safe rebuildable caches (supports --dry-run preview)
 
 CATEGORIES:
-  sec_bulk_archives   (alias: sec-bulk)           SEC submissions.zip / companyfacts.zip archives
+  sec_bulk_archives   (alias: sec-bulk)           SEC bulk ZIP archives (keeps preserved/ snapshots & .sync.lock)
   sec_filings_cache   (alias: sec-filings)        Cached raw 10-K / 10-Q / 8-K text files
-  duck_db_lakehouse   (aliases: duckdb_lakehouse, duckdb)  m3.duckdb and ZSTD Parquet generations
   quotes_and_cache    (alias: quotes)             Raw quotes, computed reports, updater cache
-  all                                       Clean all 4 rebuildable cache categories above
-  personal_workbench                        PROTECTED: refused by cleanup (watchlist, dossiers, memos, journal)
+  all                                             Clean all safe rebuildable categories above
+  duck_db_lakehouse   (aliases: duckdb_lakehouse, duckdb)  DISABLED: shares m3.duckdb with research_runs/triage/briefings
+  personal_workbench                              PROTECTED: refused by cleanup (watchlist, dossiers, memos, journal)
 
 EXAMPLES:
   m3 storage status
+  m3 storage audit
+  m3 storage clean all --dry-run
   m3 storage clean sec_bulk_archives
-  m3 storage clean all
 "
         }
         "doctor" => {
