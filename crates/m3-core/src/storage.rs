@@ -101,6 +101,7 @@ impl StorageCategory {
                 "workbench/manual_financials/",
                 "workbench/budget.json",
                 "workbench/alan_sessions/",
+                "data/munger/lake/raw/sec/preserved/ (SHA-256 verified raw SEC snapshots)",
             ],
         }
     }
@@ -252,6 +253,7 @@ fn measure_category(
         }
         StorageCategory::PersonalWorkbench => {
             acc.scan_path(&paths.workbench_dir, &[]);
+            acc.scan_path(&paths.lake_preserved_raw_sec_dir(), &[]);
             paths.workbench_dir.clone()
         }
     };
@@ -633,13 +635,13 @@ mod tests {
             .iter()
             .find(|c| c.category == StorageCategory::PersonalWorkbench)
             .unwrap();
-        assert_eq!(wb.bytes, wl_len);
+        assert_eq!(wb.bytes, wl_len + 777);
         assert!(!wb.cleanable);
         assert_eq!(wb.policy, CleanupPolicy::ProtectedPersonal);
 
-        assert_eq!(rep.total_bytes, 2000 + 500 + 400 + 120 + wl_len);
+        assert_eq!(rep.total_bytes, 2000 + 500 + 400 + 120 + wl_len + 777);
         assert_eq!(rep.cleanable_bytes, 2000 + 500 + 120);
-        assert_eq!(rep.protected_bytes, 400 + wl_len);
+        assert_eq!(rep.protected_bytes, 400 + wl_len + 777);
 
         // Refuses cleaning PersonalWorkbench
         assert!(

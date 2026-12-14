@@ -226,12 +226,16 @@ mod tests {
         fs::write(&lake_db, vec![b'd'; 300]).unwrap();
         let watchlist = paths.workbench_dir.join("watchlist.json");
         fs::write(&watchlist, br#"{"schema_version":1,"companies":[]}"#).unwrap();
+        let wl_len = fs::metadata(&watchlist).unwrap().len();
 
         let status = cmd_storage_with_updater(&paths, &["status".into()], None).unwrap();
         assert_eq!(status["schema_version"], 1);
         assert_eq!(status["ok"], true);
         assert_eq!(status["data"]["cleanable_bytes"].as_u64().unwrap(), 1900);
-        assert!(status["data"]["protected_bytes"].as_u64().unwrap() >= 300);
+        assert_eq!(
+            status["data"]["protected_bytes"].as_u64().unwrap(),
+            300 + 250 + wl_len
+        );
 
         let audit = cmd_storage_with_updater(&paths, &["audit".into()], None).unwrap();
         assert_eq!(audit["ok"], true);
