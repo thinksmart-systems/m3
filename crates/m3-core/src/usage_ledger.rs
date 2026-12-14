@@ -202,8 +202,10 @@ fn infer_settled_usage_status(
     if lifecycle == UsageLifecycleState::BlockedBudget || is_zero_llm_model(model) {
         return UsageStatus::Settled;
     }
-    if lifecycle == UsageLifecycleState::Completed
-        && input_tokens == 0
+    if matches!(
+        lifecycle,
+        UsageLifecycleState::Completed | UsageLifecycleState::Failed
+    ) && input_tokens == 0
         && output_tokens == 0
         && cost_usd <= Decimal::ZERO
     {
@@ -352,6 +354,38 @@ pub(crate) fn settle_research_run_unlocked(
     );
     save_ledger_map(paths, &map)?;
     Ok(SettleOutcome::Settled)
+}
+
+/// Repairs a ledger entry when `research_runs.json` already persisted a terminal row
+/// (for example after a crash between saving `research_runs.json` and `usage_ledger.json`).
+pub(crate) fn reconcile_terminal_run_unlocked(
+    paths: &WorkspacePaths,
+    row: &crate::lake_l2::ResearchRunRow,
+) -> Result<()> {
+    if !row.status.is_terminal() {
+        return Ok(());
+    }
+    let map = load_ledger_map(paths)?;
+    if let Some(existing) = map.get(&row.run_id)
+        && existing.lifecycle.is_terminal()
+    {
+        return Ok(());
+    }
+    let _ = settle_research_run_unlocked(
+        paths,
+        &row.run_id,
+        &row.ticker,
+        &row.model,
+        row.status,
+        row.started_at_ms,
+        row.finished_at_ms.unwrap_or(row.started_at_ms),
+        row.input_tokens,
+        row.output_tokens,
+        row.cost_usd,
+        false,
+        row.error.as_deref(),
+    )?;
+    Ok(())
 }
 
 /// Records crash-recovery reclamation in `usage_ledger.json`, preserving any previously

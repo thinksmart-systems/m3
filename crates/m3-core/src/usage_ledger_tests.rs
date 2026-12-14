@@ -454,3 +454,90 @@ fn active_replay_non_terminal_finish_and_dry_run_triage_replay_stay_consistent()
 
     let _ = fs::remove_dir_all(&paths.repo_root);
 }
+
+#[test]
+fn crash_between_two_file_settlement_repairs_ledger_and_zero_token_failure_flags_unknown() {
+    let paths = temp_paths("repair_and_failed_unknown");
+    let now = store::now_ms();
+    let db = LakeDb::open(&paths).unwrap();
+
+    // 1. Reserve a running task, then simulate a crash where research_runs.json became Completed
+    //    while usage_ledger.json was still left in Running with 0 tokens.
+    let run = sample_run("run-split-1", "COST", ResearchRunStatus::Running, now);
+    db.insert_research_run(&run).unwrap();
+
+    let mut runs_file: serde_json::Value =
+        store::read_json(&durable_research::research_runs_path(&paths)).unwrap();
+    runs_file["runs"]["run-split-1"]["status"] = serde_json::json!("completed");
+    runs_file["runs"]["run-split-1"]["input_tokens"] = serde_json::json!(8_000);
+    runs_file["runs"]["run-split-1"]["output_tokens"] = serde_json::json!(1_200);
+    runs_file["runs"]["run-split-1"]["cost_usd"] = serde_json::json!("0.11");
+    runs_file["runs"]["run-split-1"]["finished_at_ms"] = serde_json::json!(now + 4_000);
+    store::write_json_atomic(&durable_research::research_runs_path(&paths), &runs_file).unwrap();
+
+    assert_eq!(
+        get_usage_entry(&paths, "run-split-1")
+            .unwrap()
+            .unwrap()
+            .lifecycle,
+        UsageLifecycleState::Running
+    );
+
+    // Retrying settlement returns DuplicateIgnored AND repairs usage_ledger.json from the
+    // persisted terminal row without double-counting.
+    assert_eq!(
+        db.finish_research_run_with_usage_unknown(
+            "run-split-1",
+            ResearchRunStatus::Completed,
+            8_000,
+            1_200,
+            Decimal::new(11, 2),
+            now + 4_000,
+            None,
+            None,
+            "[]",
+            "[]",
+            false,
+        )
+        .unwrap(),
+        SettleOutcome::DuplicateIgnored
+    );
+    let repaired = get_usage_entry(&paths, "run-split-1").unwrap().unwrap();
+    assert_eq!(repaired.lifecycle, UsageLifecycleState::Completed);
+    assert_eq!(repaired.usage_status, UsageStatus::Settled);
+    assert_eq!(repaired.input_tokens, 8_000);
+    assert_eq!(repaired.output_tokens, 1_200);
+    assert_eq!(repaired.cost_usd, Decimal::new(11, 2));
+
+    // 2. Failed real-LLM run with 0 telemetry is flagged UnknownPendingReconciliation.
+    let failed_run = sample_run(
+        "run-fail-notel",
+        "AAPL",
+        ResearchRunStatus::Running,
+        now + 100,
+    );
+    db.insert_research_run(&failed_run).unwrap();
+    assert!(
+        db.finish_research_run(
+            "run-fail-notel",
+            ResearchRunStatus::Failed,
+            0,
+            0,
+            Decimal::ZERO,
+            now + 2_000,
+            Some("stream disconnected before usage event"),
+            None,
+            "[]",
+            "[]",
+        )
+        .unwrap()
+    );
+    let failed_entry = get_usage_entry(&paths, "run-fail-notel").unwrap().unwrap();
+    assert_eq!(failed_entry.lifecycle, UsageLifecycleState::Failed);
+    assert_eq!(
+        failed_entry.usage_status,
+        UsageStatus::UnknownPendingReconciliation
+    );
+
+    let _ = fs::remove_dir_all(&paths.repo_root);
+}

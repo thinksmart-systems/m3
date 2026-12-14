@@ -655,6 +655,7 @@ pub fn reserve_research_run(
 
         if let Some(existing) = map.get_mut(&normalized.run_id) {
             if existing.status.is_terminal() {
+                crate::usage_ledger::reconcile_terminal_run_unlocked(paths, existing)?;
                 return Ok(crate::usage_ledger::ReserveOutcome::AlreadySettled);
             }
             if normalized.status.is_terminal() {
@@ -792,6 +793,7 @@ pub fn finish_research_run_detailed(
             return Ok(crate::usage_ledger::SettleOutcome::NotFound);
         };
         if existing.status.is_terminal() {
+            crate::usage_ledger::reconcile_terminal_run_unlocked(paths, existing)?;
             return Ok(crate::usage_ledger::SettleOutcome::DuplicateIgnored);
         }
         existing.status = status;
@@ -890,6 +892,10 @@ pub fn reclaim_stale_running_runs(
         let mut updated = 0usize;
 
         for row in map.values_mut() {
+            if row.status.is_terminal() {
+                crate::usage_ledger::reconcile_terminal_run_unlocked(paths, row)?;
+                continue;
+            }
             if !row.status.is_active() {
                 continue;
             }
