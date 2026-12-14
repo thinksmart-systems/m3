@@ -389,6 +389,13 @@ pub fn load_valuation_history(
                 history.schema_version,
                 VALUATION_PLAN_SCHEMA_VERSION
             );
+            ensure!(
+                history.ticker.eq_ignore_ascii_case(parsed.as_str()),
+                "valuation plan file {} ticker mismatch: expected {}, found {}",
+                path.display(),
+                parsed.as_str(),
+                history.ticker
+            );
             Ok(Some(history))
         }
     }
@@ -421,9 +428,17 @@ pub fn save_valuation_plan(
         .collect::<Result<Vec<_>>>()?;
 
     let mut waiting_plan = req.waiting_plan.clone();
-    if waiting_plan.evidence_snapshot_id.is_none()
-        && let Some(snap) =
-            crate::evidence_snapshot::capture_evidence_snapshot_for_ticker(paths, ticker.as_str())?
+    if let Some(id) = waiting_plan.evidence_snapshot_id.as_deref() {
+        let verified = crate::evidence_snapshot::verify_evidence_snapshot(paths, id)
+            .with_context(|| format!("verify explicit evidence_snapshot_id `{id}`"))?;
+        ensure!(
+            verified.ticker.eq_ignore_ascii_case(ticker.as_str()),
+            "evidence snapshot `{id}` belongs to {}, not {}",
+            verified.ticker,
+            ticker.as_str()
+        );
+    } else if let Some(snap) =
+        crate::evidence_snapshot::capture_evidence_snapshot_for_ticker(paths, ticker.as_str())?
     {
         waiting_plan.evidence_snapshot_id = Some(snap.snapshot_id);
     }
@@ -720,6 +735,47 @@ mod tests {
             evaluate_plan_trigger(&v2, Decimal::from(500), now_ms())?,
             WaitingTrigger::NoWillingPrice
         );
+
+        let _ = fs::remove_dir_all(&paths.repo_root);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_snapshot_id_and_swapped_ticker_on_load() -> Result<()> {
+        let paths = temp_ws("integrity");
+
+        // Explicit non-existent evidence_snapshot_id must be rejected.
+        let missing_snap = save_valuation_plan(
+            &paths,
+            &SaveValuationPlanRequest {
+                ticker: "AAPL".to_owned(),
+                expected_version: 0,
+                scenarios: Vec::new(),
+                waiting_plan: OwnerWaitingPlan {
+                    evidence_snapshot_id: Some("ev-missing-12345678".to_owned()),
+                    ..OwnerWaitingPlan::default()
+                },
+                formula_description: None,
+            },
+        );
+        assert!(missing_snap.is_err());
+
+        // Save valid v1 for AAPL, then corrupt its ticker field on disk -> load must reject.
+        let _ = save_valuation_plan(
+            &paths,
+            &SaveValuationPlanRequest {
+                ticker: "AAPL".to_owned(),
+                expected_version: 0,
+                scenarios: Vec::new(),
+                waiting_plan: OwnerWaitingPlan::default(),
+                formula_description: None,
+            },
+        )?;
+        let path = valuation_plan_path(&paths, "AAPL")?;
+        let raw = fs::read_to_string(&path)?;
+        fs::write(&path, raw.replace("\"AAPL\"", "\"MSFT\""))?;
+        let err = load_valuation_history(&paths, "AAPL");
+        assert!(err.is_err());
 
         let _ = fs::remove_dir_all(&paths.repo_root);
         Ok(())
