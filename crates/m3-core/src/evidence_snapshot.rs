@@ -237,12 +237,14 @@ fn ensure_preserved_sec_ref(
     cik: Option<&str>,
     expected_sha: Option<&str>,
 ) -> Result<Option<PreservedSecRef>> {
-    let Some(cik_raw) = cik
+    let Some(cik_norm) = cik
         .map(str::trim)
-        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .filter(|s| !s.is_empty())
+        .and_then(|s| crate::edgar::normalize_cik(s).ok())
     else {
         return Ok(None);
     };
+    let cik_raw = cik_norm.as_str();
     let preserved_dir = paths.lake_preserved_raw_sec_dir();
     if let Some(sha) = expected_sha
         .map(str::trim)
@@ -405,7 +407,15 @@ pub fn capture_evidence_snapshot(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+        .and_then(|s| crate::edgar::normalize_cik(s).ok())
+        .or_else(|| {
+            report
+                .cik
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
     let source_url = cik
         .as_deref()
         .map(|c| format!("https://data.sec.gov/api/xbrl/companyfacts/CIK{c}.json"));
@@ -1040,13 +1050,14 @@ mod tests {
         }
         let bulk_report = sample_report(
             "AAPL",
-            "0000320193",
+            "320193",
             &bulk_sha,
             "2025-09-27",
             391_000_000_000,
             230,
         );
         let bulk_snap = capture_evidence_snapshot(&paths, &bulk_report)?;
+        assert_eq!(bulk_snap.cik.as_deref(), Some("0000320193"));
         assert!(bulk_snap.raw_sec_preserved_ref.is_some());
         clean_storage_category(&paths, None, StorageCategory::SecBulkArchives)?;
         assert!(!bulk_zip_path.exists());
