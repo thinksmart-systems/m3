@@ -459,14 +459,13 @@ pub fn run_deep_research_with_llm(
             );
 
             write_text_atomic(&memo_abs_path, &memo_markdown)?;
-
-            let non_fatal_note = if session_batch.session_errors.is_empty() {
-                None
-            } else {
-                Some(session_batch.session_errors.join(" | "))
-            };
-
-            db.finish_research_run(
+            let non_fatal_note = (!session_batch.session_errors.is_empty())
+                .then(|| session_batch.session_errors.join(" | "));
+            let usage_unknown = session_batch
+                .outcomes
+                .iter()
+                .any(|o| o.input_tokens == 0 && o.output_tokens == 0);
+            let _ = db.finish_research_run_with_usage_unknown(
                 &run_id,
                 ResearchRunStatus::Completed,
                 total_input_tokens,
@@ -477,6 +476,7 @@ pub fn run_deep_research_with_llm(
                 Some(&rel_memo_path),
                 &perspectives_json,
                 &citations_json,
+                usage_unknown,
             )?;
 
             let result = DeepResearchResult {

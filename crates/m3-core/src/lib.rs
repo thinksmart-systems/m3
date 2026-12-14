@@ -40,6 +40,7 @@ pub mod storage;
 pub mod store;
 pub mod universe;
 pub mod update;
+pub mod usage_ledger;
 
 pub use app_config::{AppConfig, M3Paths};
 pub use domain_types::{

@@ -2415,10 +2415,10 @@ fn research_runs_history_card(store: AppStore) -> View {
                 .text_color(rgb(INK_MUTED)),
             );
         }
-
         let len = runs.len();
         for (idx, run) in runs.into_iter().enumerate() {
             let (st_label, st_fg, st_bg, st_br) = match run.status {
+                ResearchRunStatus::Reserved => ("reserved", SKY_FG, SKY_BG, SKY_BORDER),
                 ResearchRunStatus::Completed => {
                     ("completed", EMERALD_FG, EMERALD_BG, EMERALD_BORDER)
                 }
