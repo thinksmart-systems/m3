@@ -1,193 +1,44 @@
-//! Thin `alan-app-sdk` / `alan host serve` client adapter for Project M3.
+//! Thin `alan-app-sdk` / `alan host serve` client adapter for Project M3 (ADR-0069).
 //!
-//! Aligns M3's attach side with Alan ADR-0069 (`replace-embedded-alan-with-app-sdk`):
-//! - Zero dependencies on heavy Alan runtime crates (`alan-os-host`, `alan-kernel`,
-//!   `alan-agent-engine`, `alan-llm`, `alan-auth`, `alan-service-manager`, `alan-shell`).
-//! - Discovers `alan` in strict system-first order (`explicit -> ALAN_BIN ->
-//!   ~/.local/bin/alan -> PATH -> bundled Contents/Resources/bin/alan`).
-//! - Builds lifecycle-bound `alan host serve` launch specs sharing global
-//!   `Connection Service` + `Host Store` credentials while isolating M3's
-//!   `memfs` and rollouts via `--app-id m3` / `--state-dir` and mounting `/mnt/m3`.
-//! - Translates `alan_app_sdk::AppEvent` records into M3's [`TuringTapeEntry`]
-//!   and [`InterrogatorEvent`] streams so Turing Tape, clickable Acme evidence
-//!   cards (`[report:TICKER]`, `[xbrl:TICKER]`, `[dossier:TICKER]`), and 4-lens
-//!   parallel analyst workstreams remain intact.
+//! Replaces heavy in-process `EmbeddedAlan` linking with bidirectional `aP`
+//! decoupling via `alan-app-sdk`:
+//! - **Export (`M3 -> Alan`)**: serves [`M3WorkbenchFs`] over a private `0o600`
+//!   Unix socket (`peer_uid == current_uid`) mounted at `/mnt/m3`.
+//! - **Attach (`M3 -> alan host serve`)**: discovers `alan` (`explicit -> ALAN_BIN
+//!   -> ~/.local/bin/alan -> PATH -> bundled Contents/Resources/bin/alan`), spawns
+//!   a lifecycle-bound foreground `alan host serve` (`--app-id m3`, shared global
+//!   Connection Service + Host Store, isolated M3 state dir, zero ambient daemon),
+//!   and streams [`AppEvent`]s into M3's [`TuringTapeEntry`] and [`InterrogatorEvent`].
 
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-use anyhow::{Result, bail};
+pub use alan_app_sdk::{
+    AlanAppClient, AlanBinary, AlanBinarySource, AlanRuntime, AlanRuntimeConfig, AppEvent,
+    AppEventStream, ExportServerHandle, ExternalMountSpec, InstanceReadyInfo, MountAccess,
+    discover_alan_binary, serve_fileserver_unix,
+};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::alan_interrogator::{InterrogatorEvent, TuringTapeEntry, TuringTapeKind};
 use crate::app_config::M3Paths;
+use crate::m3_fs::{M3FsWritePolicy, M3WorkbenchFs};
+use crate::store::WorkspacePaths;
 
 /// Canonical Alan `--app-id` for Project M3.
 pub const M3_APP_ID: &str = "m3";
 
-/// Canonical namespace mount path for M3's exported `aP` [`crate::m3_fs::M3WorkbenchFs`].
+/// Canonical namespace mount path for M3's exported `aP` [`M3WorkbenchFs`].
 pub const M3_MOUNT_PATH: &str = "/mnt/m3";
 
 /// Default Unix socket filename for M3's exported `aP` FileServer.
 pub const M3_AP_SOCKET_FILENAME: &str = "m3.ap.sock";
 
-/// Mount permission requested when attaching an exported `aP` FileServer to `alan host serve`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MountAccess {
-    ReadOnly,
-    ReadWrite,
-}
-
-impl MountAccess {
-    /// CLI suffix expected by `alan host serve --mount <ns-path>=<sock>[:ro|:rw]`.
-    pub fn as_flag_suffix(self) -> &'static str {
-        match self {
-            Self::ReadOnly => "ro",
-            Self::ReadWrite => "rw",
-        }
-    }
-}
-
-/// One `--mount <ns-path>=<unix-sock>[:ro|:rw]` mount specification.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AlanMountSpec {
-    pub ns_path: String,
-    pub socket_path: PathBuf,
-    pub access: MountAccess,
-}
-
-impl AlanMountSpec {
-    /// Formats this mount for `alan host serve --mount`.
-    pub fn to_cli_arg(&self) -> String {
-        format!(
-            "{}={}:{}",
-            self.ns_path,
-            self.socket_path.display(),
-            self.access.as_flag_suffix()
-        )
-    }
-}
-
-/// Where the `alan` binary was resolved from during discovery.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AlanBinarySource {
-    Explicit,
-    EnvVar,
-    LocalBin,
-    Path,
-    Bundled,
-}
-
-/// Resolved `alan` executable path and its discovery source.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AlanBinary {
-    pub path: PathBuf,
-    pub source: AlanBinarySource,
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-/// Discovers the `alan` binary using the exact ADR-0069 priority order:
-/// `explicit -> ALAN_BIN -> ~/.local/bin/alan -> PATH -> bundled`.
-pub fn discover_alan_binary(explicit: Option<&Path>, bundled: Option<&Path>) -> Result<AlanBinary> {
-    let env_alan_bin = std::env::var_os("ALAN_BIN")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let home_dir = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let path_env = std::env::var_os("PATH");
-    discover_alan_binary_with_env(
-        explicit,
-        env_alan_bin.as_deref(),
-        home_dir.as_deref(),
-        path_env.as_deref(),
-        bundled,
-    )
-}
-
-/// Deterministic, testable binary discovery matching `alan_app_sdk::discover_alan_binary`.
-pub fn discover_alan_binary_with_env(
-    explicit: Option<&Path>,
-    env_alan_bin: Option<&Path>,
-    home_dir: Option<&Path>,
-    path_env: Option<&std::ffi::OsStr>,
-    bundled: Option<&Path>,
-) -> Result<AlanBinary> {
-    if let Some(p) = explicit {
-        if is_executable_file(p) {
-            return Ok(AlanBinary {
-                path: p.to_path_buf(),
-                source: AlanBinarySource::Explicit,
-            });
-        }
-        bail!(
-            "Explicit alan binary `{}` does not exist or is not executable",
-            p.display()
-        );
-    }
-
-    if let Some(p) = env_alan_bin
-        && is_executable_file(p)
-    {
-        return Ok(AlanBinary {
-            path: p.to_path_buf(),
-            source: AlanBinarySource::EnvVar,
-        });
-    }
-
-    if let Some(home) = home_dir {
-        let local_bin = home.join(".local/bin/alan");
-        if is_executable_file(&local_bin) {
-            return Ok(AlanBinary {
-                path: local_bin,
-                source: AlanBinarySource::LocalBin,
-            });
-        }
-    }
-
-    if let Some(paths) = path_env {
-        for dir in std::env::split_paths(paths) {
-            let candidate = dir.join("alan");
-            if is_executable_file(&candidate) {
-                return Ok(AlanBinary {
-                    path: candidate,
-                    source: AlanBinarySource::Path,
-                });
-            }
-        }
-    }
-
-    if let Some(p) = bundled
-        && is_executable_file(p)
-    {
-        return Ok(AlanBinary {
-            path: p.to_path_buf(),
-            source: AlanBinarySource::Bundled,
-        });
-    }
-
-    bail!(
-        "Could not locate an executable `alan` binary (checked explicit, ALAN_BIN, ~/.local/bin/alan, PATH, and bundled fallback)"
-    )
-}
+static DEF_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Returns the default `m3.ap.sock` path under M3's config directory.
 pub fn default_m3_socket_path(paths: &M3Paths) -> PathBuf {
@@ -200,128 +51,6 @@ pub fn bundled_alan_path_for_executable(exe_path: &Path) -> Option<PathBuf> {
     let macos_dir = exe_path.parent()?;
     let contents_dir = macos_dir.parent()?;
     Some(contents_dir.join("Resources/bin/alan"))
-}
-
-/// Runtime launch configuration mirroring `alan_app_sdk::AlanRuntimeConfig`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct M3AlanRuntimeConfig {
-    pub app_id: String,
-    pub state_dir: Option<PathBuf>,
-    pub definition_dir: Option<PathBuf>,
-    pub mounts: Vec<AlanMountSpec>,
-    pub bundled_alan: Option<PathBuf>,
-    pub explicit_alan: Option<PathBuf>,
-    pub cwd: Option<PathBuf>,
-    pub ephemeral: bool,
-    pub no_auto_mount: bool,
-}
-
-impl M3AlanRuntimeConfig {
-    /// Creates a baseline M3 runtime configuration (`--app-id m3`, `no_auto_mount = true`).
-    /// Shares the user's global `Connection Service` + `Host Store` while isolating
-    /// M3's `memfs` and rollouts under `<System Store>/apps/m3/` (or explicit `state_dir`).
-    pub fn for_m3() -> Self {
-        Self {
-            app_id: M3_APP_ID.to_owned(),
-            state_dir: None,
-            definition_dir: None,
-            mounts: Vec::new(),
-            bundled_alan: None,
-            explicit_alan: None,
-            cwd: None,
-            ephemeral: false,
-            no_auto_mount: true,
-        }
-    }
-
-    pub fn with_state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.state_dir = Some(dir.into());
-        self
-    }
-
-    pub fn with_definition_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.definition_dir = Some(dir.into());
-        self
-    }
-
-    pub fn with_m3_mount(mut self, socket_path: impl Into<PathBuf>, access: MountAccess) -> Self {
-        self.mounts.push(AlanMountSpec {
-            ns_path: M3_MOUNT_PATH.to_owned(),
-            socket_path: socket_path.into(),
-            access,
-        });
-        self
-    }
-
-    pub fn with_mount(
-        mut self,
-        ns_path: impl Into<String>,
-        socket_path: impl Into<PathBuf>,
-        access: MountAccess,
-    ) -> Self {
-        self.mounts.push(AlanMountSpec {
-            ns_path: ns_path.into(),
-            socket_path: socket_path.into(),
-            access,
-        });
-        self
-    }
-
-    pub fn with_bundled_alan(mut self, path: impl Into<PathBuf>) -> Self {
-        self.bundled_alan = Some(path.into());
-        self
-    }
-
-    pub fn with_explicit_alan(mut self, path: impl Into<PathBuf>) -> Self {
-        self.explicit_alan = Some(path.into());
-        self
-    }
-
-    pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
-        self.cwd = Some(cwd.into());
-        self
-    }
-
-    pub fn with_ephemeral(mut self, ephemeral: bool) -> Self {
-        self.ephemeral = ephemeral;
-        self
-    }
-
-    /// Builds the exact `alan host serve` CLI arguments matching ADR-0069.
-    /// Never embeds credentials or secrets in CLI arguments.
-    pub fn build_host_serve_args(&self) -> Vec<String> {
-        let mut args = vec![
-            "host".to_owned(),
-            "serve".to_owned(),
-            "--app-id".to_owned(),
-            self.app_id.clone(),
-        ];
-
-        if let Some(state_dir) = &self.state_dir {
-            args.push("--state-dir".to_owned());
-            args.push(state_dir.display().to_string());
-        }
-
-        if let Some(def_dir) = &self.definition_dir {
-            args.push("--definition".to_owned());
-            args.push(def_dir.display().to_string());
-        }
-
-        if self.ephemeral {
-            args.push("--ephemeral".to_owned());
-        }
-
-        if self.no_auto_mount {
-            args.push("--no-auto-mount".to_owned());
-        }
-
-        for mount in &self.mounts {
-            args.push("--mount".to_owned());
-            args.push(mount.to_cli_arg());
-        }
-
-        args
-    }
 }
 
 /// M3 analyst workstreams executed over `alan-app-sdk`.
@@ -337,13 +66,30 @@ pub enum M3WorkstreamKind {
 
 impl M3WorkstreamKind {
     /// Minimum `/mnt/m3` mount authority required by this workstream.
+    ///
+    /// Company and industry deep research require `MountAccess::ReadWrite` at
+    /// the kernel mount boundary solely to run the read-only DuckDB query
+    /// protocol on `/mnt/m3/lake/query` (`open(ReadWrite) -> write(JSON) ->
+    /// read(result)`); their [`M3WorkbenchFs`] is configured with
+    /// [`M3FsWritePolicy::LakeQueryOnly`] so all dossier draft and fact
+    /// mutations are structurally denied with `ErrorCode::NoAccess`.
     pub fn recommended_mount_access(self) -> MountAccess {
         match self {
-            Self::InteractiveInterrogation => MountAccess::ReadWrite,
+            Self::InteractiveInterrogation
+            | Self::CompanyDeepResearch
+            | Self::IndustryDeepResearch => MountAccess::ReadWrite,
+            Self::ProactiveWatchdog | Self::FeynmanCoach => MountAccess::ReadOnly,
+        }
+    }
+
+    /// Structural write policy enforced inside [`M3WorkbenchFs`] for this workstream.
+    pub fn recommended_fs_write_policy(self) -> M3FsWritePolicy {
+        match self {
+            Self::InteractiveInterrogation => M3FsWritePolicy::DraftsAndLakeQuery,
             Self::CompanyDeepResearch
             | Self::IndustryDeepResearch
             | Self::ProactiveWatchdog
-            | Self::FeynmanCoach => MountAccess::ReadOnly,
+            | Self::FeynmanCoach => M3FsWritePolicy::LakeQueryOnly,
         }
     }
 
@@ -356,66 +102,319 @@ impl M3WorkstreamKind {
     }
 }
 
-/// Wire-compatible mirror of `alan_app_sdk::AppEvent` for M3 event translation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum M3AppEvent {
-    TextDelta {
-        submission_id: Option<String>,
-        chunk: String,
-        is_final: bool,
-    },
-    ThinkingDelta {
-        submission_id: Option<String>,
-        chunk: String,
-    },
-    ToolStarted {
-        call_id: String,
-        name: String,
-        title: String,
-    },
-    ToolProgress {
-        call_id: String,
-        preview: String,
-    },
-    ToolFinished {
-        call_id: String,
-        name: String,
-        status: String,
-        preview: String,
-    },
-    PendingRequest {
-        request_id: String,
-        summary: String,
-    },
-    YieldResolved {
-        request_id: String,
-        outcome: String,
-    },
-    Error {
-        message: String,
-    },
-    TurnFinished {
-        submission_id: String,
-        completed: bool,
-        error: Option<String>,
-    },
-    AgentSettled,
-    ControlResult {
-        command: String,
-        ok: bool,
-        detail: Option<String>,
-    },
+/// Temporary Agent Definition directory containing `AGENT.md` for `alan host serve --definition`.
+/// Automatically cleaned up on drop.
+pub struct TempDefinitionDir {
+    path: PathBuf,
 }
 
-/// Translates an `alan-app-sdk` [`M3AppEvent`] into M3's [`TuringTapeEntry`] and
+impl TempDefinitionDir {
+    /// Creates a private temporary definition directory with `AGENT.md` set to `system_prompt`.
+    pub fn create(tag: &str, system_prompt: &str) -> Result<Self> {
+        let seq = DEF_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("m3-alan-def-{tag}-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("failed to create temp definition dir {}", dir.display()))?;
+        std::fs::write(dir.join("AGENT.md"), system_prompt)
+            .with_context(|| format!("failed to write AGENT.md in {}", dir.display()))?;
+        Ok(Self { path: dir })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDefinitionDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Builds a baseline [`AlanRuntimeConfig`] for Project M3 (`--app-id m3`,
+/// `no_auto_mount = true`, bundled fallback resolved from current executable).
+pub fn build_m3_runtime_config(
+    definition_dir: Option<PathBuf>,
+    ephemeral: bool,
+) -> AlanRuntimeConfig {
+    let mut cfg = AlanRuntimeConfig::for_app(M3_APP_ID).with_ephemeral(ephemeral);
+    if let Some(def) = definition_dir {
+        cfg = cfg.with_definition_dir(def);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(bundled) = bundled_alan_path_for_executable(&exe)
+        && bundled.is_file()
+    {
+        cfg = cfg.with_bundled_alan(bundled);
+    }
+    cfg
+}
+
+/// Spawns a lifecycle-bound `alan host serve` instance mounting M3's [`M3WorkbenchFs`]
+/// at `/mnt/m3` with least-privilege [`MountAccess`] and [`M3FsWritePolicy`].
+pub async fn spawn_m3_runtime(
+    paths: WorkspacePaths,
+    workstream: M3WorkstreamKind,
+    definition_dir: Option<PathBuf>,
+    ephemeral: bool,
+) -> Result<(AlanRuntime, Arc<M3WorkbenchFs>)> {
+    let fs = Arc::new(M3WorkbenchFs::new_with_policy(
+        paths,
+        workstream.recommended_fs_write_policy(),
+    ));
+    let fs_dyn: Arc<dyn alan_ap::FileServer> = fs.clone();
+    let config = build_m3_runtime_config(definition_dir, ephemeral);
+    let runtime = AlanRuntime::spawn_with_server(
+        config,
+        M3_MOUNT_PATH,
+        fs_dyn,
+        workstream.recommended_mount_access(),
+    )
+    .await?;
+    Ok((runtime, fs))
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct AlanUiUsageSnapshot {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
+    session_input_tokens: u64,
+    #[serde(default)]
+    session_output_tokens: u64,
+}
+
+/// Reads cumulative `(input_tokens, output_tokens)` reported by Alan's
+/// AgentFS `{agent_path}/machine/ui/usage` snapshot over `aP`.
+///
+/// Returns `None` when the usage file is not yet populated or unreadable.
+pub async fn read_agent_usage(client: &AlanAppClient) -> Option<(u64, u64)> {
+    let path = format!("{}/machine/ui/usage", client.agent_path());
+    let bytes = client.ap().read_file(&path).await.ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let snap: AlanUiUsageSnapshot = serde_json::from_slice(&bytes).ok()?;
+    Some((
+        snap.session_input_tokens.max(snap.input_tokens),
+        snap.session_output_tokens.max(snap.output_tokens),
+    ))
+}
+
+/// Deterministic mock reply returned by [`M3MockResponder`] in offline tests.
+#[derive(Clone, Debug, Default)]
+pub struct M3MockReply {
+    pub text: String,
+    pub events: Vec<AppEvent>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub error: Option<String>,
+}
+
+/// Trait implemented by deterministic offline test doubles for M3 Alan turns.
+pub trait M3MockResponder: Send + Sync {
+    fn respond(&self, prompt: &str) -> Result<M3MockReply>;
+}
+
+/// Closure-backed [`M3MockResponder`] for ergonomic unit tests.
+pub struct FnMockResponder<F>(pub F)
+where
+    F: Fn(&str) -> Result<M3MockReply> + Send + Sync;
+
+impl<F> M3MockResponder for FnMockResponder<F>
+where
+    F: Fn(&str) -> Result<M3MockReply> + Send + Sync,
+{
+    fn respond(&self, prompt: &str) -> Result<M3MockReply> {
+        (self.0)(prompt)
+    }
+}
+
+/// Execution backend for M3 Alan sessions: real `alan-app-sdk` in production,
+/// deterministic offline mock in unit/integration tests.
+#[derive(Clone, Default)]
+pub enum M3AlanBackend {
+    #[default]
+    Live,
+    Mock(Arc<dyn M3MockResponder>),
+}
+
+impl fmt::Debug for M3AlanBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Live => f.write_str("M3AlanBackend::Live"),
+            Self::Mock(_) => f.write_str("M3AlanBackend::Mock(..)"),
+        }
+    }
+}
+
+impl M3AlanBackend {
+    /// Creates a deterministic mock backend backed by a closure.
+    pub fn mock_fn<F>(f: F) -> Self
+    where
+        F: Fn(&str) -> Result<M3MockReply> + Send + Sync + 'static,
+    {
+        Self::Mock(Arc::new(FnMockResponder(f)))
+    }
+}
+
+/// Result of a single prompt turn executed over [`M3AlanBackend`].
+#[derive(Clone, Debug, Default)]
+pub struct M3TurnOutcome {
+    pub prose: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub completed: bool,
+    pub error: Option<String>,
+}
+
+/// Executes one prompt turn against either a live `alan host serve` instance
+/// (via `alan-app-sdk`, mounting `/mnt/m3`) or a deterministic [`M3AlanBackend::Mock`].
+pub async fn run_m3_single_turn<F>(
+    paths: &WorkspacePaths,
+    backend: &M3AlanBackend,
+    workstream: M3WorkstreamKind,
+    system_prompt: &str,
+    prompt: &str,
+    timeout: Duration,
+    mut on_event: F,
+) -> Result<M3TurnOutcome>
+where
+    F: FnMut(&AppEvent),
+{
+    match backend {
+        M3AlanBackend::Mock(responder) => {
+            let reply = responder.respond(prompt)?;
+            for ev in &reply.events {
+                on_event(ev);
+            }
+            if !reply.text.is_empty() {
+                let delta = AppEvent::TextDelta {
+                    submission_id: Some("mock-sub-1".to_owned()),
+                    chunk: reply.text.clone(),
+                    is_final: true,
+                };
+                on_event(&delta);
+            }
+            let finished = AppEvent::TurnFinished {
+                submission_id: "mock-sub-1".to_owned(),
+                status: if reply.error.is_some() {
+                    "failed".to_owned()
+                } else {
+                    "completed".to_owned()
+                },
+                error: reply.error.clone(),
+            };
+            on_event(&finished);
+            Ok(M3TurnOutcome {
+                prose: reply.text,
+                input_tokens: reply.input_tokens,
+                output_tokens: reply.output_tokens,
+                completed: reply.error.is_none(),
+                error: reply.error,
+            })
+        }
+        M3AlanBackend::Live => {
+            let def_dir = TempDefinitionDir::create("turn", system_prompt)?;
+            let (runtime, _fs) = spawn_m3_runtime(
+                paths.clone(),
+                workstream,
+                Some(def_dir.path().to_path_buf()),
+                true,
+            )
+            .await?;
+
+            let result = async {
+                let mut stream = runtime.client().event_stream().await?;
+                let submission_id = runtime.client().submit_text(prompt).await?;
+                let mut prose = String::new();
+                let mut completed = false;
+                let turn_error;
+                let deadline = tokio::time::Instant::now() + timeout;
+
+                loop {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        let _ = runtime.client().interrupt(Some(&submission_id)).await;
+                        bail!("Alan turn timed out after {}s", timeout.as_secs());
+                    }
+                    let next = tokio::time::timeout(remaining, stream.next_event()).await;
+                    let Ok(ev_res) = next else {
+                        let _ = runtime.client().interrupt(Some(&submission_id)).await;
+                        bail!("Alan turn timed out after {}s", timeout.as_secs());
+                    };
+                    let ev = ev_res?;
+                    on_event(&ev);
+                    match ev {
+                        AppEvent::TextDelta {
+                            submission_id: ev_sub,
+                            chunk,
+                            ..
+                        } => {
+                            if ev_sub.as_deref().is_none_or(|s| s == submission_id) {
+                                prose.push_str(&chunk);
+                            }
+                        }
+                        AppEvent::TurnFinished {
+                            submission_id: ev_sub,
+                            status,
+                            error,
+                        } => {
+                            if ev_sub == submission_id {
+                                completed = status.eq_ignore_ascii_case("completed");
+                                turn_error = error;
+                                break;
+                            }
+                        }
+                        AppEvent::PendingRequest { request_id, .. } => {
+                            let _ = runtime
+                                .client()
+                                .respond_request(&request_id, "reject")
+                                .await;
+                        }
+                        AppEvent::Error {
+                            message,
+                            recoverable: false,
+                        } => {
+                            turn_error = Some(message);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+
+                let (input_tokens, output_tokens) =
+                    read_agent_usage(&runtime.client()).await.unwrap_or((0, 0));
+
+                Ok::<M3TurnOutcome, anyhow::Error>(M3TurnOutcome {
+                    prose,
+                    input_tokens,
+                    output_tokens,
+                    completed,
+                    error: turn_error,
+                })
+            }
+            .await;
+
+            if let Err(err) = runtime.shutdown().await {
+                log::warn!("AlanRuntime shutdown warning: {err:#}");
+            }
+            result
+        }
+    }
+}
+
+/// Translates an [`alan_app_sdk::AppEvent`] into M3's [`TuringTapeEntry`] and
 /// [`InterrogatorEvent`] so M3's UI Turing Tape and Acme evidence cards remain unchanged.
 pub fn translate_app_event(
-    event: &M3AppEvent,
+    event: &AppEvent,
     next_seq: &mut usize,
 ) -> (Option<TuringTapeEntry>, Option<InterrogatorEvent>) {
     match event {
-        M3AppEvent::TextDelta {
+        AppEvent::TextDelta {
             submission_id,
             chunk,
             is_final,
@@ -427,8 +426,8 @@ pub fn translate_app_event(
                 is_final: *is_final,
             }),
         ),
-        M3AppEvent::ThinkingDelta { .. } => (None, None),
-        M3AppEvent::ToolStarted {
+        AppEvent::ThinkingDelta { .. } => (None, None),
+        AppEvent::ToolStarted {
             call_id,
             name,
             title,
@@ -449,14 +448,14 @@ pub fn translate_app_event(
             };
             (Some(tape), Some(ev))
         }
-        M3AppEvent::ToolProgress { call_id, preview } => (
+        AppEvent::ToolProgress { call_id, preview } => (
             None,
             Some(InterrogatorEvent::ToolProgress {
                 call_id: call_id.clone(),
                 preview: preview.clone(),
             }),
         ),
-        M3AppEvent::ToolFinished {
+        AppEvent::ToolFinished {
             call_id,
             name,
             status,
@@ -465,6 +464,7 @@ pub fn translate_app_event(
             *next_seq = next_seq.saturating_add(1);
             let kind = if status.eq_ignore_ascii_case("denied")
                 || status.eq_ignore_ascii_case("no_access")
+                || status.eq_ignore_ascii_case("rejected")
             {
                 TuringTapeKind::Policy
             } else if status.eq_ignore_ascii_case("error") || status.eq_ignore_ascii_case("failed")
@@ -473,57 +473,57 @@ pub fn translate_app_event(
             } else {
                 TuringTapeKind::Out
             };
+            let preview_str = preview.clone().unwrap_or_default();
             let tape = TuringTapeEntry {
                 seq: *next_seq,
                 call_id: Some(call_id.clone()),
                 kind,
                 summary: format!("{name} ({status})"),
-                detail: if preview.is_empty() {
-                    None
-                } else {
-                    Some(preview.clone())
-                },
+                detail: preview.clone().filter(|s| !s.is_empty()),
                 status: status.clone(),
             };
             let ev = InterrogatorEvent::ToolFinished {
                 call_id: call_id.clone(),
                 name: name.clone(),
                 status: status.clone(),
-                preview: preview.clone(),
+                preview: preview_str,
             };
             (Some(tape), Some(ev))
         }
-        M3AppEvent::PendingRequest {
+        AppEvent::PendingRequest {
             request_id,
-            summary,
+            title,
+            prompt,
+            ..
         } => {
             *next_seq = next_seq.saturating_add(1);
+            let summary = title
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| prompt.clone());
             let tape = TuringTapeEntry {
                 seq: *next_seq,
                 call_id: Some(request_id.clone()),
                 kind: TuringTapeKind::Policy,
-                summary: summary.clone(),
+                summary,
                 detail: None,
                 status: "pending".to_owned(),
             };
             (Some(tape), None)
         }
-        M3AppEvent::YieldResolved {
-            request_id,
-            outcome,
-        } => {
+        AppEvent::YieldResolved { request_id, status } => {
             *next_seq = next_seq.saturating_add(1);
             let tape = TuringTapeEntry {
                 seq: *next_seq,
                 call_id: Some(request_id.clone()),
                 kind: TuringTapeKind::Policy,
-                summary: format!("request resolved: {outcome}"),
+                summary: format!("request resolved: {status}"),
                 detail: None,
                 status: "resolved".to_owned(),
             };
             (Some(tape), None)
         }
-        M3AppEvent::Error { message } => {
+        AppEvent::Error { message, .. } => {
             *next_seq = next_seq.saturating_add(1);
             let tape = TuringTapeEntry {
                 seq: *next_seq,
@@ -540,23 +540,24 @@ pub fn translate_app_event(
                 }),
             )
         }
-        M3AppEvent::TurnFinished {
+        AppEvent::TurnFinished {
             submission_id,
-            completed,
+            status,
             error,
         } => (
             None,
             Some(InterrogatorEvent::TurnDone {
                 submission_id: submission_id.clone(),
-                completed: *completed,
+                completed: status.eq_ignore_ascii_case("completed"),
                 error: error.clone(),
             }),
         ),
-        M3AppEvent::AgentSettled => (None, Some(InterrogatorEvent::Ready)),
-        M3AppEvent::ControlResult {
+        AppEvent::AgentSettled { .. } => (None, Some(InterrogatorEvent::Ready)),
+        AppEvent::ControlResult {
             command,
             ok,
             detail,
+            ..
         } => {
             *next_seq = next_seq.saturating_add(1);
             let tape = TuringTapeEntry {
@@ -579,107 +580,15 @@ pub fn translate_app_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsString;
-    use std::fs;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-
-    fn make_fake_exec(path: &Path) {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
-        #[cfg(unix)]
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
 
     #[test]
-    fn binary_discovery_follows_system_first_then_bundled_priority() {
-        let root = std::env::temp_dir().join(format!(
-            "m3_alan_disc_{}_{}",
-            std::process::id(),
-            crate::store::now_ms()
-        ));
-        let explicit = root.join("explicit/alan");
-        let env_bin = root.join("env/alan");
-        let home = root.join("home");
-        let local_bin = home.join(".local/bin/alan");
-        let path_dir = root.join("pathbin");
-        let path_bin = path_dir.join("alan");
-        let bundled = root.join("M3.app/Contents/Resources/bin/alan");
-
-        make_fake_exec(&bundled);
-
-        // 1. Only bundled exists -> Bundled
-        let found =
-            discover_alan_binary_with_env(None, None, Some(&home), None, Some(&bundled)).unwrap();
-        assert_eq!(found.source, AlanBinarySource::Bundled);
-        assert_eq!(found.path, bundled);
-
-        // 2. PATH overrides bundled
-        make_fake_exec(&path_bin);
-        let path_env = OsString::from(path_dir.as_os_str());
-        let found = discover_alan_binary_with_env(
-            None,
-            None,
-            Some(&home),
-            Some(path_env.as_os_str()),
-            Some(&bundled),
-        )
-        .unwrap();
-        assert_eq!(found.source, AlanBinarySource::Path);
-        assert_eq!(found.path, path_bin);
-
-        // 3. ~/.local/bin/alan overrides PATH
-        make_fake_exec(&local_bin);
-        let found = discover_alan_binary_with_env(
-            None,
-            None,
-            Some(&home),
-            Some(path_env.as_os_str()),
-            Some(&bundled),
-        )
-        .unwrap();
-        assert_eq!(found.source, AlanBinarySource::LocalBin);
-        assert_eq!(found.path, local_bin);
-
-        // 4. ALAN_BIN overrides ~/.local/bin/alan
-        make_fake_exec(&env_bin);
-        let found = discover_alan_binary_with_env(
-            None,
-            Some(&env_bin),
-            Some(&home),
-            Some(path_env.as_os_str()),
-            Some(&bundled),
-        )
-        .unwrap();
-        assert_eq!(found.source, AlanBinarySource::EnvVar);
-        assert_eq!(found.path, env_bin);
-
-        // 5. explicit overrides everything
-        make_fake_exec(&explicit);
-        let found = discover_alan_binary_with_env(
-            Some(&explicit),
-            Some(&env_bin),
-            Some(&home),
-            Some(path_env.as_os_str()),
-            Some(&bundled),
-        )
-        .unwrap();
-        assert_eq!(found.source, AlanBinarySource::Explicit);
-        assert_eq!(found.path, explicit);
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn host_serve_args_match_adr_0069_contract() {
-        let cfg = M3AlanRuntimeConfig::for_m3()
+    fn runtime_config_matches_adr_0069_contract() {
+        let cfg = AlanRuntimeConfig::for_app(M3_APP_ID)
             .with_state_dir("/tmp/m3-state")
             .with_definition_dir("/tmp/m3-def")
-            .with_m3_mount("/tmp/m3.ap.sock", MountAccess::ReadWrite);
+            .with_mount(M3_MOUNT_PATH, "/tmp/m3.ap.sock", MountAccess::ReadWrite);
 
-        let args = cfg.build_host_serve_args();
+        let args = cfg.to_cli_args();
         assert_eq!(
             args,
             vec![
@@ -705,14 +614,38 @@ mod tests {
             MountAccess::ReadWrite
         );
         assert_eq!(
+            M3WorkstreamKind::InteractiveInterrogation.recommended_fs_write_policy(),
+            M3FsWritePolicy::DraftsAndLakeQuery
+        );
+        assert_eq!(
             M3WorkstreamKind::CompanyDeepResearch.recommended_mount_access(),
-            MountAccess::ReadOnly
+            MountAccess::ReadWrite
+        );
+        assert_eq!(
+            M3WorkstreamKind::CompanyDeepResearch.recommended_fs_write_policy(),
+            M3FsWritePolicy::LakeQueryOnly
+        );
+        assert_eq!(
+            M3WorkstreamKind::IndustryDeepResearch.recommended_mount_access(),
+            MountAccess::ReadWrite
+        );
+        assert_eq!(
+            M3WorkstreamKind::IndustryDeepResearch.recommended_fs_write_policy(),
+            M3FsWritePolicy::LakeQueryOnly
         );
         assert_eq!(M3WorkstreamKind::CompanyDeepResearch.parallel_lanes(), 4);
         assert_eq!(M3WorkstreamKind::IndustryDeepResearch.parallel_lanes(), 4);
         assert_eq!(
+            M3WorkstreamKind::ProactiveWatchdog.recommended_mount_access(),
+            MountAccess::ReadOnly
+        );
+        assert_eq!(
             M3WorkstreamKind::FeynmanCoach.recommended_mount_access(),
             MountAccess::ReadOnly
+        );
+        assert_eq!(
+            M3WorkstreamKind::FeynmanCoach.recommended_fs_write_policy(),
+            M3FsWritePolicy::LakeQueryOnly
         );
     }
 
@@ -720,7 +653,7 @@ mod tests {
     fn app_event_translation_preserves_turing_tape_and_policy_rows() {
         let mut seq = 0usize;
         let (tape, ev) = translate_app_event(
-            &M3AppEvent::ToolStarted {
+            &AppEvent::ToolStarted {
                 call_id: "c1".into(),
                 name: "read_file".into(),
                 title: "/mnt/m3/computed/AAPL.json".into(),
@@ -732,15 +665,140 @@ mod tests {
         assert!(matches!(ev, Some(InterrogatorEvent::ToolStarted { .. })));
 
         let (policy_tape, _) = translate_app_event(
-            &M3AppEvent::ToolFinished {
+            &AppEvent::ToolFinished {
                 call_id: "c2".into(),
                 name: "write_file".into(),
-                status: "no_access".into(),
-                preview: "/mnt/m3/dossiers/AAPL/human_judgment.json".into(),
+                status: "rejected".into(),
+                preview: Some("/mnt/m3/dossiers/AAPL/human_judgment.json".into()),
             },
             &mut seq,
         );
         assert_eq!(seq, 2);
         assert_eq!(policy_tape.unwrap().kind, TuringTapeKind::Policy);
+    }
+
+    #[tokio::test]
+    async fn serve_fileserver_unix_exports_m3_workbench_fs_over_socket() {
+        let dir = std::env::temp_dir().join(format!(
+            "m3_ap_export_test_{}_{}",
+            std::process::id(),
+            crate::store::now_ms()
+        ));
+        let paths = WorkspacePaths::from_root(dir.clone());
+        std::fs::create_dir_all(paths.dossiers_dir()).unwrap();
+        std::fs::create_dir_all(paths.industries_dir()).unwrap();
+        let sock = dir.join("m3.ap.sock");
+
+        let fs = Arc::new(M3WorkbenchFs::new(paths));
+        let handle = serve_fileserver_unix(&sock, fs).await.unwrap();
+        assert!(sock.exists());
+
+        handle.shutdown().await.unwrap();
+        assert!(!sock.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn read_agent_usage_decodes_machine_ui_usage_over_ap() {
+        use alan_ap::{ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid, Stat};
+        use alan_app_sdk::ApClient;
+
+        struct UsageStubFs {
+            usage_json: Vec<u8>,
+        }
+
+        #[async_trait::async_trait]
+        impl FileServer for UsageStubFs {
+            async fn walk(
+                &self,
+                _fid: Fid,
+                _newfid: Fid,
+                names: &[String],
+            ) -> Result<Qid, ErrorCode> {
+                if names == ["agent", "root", "machine", "ui", "usage"] {
+                    Ok(Qid {
+                        kind: FileKind::File,
+                        version: 1,
+                        path: 42,
+                    })
+                } else {
+                    Err(ErrorCode::NotFound)
+                }
+            }
+
+            async fn open(&self, _fid: Fid, _mode: OpenMode) -> Result<Qid, ErrorCode> {
+                Ok(Qid {
+                    kind: FileKind::File,
+                    version: 1,
+                    path: 42,
+                })
+            }
+
+            async fn read(
+                &self,
+                _fid: Fid,
+                offset: Offset,
+                count: u32,
+            ) -> Result<Vec<u8>, ErrorCode> {
+                let start = (offset as usize).min(self.usage_json.len());
+                let end = self.usage_json.len().min(start + count as usize);
+                Ok(self.usage_json[start..end].to_vec())
+            }
+
+            async fn write(
+                &self,
+                _fid: Fid,
+                _offset: Offset,
+                _data: &[u8],
+            ) -> Result<u32, ErrorCode> {
+                Err(ErrorCode::NoAccess)
+            }
+
+            async fn clunk(&self, _fid: Fid) -> Result<(), ErrorCode> {
+                Ok(())
+            }
+
+            async fn stat(&self, _fid: Fid) -> Result<Stat, ErrorCode> {
+                Ok(Stat {
+                    qid: Qid {
+                        kind: FileKind::File,
+                        version: 1,
+                        path: 42,
+                    },
+                    length: self.usage_json.len() as u64,
+                    writable: false,
+                    executable: false,
+                    name: "usage".to_owned(),
+                })
+            }
+
+            async fn create(
+                &self,
+                _fid: Fid,
+                _newfid: Fid,
+                _name: &str,
+                _kind: FileKind,
+            ) -> Result<Qid, ErrorCode> {
+                Err(ErrorCode::NoAccess)
+            }
+
+            async fn remove(&self, _fid: Fid) -> Result<(), ErrorCode> {
+                Err(ErrorCode::NoAccess)
+            }
+        }
+
+        let payload = serde_json::json!({
+            "version": 1,
+            "input_tokens": 1_200,
+            "output_tokens": 350,
+            "session_input_tokens": 4_800,
+            "session_output_tokens": 1_150
+        });
+        let fs: Arc<dyn FileServer> = Arc::new(UsageStubFs {
+            usage_json: serde_json::to_vec(&payload).unwrap(),
+        });
+        let client = AlanAppClient::from_ap_client(ApClient::new(fs), "/agent/root");
+        let usage = read_agent_usage(&client).await;
+        assert_eq!(usage, Some((4_800, 1_150)));
     }
 }

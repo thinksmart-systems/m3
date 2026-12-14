@@ -1,19 +1,16 @@
-//! Multi-perspective Industry Deep Research orchestrator built on `EmbeddedAlan` + Zero-LLM DuckDB/10-K + bounded Web Search.
+//! Multi-perspective Industry Deep Research orchestrator built on `alan-app-sdk` + Zero-LLM DuckDB/10-K.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
-use alan_os_host::embed::{
-    EmbedEvent, EmbeddedAlan, LlmSource, SessionOptions, SystemPromptMode, UiInputStatus,
-};
 use anyhow::{Context, Result};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::alan_interrogator::{M3WorkbenchFs, boot_m3_embedded, friendly_m3_credentials_error};
+use crate::alan_client::{AppEvent, M3AlanBackend, M3WorkstreamKind, run_m3_single_turn};
+use crate::alan_interrogator::friendly_m3_credentials_error;
 use crate::budget;
 use crate::events;
 use crate::industry::{self, IndustryProfile};
@@ -215,7 +212,7 @@ pub fn run_industry_deep_research(
     // 2. Zero-LLM SEC 10-K bootstrap for up to 5 representative bound companies lacking 10-K chunks.
     let sec_10k_fetched_count = bootstrap_missing_10k_profiles(paths, &profile, &event_tx);
 
-    // Gather deterministic peer matrix snapshot for primer synthesis & drop RO handle before EmbeddedAlan boots.
+    // Gather deterministic peer matrix snapshot for primer synthesis & drop RO handle before launching Alan.
     let peer_rows: Vec<UniverseRow> = if let Ok(Some(ro)) = LakeDb::open_read_only_if_exists(paths)
     {
         ro.load_universe_rows_by_tickers(&profile.bound_tickers)
@@ -224,7 +221,7 @@ pub fn run_industry_deep_research(
         Vec::new()
     };
 
-    // 3. Boot EmbeddedAlan & run 4 parallel industry analyst sessions.
+    // 3. Run 4 parallel industry analyst sessions over `alan-app-sdk` (`/mnt/m3` RO).
     let focus_owned = focus
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -233,7 +230,7 @@ pub fn run_industry_deep_research(
         paths.clone(),
         profile.clone(),
         focus_owned.clone(),
-        LlmSource::SharedProductCredentials,
+        M3AlanBackend::Live,
         event_tx.clone(),
     );
 
@@ -459,7 +456,7 @@ fn run_parallel_industry_sessions(
     paths: WorkspacePaths,
     profile: IndustryProfile,
     focus: Option<String>,
-    llm: LlmSource,
+    backend: M3AlanBackend,
     event_tx: Option<Sender<IndustryResearchEvent>>,
 ) -> Result<(Vec<PerspectiveOutcome>, Vec<String>)> {
     let handle = std::thread::Builder::new()
@@ -473,43 +470,40 @@ fn run_parallel_industry_sessions(
                 .context("无法创建行业深研 Tokio 运行时")?;
 
             rt.block_on(async move {
-                let fs = Arc::new(M3WorkbenchFs::new(paths.clone()));
-                let app = boot_m3_embedded(paths.clone(), fs, llm).await?;
-
                 let (r_vc, r_moat, r_fail, r_val) = tokio::join!(
                     run_single_industry_perspective(
-                        &app,
+                        &paths,
+                        &backend,
                         IndustryPerspective::ValueChain,
                         &profile,
                         focus.as_deref(),
                         &event_tx,
                     ),
                     run_single_industry_perspective(
-                        &app,
+                        &paths,
+                        &backend,
                         IndustryPerspective::BusinessModelMoat,
                         &profile,
                         focus.as_deref(),
                         &event_tx,
                     ),
                     run_single_industry_perspective(
-                        &app,
+                        &paths,
+                        &backend,
                         IndustryPerspective::FailureModes,
                         &profile,
                         focus.as_deref(),
                         &event_tx,
                     ),
                     run_single_industry_perspective(
-                        &app,
+                        &paths,
+                        &backend,
                         IndustryPerspective::ValuationKpis,
                         &profile,
                         focus.as_deref(),
                         &event_tx,
                     ),
                 );
-
-                if let Err(err) = app.shutdown().await {
-                    log::warn!("EmbeddedAlan shutdown warning during industry research: {err:#}");
-                }
 
                 let mut outcomes = Vec::with_capacity(4);
                 let mut errors = Vec::new();
@@ -551,7 +545,8 @@ fn run_parallel_industry_sessions(
 }
 
 async fn run_single_industry_perspective(
-    app: &EmbeddedAlan,
+    paths: &WorkspacePaths,
+    backend: &M3AlanBackend,
     perspective: IndustryPerspective,
     profile: &IndustryProfile,
     focus: Option<&str>,
@@ -567,52 +562,29 @@ async fn run_single_industry_perspective(
         },
     );
 
-    let opts = SessionOptions::default().with_system_prompt_mode(SystemPromptMode::Replace {
-        prompt: industry_perspective_system_prompt(perspective),
-    });
-    let session = app
-        .spawn_child_session(app.root_pid(), opts)
-        .await
-        .with_context(|| format!("创建行业子会话 {pid} 失败"))?;
-
-    let mut stream = session
-        .client()
-        .event_stream()
-        .await
-        .with_context(|| format!("打开行业子会话 {pid} 事件流失败"))?;
-
+    let system_prompt = industry_perspective_system_prompt(perspective);
     let prompt = compose_industry_perspective_prompt(perspective, profile, focus);
-    let submission_id = session
-        .client()
-        .submit_text(prompt)
-        .await
-        .with_context(|| format!("向行业子会话 {pid} 提交任务失败"))?;
-
-    let mut content = String::new();
     let mut tools_used = Vec::new();
     let mut seen_tools = HashSet::new();
-    let mut input_tokens = 0u64;
-    let mut output_tokens = 0u64;
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(DEFAULT_SESSION_TIMEOUT_SECS);
-    loop {
-        let ev = tokio::time::timeout_at(deadline, stream.next_event())
-            .await
-            .with_context(|| format!("行业子会话 {pid} 超时"))??;
-        match ev {
-            EmbedEvent::TextDelta { chunk, .. } => {
-                if !chunk.is_empty() {
-                    content.push_str(&chunk);
-                    emit_event(
-                        event_tx,
-                        IndustryResearchEvent::PerspectiveDelta {
-                            perspective: pid.clone(),
-                            chunk,
-                        },
-                    );
-                }
+    let outcome = run_m3_single_turn(
+        paths,
+        backend,
+        M3WorkstreamKind::IndustryDeepResearch,
+        &system_prompt,
+        &prompt,
+        Duration::from_secs(DEFAULT_SESSION_TIMEOUT_SECS),
+        |ev| match ev {
+            AppEvent::TextDelta { chunk, .. } if !chunk.is_empty() => {
+                emit_event(
+                    event_tx,
+                    IndustryResearchEvent::PerspectiveDelta {
+                        perspective: pid.clone(),
+                        chunk: chunk.clone(),
+                    },
+                );
             }
-            EmbedEvent::ToolStarted { name, title, .. } => {
+            AppEvent::ToolStarted { name, title, .. } => {
                 if seen_tools.insert(name.clone()) {
                     tools_used.push(name.clone());
                 }
@@ -620,54 +592,27 @@ async fn run_single_industry_perspective(
                     event_tx,
                     IndustryResearchEvent::ToolStarted {
                         perspective: pid.clone(),
-                        name,
-                        title,
+                        name: name.clone(),
+                        title: title.clone(),
                     },
                 );
             }
-            EmbedEvent::ToolFinished { name, .. } => {
-                if seen_tools.insert(name.clone()) {
-                    tools_used.push(name);
-                }
-            }
-            EmbedEvent::Usage { usage, .. } => {
-                input_tokens = input_tokens.max(usage.session_input_tokens.max(usage.input_tokens));
-                output_tokens =
-                    output_tokens.max(usage.session_output_tokens.max(usage.output_tokens));
-            }
-            EmbedEvent::PendingRequest { request_id, .. } => {
-                let _ = session
-                    .client()
-                    .respond_request(&request_id, "denied: non-interactive industry research")
-                    .await;
-            }
-            EmbedEvent::Error {
-                message,
-                recoverable,
-            } => {
-                if !recoverable {
-                    let _ = session.close().await;
-                    anyhow::bail!("{message}");
-                }
-            }
-            EmbedEvent::TurnFinished {
-                submission_id: fid,
-                status,
-                error,
-            } if fid == submission_id => {
-                if status != UiInputStatus::Completed {
-                    let _ = session.close().await;
-                    let msg = error.unwrap_or_else(|| format!("状态 {status:?}"));
-                    anyhow::bail!("{msg}");
-                }
-                break;
+            AppEvent::ToolFinished { name, .. } if seen_tools.insert(name.clone()) => {
+                tools_used.push(name.clone());
             }
             _ => {}
-        }
+        },
+    )
+    .await?;
+
+    if !outcome.completed {
+        let msg = outcome
+            .error
+            .unwrap_or_else(|| format!("行业子会话 {pid} 未完成"));
+        anyhow::bail!("{msg}");
     }
 
-    let _ = session.close().await;
-    let trimmed = content.trim().to_owned();
+    let trimmed = outcome.prose.trim().to_owned();
     let chars = trimmed.chars().count();
     emit_event(
         event_tx,
@@ -682,8 +627,8 @@ async fn run_single_industry_perspective(
         title: label,
         content: trimmed,
         tools_used,
-        input_tokens,
-        output_tokens,
+        input_tokens: outcome.input_tokens,
+        output_tokens: outcome.output_tokens,
     })
 }
 
@@ -691,7 +636,7 @@ fn industry_perspective_system_prompt(perspective: IndustryPerspective) -> Strin
     let focus = match perspective {
         IndustryPerspective::ValueChain => {
             "你的专责视角是【产业链与利润池 (Value Chain & Profit Pool)】。\
-             对比行业上中下游谁真正留住超额 ROIC 与现金流，结合 `m3_industry_matrix`、代表公司 SEC 10-K 与 `m3_web_search` 梳理市场份额演变与定价权所在环节。"
+             对比行业上中下游谁真正留住超额 ROIC 与现金流，结合 `/mnt/m3/lake/query`（`industry_matrix`）、代表公司 SEC 10-K 与公开网页检索梳理市场份额演变与定价权所在环节。"
         }
         IndustryPerspective::BusinessModelMoat => {
             "你的专责视角是【商业模式与护城河 (Business Model & Moats)】。\
@@ -699,17 +644,17 @@ fn industry_perspective_system_prompt(perspective: IndustryPerspective) -> Strin
         }
         IndustryPerspective::FailureModes => {
             "你的专责视角是【历史死法与周期陷阱 (Failure Modes & Cyclical Traps)】。\
-             利用 `m3_web_search` 和 SEC 10-K 风险章节，找出该行业过去 10-20 年摧毁股东价值的典型死法：资本开支陷阱、技术代际颠覆、价格战、资产负债表错配与政策逆转。"
+             结合公开检索与 `/mnt/m3/lake/query`（`events_for_ticker`）中的 SEC 10-K 风险章节，找出该行业过去 10-20 年摧毁股东价值的典型死法：资本开支陷阱、技术代际颠覆、价格战、资产负债表错配与政策逆转。"
         }
         IndustryPerspective::ValuationKpis => {
             "你的专责视角是【估值锚与核心 KPI (Valuation Anchor & Key KPIs)】。\
-             结合 `m3_industry_matrix` 展示代表公司的 5Y ROIC、毛利与现金转化，提炼投资者在读懂该行业时必须盯紧的 3-5 个领先运营 KPI 与合理估值倍数区间思考框架（仅供人类自主设定，禁止给出买卖指令），并在末尾用 `### 费曼通关问题` 列出 3-4 条检验人类是否真正理解该行业的问题。"
+             结合 `/mnt/m3/lake/query`（`industry_matrix`）展示代表公司的 5Y ROIC、毛利与现金转化，提炼投资者在读懂该行业时必须盯紧的 3-5 个领先运营 KPI 与合理估值倍数区间思考框架（仅供人类自主设定，禁止给出买卖指令），并在末尾用 `### 费曼通关问题` 列出 3-4 条检验人类是否真正理解该行业的问题。"
         }
     };
     format!(
         "你是 Project-M3 行业研究工作台的资深芒格派行业分析师。\n{focus}\n\
          铁律：\n\
-         1. 财务数字必须直接引用 `m3_industry_matrix` / `m3_events_for_ticker` 的 SEC 确定性结果，严禁编造。\n\
+         1. 财务数字必须直接引用 `/mnt/m3/industries/*`、`/mnt/m3/computed/*` 或 `/mnt/m3/lake/query`（`industry_matrix` / `events_for_ticker`，读写打开后写入 JSON 请求再读回结果）的 SEC 确定性结果，严禁编造。\n\
          2. 引用出处时严格区分两类标签：`[SEC 10-K: TICKER]`（一手官方文件）与 `[Web: 标题 (URL)]`（公开网络来源）。\n\
          3. 严禁修改任何 `workbench/industries/` 或 `human_judgment` 文件，严禁输出买卖指令。\n\
          4. 输出清晰精炼的中文结构化分析（350-650 字）。"
@@ -722,7 +667,7 @@ fn compose_industry_perspective_prompt(
     focus: Option<&str>,
 ) -> String {
     let tickers = if profile.bound_tickers.is_empty() {
-        "尚未绑定具体代码（可先用 m3_web_search 与 m3_universe_query 寻找代表公司）".to_owned()
+        "尚未绑定具体代码（可先通过 `/mnt/m3/lake/query` 的 `universe_screen` 与公开检索寻找代表公司）".to_owned()
     } else {
         profile.bound_tickers.join(", ")
     };
@@ -745,10 +690,11 @@ fn compose_industry_perspective_prompt(
          Slug：`{}`\n\
          SIC：{sic}\n\
          代表公司池：{tickers}{focus_line}\n\n\
-         请先调用 `m3_industry_matrix` (传 `industry_slug: \"{}\"` )，按需结合 `m3_events_for_ticker` 查看 SEC 10-K 原文片段，并调用 `m3_web_search` 检索公开市场格局与历史演变，严格分离 `[SEC 10-K]` 与 `[Web]` 引用后给出结论。",
+         请先读取 `/mnt/m3/industries/{}.json` 并通过 `/mnt/m3/lake/query` 查询 `{{\"kind\":\"industry_matrix\",\"industry_slug\":\"{}\"}}`，按需查询 `events_for_ticker` 查看 SEC 10-K 原文片段，严格分离 `[SEC 10-K]` 与 `[Web]` 引用后给出结论。",
         perspective.title_cn(),
         perspective.id(),
         profile.title,
+        profile.slug,
         profile.slug,
         profile.slug,
     )

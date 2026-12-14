@@ -339,3 +339,97 @@ async fn lake_query_surface_executes_deterministic_ro_queries_and_rejects_arbitr
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn lake_query_only_policy_allows_queries_and_denies_draft_mutations() {
+    let (dir, paths) = temp_workspace("lake_query_only_policy");
+    {
+        let lake = crate::lake::LakeDb::open(&paths).unwrap();
+        lake.conn
+            .execute(
+                "INSERT INTO doc_chunks (
+                    chunk_id, cik, ticker, doc_type, source_id, period_end,
+                    filing_date, section, title, content, content_sha256,
+                    source_url, embedding_model, embedding_dim, embedding_json
+                ) VALUES (
+                    'aapl-10k-item1-0', '0000320193', 'AAPL', 'sec_10k', '0000320193-25-000001',
+                    '2025-09-27', '2025-11-01', 'item_1', 'Item 1. Business',
+                    'Apple designs smartphones, personal computers, and services with high switching costs.',
+                    'sha256-test', 'https://www.sec.gov/Archives/edgar/data/320193/aapl-10k.htm',
+                    'test-model', 0, '[]'
+                )",
+                [],
+            )
+            .unwrap();
+    }
+    let fs = M3WorkbenchFs::new_with_policy(paths, M3FsWritePolicy::LakeQueryOnly);
+    assert_eq!(fs.write_policy(), M3FsWritePolicy::LakeQueryOnly);
+
+    // 1. lake/query open(ReadWrite) -> write(JSON) -> read(result) succeeds and returns SEC doc_chunks.
+    let qfid = Fid(601);
+    fs.walk(Fid::ROOT, qfid, &["lake".into(), "query".into()])
+        .await
+        .unwrap();
+    fs.open(qfid, OpenMode::ReadWrite).await.unwrap();
+    let req = serde_json::to_vec(&json!({
+        "kind": "events_for_ticker",
+        "ticker": "AAPL",
+        "chunks_limit": 4
+    }))
+    .unwrap();
+    fs.write(qfid, 0, &req).await.unwrap();
+    let resp_bytes = fs.read(qfid, 0, 65536).await.unwrap();
+    let resp: Value = serde_json::from_slice(&resp_bytes).unwrap();
+    assert_eq!(resp["ok"], true);
+    assert_eq!(resp["doc_chunks"].as_array().unwrap().len(), 1);
+    assert_eq!(resp["doc_chunks"][0]["section"], "item_1");
+    assert!(
+        resp["doc_chunks"][0]["excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("high switching costs")
+    );
+    fs.clunk(qfid).await.unwrap();
+
+    // 2. Dossier draft writes are physically denied under LakeQueryOnly.
+    for path in [
+        vec![
+            "dossiers".to_string(),
+            "AAPL".to_string(),
+            "draft".to_string(),
+            "patch.json".to_string(),
+        ],
+        vec![
+            "dossiers".to_string(),
+            "AAPL".to_string(),
+            "draft".to_string(),
+            "three_sentence_business.txt".to_string(),
+        ],
+        vec![
+            "dossiers".to_string(),
+            "AAPL".to_string(),
+            "human_judgment.json".to_string(),
+        ],
+        vec!["watchlist.json".to_string()],
+    ] {
+        let fid = Fid(610);
+        fs.walk(Fid::ROOT, fid, &path).await.unwrap();
+        assert_eq!(
+            fs.open(fid, OpenMode::ReadWrite).await,
+            Err(ErrorCode::NoAccess),
+            "expected NoAccess on {path:?} under LakeQueryOnly"
+        );
+        assert_eq!(
+            fs.open(fid, OpenMode::Write).await,
+            Err(ErrorCode::NoAccess),
+            "expected NoAccess for Write on {path:?} under LakeQueryOnly"
+        );
+        // Read-only access still works.
+        fs.open(fid, OpenMode::Read).await.unwrap();
+        let bytes = fs.read(fid, 0, 4096).await.unwrap();
+        assert!(!bytes.is_empty());
+        fs.clunk(fid).await.unwrap();
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
+}

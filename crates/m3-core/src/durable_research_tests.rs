@@ -262,8 +262,7 @@ fn legacy_duckdb_rows_are_exported_before_cleanup_and_corrupt_db_refuses_delete(
 
 #[tokio::test]
 async fn same_day_daily_briefing_refresh_three_times_enforces_daily_cap_and_preserves_usage() {
-    use alan_llm::{GenerationResponse, MockLlmProvider, TokenUsage};
-    use alan_os_host::embed::{LlmClient, LlmSource};
+    use crate::alan_client::{M3AlanBackend, M3MockReply};
 
     let paths = temp_paths("daily_refresh_3x");
     let now = store::now_ms();
@@ -316,36 +315,25 @@ async fn same_day_daily_briefing_refresh_three_times_enforces_daily_cap_and_pres
     })
     .unwrap();
 
-    let mk_resp = |text: &str| GenerationResponse {
-        content: text.to_owned(),
-        thinking: None,
-        thinking_signature: None,
-        redacted_thinking: Vec::new(),
-        tool_calls: Vec::new(),
-        usage: Some(TokenUsage {
-            prompt_tokens: 1_000,
-            cached_prompt_tokens: None,
-            cache_creation_tokens: None,
-            completion_tokens: 200,
-            total_tokens: 1_200,
-            reasoning_tokens: None,
-            cost_usd: None,
-        }),
-        finish_reason: Some("stop".to_owned()),
-        provider_response_id: None,
-        provider_response_status: None,
-        warnings: Vec::new(),
+    let mk_backend = |text: &'static str| {
+        M3AlanBackend::mock_fn(move |_| {
+            Ok(M3MockReply {
+                text: text.to_owned(),
+                input_tokens: 1_000,
+                output_tokens: 200,
+                ..Default::default()
+            })
+        })
     };
 
     // Refresh #1: consumes the 1/day quota and records tokens/USD in briefing_usage.json.
-    let p1 = MockLlmProvider::new().with_response(mk_resp("First daily summary."));
-    let b1 = proactive::generate_and_save_briefing_with_llm(
+    let b1 = proactive::generate_and_save_briefing_with_backend(
         &paths,
         &lake,
         BriefingPeriod::Daily,
         UiLang::En,
         true,
-        Some(LlmSource::Client(LlmClient::new(p1))),
+        Some(mk_backend("First daily summary.")),
     )
     .await
     .unwrap();
@@ -358,14 +346,13 @@ async fn same_day_daily_briefing_refresh_three_times_enforces_daily_cap_and_pres
 
     // Refresh #2 (same Daily period & briefing_id): quota-blocked, writes executive_summary=None
     // to circle_briefings.json without erasing briefing_usage.json.
-    let p2 = MockLlmProvider::new().with_response(mk_resp("Must NOT be called on refresh #2."));
-    let b2 = proactive::generate_and_save_briefing_with_llm(
+    let b2 = proactive::generate_and_save_briefing_with_backend(
         &paths,
         &lake,
         BriefingPeriod::Daily,
         UiLang::En,
         true,
-        Some(LlmSource::Client(LlmClient::new(p2))),
+        Some(mk_backend("Must NOT be called on refresh #2.")),
     )
     .await
     .unwrap();
@@ -375,14 +362,13 @@ async fn same_day_daily_briefing_refresh_three_times_enforces_daily_cap_and_pres
     assert_eq!(lake.count_briefing_summaries_today(now).unwrap(), 1);
 
     // Refresh #3 (same Daily period & briefing_id): MUST still be blocked (max 1 LLM call/day).
-    let p3 = MockLlmProvider::new().with_response(mk_resp("Must NOT be called on refresh #3."));
-    let b3 = proactive::generate_and_save_briefing_with_llm(
+    let b3 = proactive::generate_and_save_briefing_with_backend(
         &paths,
         &lake,
         BriefingPeriod::Daily,
         UiLang::En,
         true,
-        Some(LlmSource::Client(LlmClient::new(p3))),
+        Some(mk_backend("Must NOT be called on refresh #3.")),
     )
     .await
     .unwrap();

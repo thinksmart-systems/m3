@@ -9,11 +9,11 @@
 - [x] 1.5 Re-export `M3WorkbenchFs` from `alan_interrogator.rs` to preserve backward compatibility across `m3-core`, `m3-cli`, and `apps/m3-nsh`.
 - [x] 1.6 Verify `cargo fmt --all -- --check`, `cargo clippy -p m3-core --locked --all-targets -- -D warnings`, zero production `.unwrap()`/`.expect()` check, and `cargo test -p m3-core --locked --lib`.
 
-## Stage 2 — `Cargo.toml` Cutover to `alan-app-sdk` (Follow-up after `alan-app-sdk` release)
+## Stage 2 — `Cargo.toml` Cutover to `alan-app-sdk` (Completed in Wave 2)
 
-- [ ] 2.1 Replace 6 runtime + 1 dev `alan-*` `v0.1.4` crates in `crates/m3-core/Cargo.toml` with `alan-ap` + `alan-app-sdk`.
-- [ ] 2.2 Connect `alan_client.rs` to live `alan_app_sdk::AlanRuntime::spawn_with_server` and `AlanAppClient`.
-- [ ] 2.3 Migrate `alan_interrogator.rs`, `research.rs`, `industry_research.rs`, `proactive.rs`, `feynman.rs`, and `alan_connection.rs` off `EmbeddedAlan`; retire `M3ToolPolicyHook`.
+- [x] 2.1 Replace 6 runtime + 1 dev `alan-*` `v0.1.4` crates in `crates/m3-core/Cargo.toml` with `alan-ap` + `alan-app-sdk` pinned to `49327adec9757009b652f38cc822b03fed44ba18`.
+- [x] 2.2 Connect `alan_client.rs` to live `alan_app_sdk::AlanRuntime::spawn_with_server` and `AlanAppClient`.
+- [x] 2.3 Migrate `alan_interrogator.rs`, `research.rs`, `industry_research.rs`, `proactive.rs`, `feynman.rs`, and `alan_connection.rs` off `EmbeddedAlan`; retire `M3ToolPolicyHook`.
 
 ## Stage 3 — External `m3.ap.sock` & Bundled Fallback Binary
 

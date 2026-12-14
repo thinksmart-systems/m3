@@ -555,9 +555,23 @@ struct FidState {
     mode: Option<OpenMode>,
 }
 
+/// Write policy enforced structurally inside [`M3WorkbenchFs`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum M3FsWritePolicy {
+    /// Allows schema-validated writes to `dossiers/<TICKER>/draft/*` and
+    /// read-only DuckDB query requests on `lake/query`.
+    #[default]
+    DraftsAndLakeQuery,
+    /// Allows ONLY the read-only DuckDB query protocol on `lake/query`
+    /// (`open(ReadWrite) -> write(JSON) -> read(result)`), denying all
+    /// dossier draft and fact mutations (`ErrorCode::NoAccess`).
+    LakeQueryOnly,
+}
+
 /// Standalone `aP` [`FileServer`] projected at `/mnt/m3`.
 pub struct M3WorkbenchFs {
     paths: WorkspacePaths,
+    write_policy: M3FsWritePolicy,
     tree: RwLock<TreeSnapshot>,
     fids: AsyncMutex<HashMap<Fid, FidState>>,
     next_internal_fid: AtomicU64,
@@ -649,14 +663,37 @@ fn json_contains_forbidden_draft_key(value: &Value) -> bool {
 }
 
 impl M3WorkbenchFs {
-    /// Creates a new standalone `/mnt/m3` `FileServer` over `paths`.
+    /// Creates a new standalone `/mnt/m3` `FileServer` over `paths` with full
+    /// draft + lake-query write policy.
     pub fn new(paths: WorkspacePaths) -> Self {
+        Self::new_with_policy(paths, M3FsWritePolicy::DraftsAndLakeQuery)
+    }
+
+    /// Creates a new standalone `/mnt/m3` `FileServer` over `paths` enforcing an
+    /// explicit [`M3FsWritePolicy`].
+    pub fn new_with_policy(paths: WorkspacePaths, write_policy: M3FsWritePolicy) -> Self {
         let tree = TreeSnapshot::from_paths(&paths);
         Self {
             paths,
+            write_policy,
             tree: RwLock::new(tree),
             fids: AsyncMutex::new(HashMap::new()),
             next_internal_fid: AtomicU64::new(1_000_000_000),
+        }
+    }
+
+    /// Returns the structural [`M3FsWritePolicy`] enforced by this server.
+    pub fn write_policy(&self) -> M3FsWritePolicy {
+        self.write_policy
+    }
+
+    fn target_is_writable(&self, target: &WriteTarget) -> bool {
+        match target {
+            WriteTarget::ReadOnly => false,
+            WriteTarget::LakeQuery => true,
+            WriteTarget::DossierDraft { .. } => {
+                matches!(self.write_policy, M3FsWritePolicy::DraftsAndLakeQuery)
+            }
         }
     }
 
@@ -1096,7 +1133,7 @@ impl FileServer for M3WorkbenchFs {
 
         let is_writable = match &state.node {
             FidNode::Dir { .. } => false,
-            FidNode::File { target, .. } => !matches!(target, WriteTarget::ReadOnly),
+            FidNode::File { target, .. } => self.target_is_writable(target),
         };
         if !matches!(mode, OpenMode::Read) && !is_writable {
             return Err(ErrorCode::NoAccess);
@@ -1135,7 +1172,7 @@ impl FileServer for M3WorkbenchFs {
             FidNode::File { target, .. } => target.clone(),
         };
 
-        if matches!(target, WriteTarget::ReadOnly) {
+        if !self.target_is_writable(&target) {
             return Err(ErrorCode::NoAccess);
         }
         if !matches!(state.mode, Some(OpenMode::Write | OpenMode::ReadWrite)) {
