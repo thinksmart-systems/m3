@@ -1049,8 +1049,20 @@ pub fn build_today_review_from_workspace(
         Ok(Some(db)) => {
             let mut query_err: Option<String> = None;
             'outer: for ticker in &scoped_tickers {
-                let plan_created_at_ms = valuation_plan::load_valuation_history(paths, ticker)?
-                    .and_then(|h| h.versions.last().map(|v| v.created_at_ms));
+                // Only exclude historical filings explicitly incorporated into the saved plan's
+                // bound evidence snapshot (`latest_filing_end`); ordinary plan edits (e.g.
+                // adjusting willing_price) never hide unresolved filing reviews.
+                let incorporated_filing_end =
+                    valuation_plan::load_valuation_history(paths, ticker)?
+                        .and_then(|h| {
+                            h.versions
+                                .last()
+                                .and_then(|v| v.waiting_plan.evidence_snapshot_id.clone())
+                        })
+                        .and_then(|id| {
+                            crate::evidence_snapshot::load_evidence_snapshot(paths, &id).ok()
+                        })
+                        .and_then(|snap| snap.report_summary.latest_filing_end);
                 for form in SEC_FILING_FORMS {
                     match db.list_events(Some(ticker), Some(form), false, usize::MAX) {
                         Ok(events) => {
@@ -1058,9 +1070,13 @@ pub fn build_today_review_from_workspace(
                                 if !ev.source.eq_ignore_ascii_case("sec_edgar") {
                                     continue;
                                 }
-                                // Do not re-flag historical filings already predating the current plan.
-                                if let Some(plan_ts) = plan_created_at_ms
-                                    && ev.occurred_at_ms <= plan_ts
+                                if let (Some(bound_end), Some(ev_date)) = (
+                                    incorporated_filing_end.as_deref(),
+                                    ev.filing_date
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|d| !d.is_empty()),
+                                ) && ev_date <= bound_end
                                 {
                                     continue;
                                 }
