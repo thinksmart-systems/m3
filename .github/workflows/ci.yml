@@ -71,20 +71,27 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     runs-on: macos-latest
     timeout-minutes: 45
+    # Match the other native NSH checks without changing the release toolchain.
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d7828c2ed39c218db364800868e9ed9d0a58324c # 1.99.1
         with:
-          toolchain: "1.98.1"
           components: clippy, rustfmt
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          env-vars: MACOSX_DEPLOYMENT_TARGET
           cache-bin: false
           shared-key: rust-quality
           workspaces: "."
@@ -141,10 +148,15 @@ jobs:
           nsh --version
           support_dir="$(mktemp -d)"
           trap 'rm -rf "$support_dir"' EXIT
-          # NSH generates an opt-level=3 dependency profile; the tree test needs no optimized dependencies.
-          mkdir -p .cargo
+          # Start NSH's generated workspace with the versions already built by Cargo.
+          mkdir -p .nsh/rust .cargo
+          test ! -e .nsh/rust/Cargo.lock
+          cp "$GITHUB_WORKSPACE/Cargo.lock" .nsh/rust/Cargo.lock
           test ! -e .cargo/config.toml
-          printf '[profile.dev.package."*"]\nopt-level = 0\ndebug = 0\n' > .cargo/config.toml
+          # Explicit package profiles take precedence over the wildcard.
+          for package in '*' taffy objc2 objc2-encode quickjs-jit-sys m3-nsh; do
+            printf '[profile.dev.package."%s"]\nopt-level = 0\ndebug = 0\n' "$package"
+          done > .cargo/config.toml
           M3_APP_SUPPORT_DIR="$support_dir" M3_NO_UPDATE_CHECK=1 nsh test app.test.tsx
 
   core-cli-linux:
