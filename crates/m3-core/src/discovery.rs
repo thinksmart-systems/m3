@@ -161,17 +161,15 @@ pub fn build_discovery_feed(
         return build_discovery_feed_from_lake(lake, options);
     }
 
-    if !paths.lake_db_path().exists() {
-        return Ok(build_discovery_feed_from_rows(
+    match LakeDb::open_read_only_if_exists(paths)? {
+        Some(lake) => build_discovery_feed_from_lake(&lake, options),
+        None => Ok(build_discovery_feed_from_rows(
             &UniverseSummary::default(),
             &[],
             options,
             false,
-        ));
+        )),
     }
-
-    let lake = LakeDb::open(paths)?;
-    build_discovery_feed_from_lake(&lake, options)
 }
 
 fn build_discovery_feed_from_lake(
@@ -998,6 +996,20 @@ mod tests {
         assert!(!paths.dossiers_dir().exists());
         assert!(!paths.journal_path().exists());
         assert!(!paths.lake_db_path().exists());
+
+        // Personal workbench files must remain absent even when an existing DuckDB lakehouse is opened read-only.
+        let lake = LakeDb::open(&paths).unwrap();
+        drop(lake);
+        assert!(paths.lake_db_path().exists());
+        let feed_with_db =
+            build_discovery_feed(&paths, None, &DiscoveryOptions::default()).unwrap();
+        assert!(matches!(
+            feed_with_db.state,
+            DiscoveryScanState::Scanning { .. }
+        ));
+        assert!(!paths.watchlist_path().exists());
+        assert!(!paths.dossiers_dir().exists());
+        assert!(!paths.journal_path().exists());
 
         let _ = fs::remove_dir_all(&paths.repo_root);
     }
