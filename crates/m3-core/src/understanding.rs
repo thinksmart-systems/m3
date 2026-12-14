@@ -519,11 +519,13 @@ pub fn revoke_understanding(
 
         let now = store::now_ms();
         let next_version = record.current_version.saturating_add(1);
-        let mut revoked_notes = prior.notes.clone();
+        let mut revoked_notes = match record.active_draft.as_ref() {
+            Some(draft) => merge_notes_with_draft(&draft.notes, &prior.notes),
+            None => prior.notes.clone(),
+        };
         revoked_notes.rejection_reason = Some(reason_trimmed.to_owned());
 
         record.current_version = next_version;
-        record.active_draft = None;
         record.history.push(UnderstandingVersion {
             version: next_version,
             ticker: ticker.clone(),
@@ -936,21 +938,51 @@ mod tests {
             .is_err()
         );
 
+        // Save an in-progress draft with newly discovered counterevidence before revoking.
+        let counter_notes = SixQuestionNotes {
+            falsification_facts: vec!["New regulator caps rating fees".to_owned()],
+            next_question: Some("Quantify fee cap impact on EBIT".to_owned()),
+            ..SixQuestionNotes::default()
+        };
+        let with_counter_draft = save_understanding_draft(
+            &paths,
+            &DraftUnderstandingRequest {
+                ticker: "MCO".to_owned(),
+                expected_version: 1,
+                origin: JudgmentOrigin::HumanDirect,
+                understanding: UnderstandingLevel::NotYet,
+                willing_to_own: OwnershipWillingness::Undecided,
+                notes: counter_notes,
+                change_summary: "Counterevidence draft before revoke".to_owned(),
+            },
+        )
+        .unwrap();
+        assert_eq!(with_counter_draft.current_version, 2);
+
         let mco_revoked = revoke_understanding(
             &paths,
             "MCO",
-            1,
+            2,
             JudgmentOrigin::HumanDirect,
             "Need to re-verify moat after new filing",
         )
         .unwrap();
-        assert_eq!(mco_revoked.current_version, 2);
+        assert_eq!(mco_revoked.current_version, 3);
         assert_eq!(mco_revoked.history.len(), 2);
         assert_eq!(mco_revoked.history[0].status, JudgmentStatus::Superseded);
         assert!(mco_revoked.history[0].confirmed_at_ms.is_some());
         assert_eq!(mco_revoked.history[1].status, JudgmentStatus::Revoked);
         assert!(mco_revoked.history[1].revoked_at_ms.is_some());
         assert!(mco_revoked.history[1].confirmed_at_ms.is_none());
+        assert_eq!(
+            mco_revoked.history[1].notes.falsification_facts,
+            vec!["New regulator caps rating fees".to_owned()]
+        );
+        assert_eq!(
+            mco_revoked.history[1].notes.next_question.as_deref(),
+            Some("Quantify fee cap impact on EBIT")
+        );
+        assert!(mco_revoked.active_draft.is_some());
         assert!(!is_owner_eligible(&mco_revoked));
 
         // 3. Explicit evidence_snapshot_id must exist, verify, and match the target ticker.
