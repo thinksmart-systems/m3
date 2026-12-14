@@ -40,6 +40,24 @@ struct CircleBriefingsFile {
     briefings: BTreeMap<String, CircleBriefing>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct BriefingSummaryUsageEntry {
+    entry_id: String,
+    briefing_id: String,
+    period: BriefingPeriod,
+    period_key: String,
+    recorded_at_ms: u64,
+    tokens_used: u64,
+    #[serde(with = "crate::model::serde_decimal")]
+    cost_usd: Decimal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BriefingSummaryUsageFile {
+    schema_version: u32,
+    entries: BTreeMap<String, BriefingSummaryUsageEntry>,
+}
+
 /// Counts of legacy rows backfilled from `m3.duckdb` into `workbench/research_store/`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MigrationSummary {
@@ -72,6 +90,11 @@ pub fn signal_triage_path(paths: &WorkspacePaths) -> PathBuf {
 /// Durable JSON path for `circle_briefings`.
 pub fn circle_briefings_path(paths: &WorkspacePaths) -> PathBuf {
     research_store_dir(paths).join("circle_briefings.json")
+}
+
+/// Durable append-only JSON path for briefing summary usage ledger.
+pub fn briefing_usage_path(paths: &WorkspacePaths) -> PathBuf {
+    research_store_dir(paths).join("briefing_usage.json")
 }
 
 fn normalize_usd_cost(value: Decimal) -> Decimal {
@@ -141,6 +164,48 @@ fn save_circle_briefings_map(
     store::write_json_atomic(&circle_briefings_path(paths), &file)
 }
 
+fn load_briefing_usage_map(
+    paths: &WorkspacePaths,
+) -> Result<BTreeMap<String, BriefingSummaryUsageEntry>> {
+    let path = briefing_usage_path(paths);
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let file: BriefingSummaryUsageFile = store::read_json(&path)?;
+    Ok(file.entries)
+}
+
+fn save_briefing_usage_map(
+    paths: &WorkspacePaths,
+    entries: &BTreeMap<String, BriefingSummaryUsageEntry>,
+) -> Result<()> {
+    let file = BriefingSummaryUsageFile {
+        schema_version: DURABLE_RESEARCH_SCHEMA_VERSION,
+        entries: entries.clone(),
+    };
+    store::write_json_atomic(&briefing_usage_path(paths), &file)
+}
+
+fn usage_entry_from_briefing(b: &CircleBriefing) -> Option<BriefingSummaryUsageEntry> {
+    let has_summary = b
+        .executive_summary
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let cost = normalize_usd_cost(b.summary_cost_usd);
+    if !has_summary && b.summary_tokens_used == 0 && cost <= Decimal::ZERO {
+        return None;
+    }
+    Some(BriefingSummaryUsageEntry {
+        entry_id: format!("{}@{}", b.briefing_id, b.generated_at_ms),
+        briefing_id: b.briefing_id.clone(),
+        period: b.period,
+        period_key: b.period_key.clone(),
+        recorded_at_ms: b.generated_at_ms,
+        tokens_used: b.summary_tokens_used,
+        cost_usd: cost,
+    })
+}
+
 fn table_row_count(conn: &Connection, table_name: &str) -> Result<u64> {
     let exists: i64 = conn.query_row(
         "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
@@ -197,7 +262,15 @@ pub fn migrate_from_conn(paths: &WorkspacePaths, conn: &Connection) -> Result<Mi
         let legacy = proactive::list_circle_briefings(conn, None, usize::MAX)?;
         if !legacy.is_empty() {
             let mut map = load_circle_briefings_map(paths)?;
+            let mut usage_map = load_briefing_usage_map(paths)?;
+            let mut usage_added = 0usize;
             for briefing in legacy {
+                if let Some(entry) = usage_entry_from_briefing(&briefing)
+                    && !usage_map.contains_key(&entry.entry_id)
+                {
+                    usage_map.insert(entry.entry_id.clone(), entry);
+                    usage_added += 1;
+                }
                 if !map.contains_key(&briefing.briefing_id) {
                     map.insert(briefing.briefing_id.clone(), briefing);
                     summary.circle_briefings_migrated += 1;
@@ -205,6 +278,9 @@ pub fn migrate_from_conn(paths: &WorkspacePaths, conn: &Connection) -> Result<Mi
             }
             if summary.circle_briefings_migrated > 0 {
                 save_circle_briefings_map(paths, &map)?;
+            }
+            if usage_added > 0 {
+                save_briefing_usage_map(paths, &usage_map)?;
             }
         }
     }
@@ -287,6 +363,19 @@ fn merged_circle_briefings(
         }
     }
     Ok(map)
+}
+
+fn merged_briefing_usage(
+    paths: &WorkspacePaths,
+    legacy_conn: Option<&Connection>,
+) -> Result<BTreeMap<String, BriefingSummaryUsageEntry>> {
+    let mut usage = load_briefing_usage_map(paths)?;
+    for b in merged_circle_briefings(paths, legacy_conn)?.values() {
+        if let Some(entry) = usage_entry_from_briefing(b) {
+            usage.entry(entry.entry_id.clone()).or_insert(entry);
+        }
+    }
+    Ok(usage)
 }
 
 /// Inserts or replaces a durable [`ResearchRunRow`] in `workbench/research_store/research_runs.json`.
@@ -540,7 +629,9 @@ pub fn count_triages_since(
         .count())
 }
 
-/// Inserts or replaces a durable [`CircleBriefing`].
+/// Inserts or replaces a durable [`CircleBriefing`], appending any LLM summary call
+/// to the immutable `briefing_usage.json` ledger so later refreshes without a summary
+/// never erase daily summary counts or monthly token/USD usage.
 pub fn upsert_circle_briefing(
     paths: &WorkspacePaths,
     legacy_conn: Option<&Connection>,
@@ -552,6 +643,13 @@ pub fn upsert_circle_briefing(
     let mut map = load_circle_briefings_map(paths)?;
     let mut normalized = briefing.clone();
     normalized.summary_cost_usd = normalize_usd_cost(normalized.summary_cost_usd);
+    if let Some(entry) = usage_entry_from_briefing(&normalized) {
+        let mut usage = load_briefing_usage_map(paths)?;
+        if usage.get(&entry.entry_id) != Some(&entry) || !briefing_usage_path(paths).exists() {
+            usage.insert(entry.entry_id.clone(), entry);
+            save_briefing_usage_map(paths, &usage)?;
+        }
+    }
     map.insert(normalized.briefing_id.clone(), normalized);
     save_circle_briefings_map(paths, &map)
 }
@@ -590,25 +688,22 @@ pub fn latest_circle_briefing(
     Ok(items.pop())
 }
 
-/// Counts LLM-generated briefing executive summaries recorded at or after `since_ms`.
+/// Counts LLM-generated briefing executive summaries recorded at or after `since_ms`
+/// from the append-only briefing usage ledger.
 pub fn count_briefing_summaries_since(
     paths: &WorkspacePaths,
     legacy_conn: Option<&Connection>,
     since_ms: u64,
 ) -> Result<usize> {
-    let map = merged_circle_briefings(paths, legacy_conn)?;
-    Ok(map
+    let usage = merged_briefing_usage(paths, legacy_conn)?;
+    Ok(usage
         .values()
-        .filter(|b| {
-            b.generated_at_ms >= since_ms
-                && b.executive_summary
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty())
-        })
+        .filter(|entry| entry.recorded_at_ms >= since_ms)
         .count())
 }
 
-/// Sums proactive tokens and USD cost across `signal_triage` and `circle_briefings` since `month_start_ms`.
+/// Sums proactive tokens and USD cost across `signal_triage` and the append-only
+/// briefing usage ledger since `month_start_ms`.
 pub fn monthly_proactive_usage(
     paths: &WorkspacePaths,
     legacy_conn: Option<&Connection>,
@@ -626,11 +721,11 @@ pub fn monthly_proactive_usage(
         }
     }
 
-    for b in merged_circle_briefings(paths, legacy_conn)?.values() {
-        if b.generated_at_ms >= month_start_ms {
-            total_tokens = total_tokens.saturating_add(b.summary_tokens_used);
-            if b.summary_cost_usd > Decimal::ZERO {
-                total_cost += b.summary_cost_usd;
+    for entry in merged_briefing_usage(paths, legacy_conn)?.values() {
+        if entry.recorded_at_ms >= month_start_ms {
+            total_tokens = total_tokens.saturating_add(entry.tokens_used);
+            if entry.cost_usd > Decimal::ZERO {
+                total_cost += entry.cost_usd;
             }
         }
     }
@@ -1113,6 +1208,156 @@ mod tests {
             b"corrupt-duckdb-bytes"
         );
         assert!(paths.lake_parquet_dir().join("keep.parquet").exists());
+
+        let _ = fs::remove_dir_all(&paths.repo_root);
+    }
+
+    #[tokio::test]
+    async fn same_day_daily_briefing_refresh_three_times_enforces_daily_cap_and_preserves_usage() {
+        use alan_llm::{GenerationResponse, MockLlmProvider, TokenUsage};
+        use alan_os_host::embed::{LlmClient, LlmSource};
+
+        let paths = temp_paths("daily_refresh_3x");
+        let now = store::now_ms();
+        let month_start = proactive::utc_month_start_ms(now);
+
+        let mut cfg = crate::budget::load_budget_config(&paths).unwrap();
+        cfg.daily_briefing_summary_quota = 1;
+        crate::budget::save_budget_config(&paths, &cfg).unwrap();
+
+        let wl = crate::model::WatchlistFile {
+            schema_version: 1,
+            benchmark_symbol: "SPY".to_owned(),
+            default_target_return_pct: Decimal::new(15, 0),
+            companies: vec![crate::model::CompanyEntry {
+                ticker: "COST".to_owned(),
+                name: "Costco Wholesale".to_owned(),
+                bucket: crate::model::Bucket::Core,
+                source: crate::model::DataSource::SecEdgar,
+                cik: Some("0000909832".to_owned()),
+                currency: "USD".to_owned(),
+                circle: "Retail".to_owned(),
+                too_hard_reason: None,
+                assumptions: crate::model::ValuationAssumptions {
+                    multiple_low: Decimal::from(15),
+                    multiple_high: Decimal::from(20),
+                    target_return_pct: Decimal::from(10),
+                    expected_growth_pct: Decimal::from(8),
+                    strike_price_override: None,
+                },
+            }],
+        };
+        store::write_json_atomic(&paths.watchlist_path(), &wl).unwrap();
+
+        let lake = LakeDb::open(&paths).unwrap();
+        // Seed one non-quiet triage hit so Daily briefings are active (non-quiet).
+        lake.upsert_signal_triage(&SignalTriageRecord {
+            signal_id: "sig-daily-cap-1".to_owned(),
+            ticker: "COST".to_owned(),
+            verdict: TriageVerdict::Material,
+            headline: "Membership fee update".to_owned(),
+            rationale: "Pricing power confirmed.".to_owned(),
+            matched_metrics: vec!["renewal_rate".to_owned()],
+            suggested_metrics: vec![],
+            quotes: vec![],
+            fallback_no_metrics_warning: false,
+            model_used: "dry_run".to_owned(),
+            tokens_used: 0,
+            cost_usd: Decimal::ZERO,
+            created_at_ms: now,
+        })
+        .unwrap();
+
+        let mk_resp = |text: &str| GenerationResponse {
+            content: text.to_owned(),
+            thinking: None,
+            thinking_signature: None,
+            redacted_thinking: Vec::new(),
+            tool_calls: Vec::new(),
+            usage: Some(TokenUsage {
+                prompt_tokens: 1_000,
+                cached_prompt_tokens: None,
+                cache_creation_tokens: None,
+                completion_tokens: 200,
+                total_tokens: 1_200,
+                reasoning_tokens: None,
+                cost_usd: None,
+            }),
+            finish_reason: Some("stop".to_owned()),
+            provider_response_id: None,
+            provider_response_status: None,
+            warnings: Vec::new(),
+        };
+
+        // Refresh #1: consumes the 1/day quota and records tokens/USD in briefing_usage.json.
+        let p1 = MockLlmProvider::new().with_response(mk_resp("First daily summary."));
+        let b1 = proactive::generate_and_save_briefing_with_llm(
+            &paths,
+            &lake,
+            BriefingPeriod::Daily,
+            UiLang::En,
+            true,
+            Some(LlmSource::Client(LlmClient::new(p1))),
+        )
+        .await
+        .unwrap();
+        assert!(!b1.is_quiet);
+        assert!(b1.executive_summary.is_some());
+        assert!(b1.summary_tokens_used > 0);
+        let first_tokens = b1.summary_tokens_used;
+        let first_cost = b1.summary_cost_usd;
+        assert_eq!(lake.count_briefing_summaries_today(now).unwrap(), 1);
+
+        // Refresh #2 (same Daily period & briefing_id): quota-blocked, writes executive_summary=None
+        // to circle_briefings.json without erasing briefing_usage.json.
+        let p2 = MockLlmProvider::new().with_response(mk_resp("Must NOT be called on refresh #2."));
+        let b2 = proactive::generate_and_save_briefing_with_llm(
+            &paths,
+            &lake,
+            BriefingPeriod::Daily,
+            UiLang::En,
+            true,
+            Some(LlmSource::Client(LlmClient::new(p2))),
+        )
+        .await
+        .unwrap();
+        assert!(!b2.is_quiet);
+        assert!(b2.executive_summary.is_none());
+        assert_eq!(b2.summary_tokens_used, 0);
+        assert_eq!(lake.count_briefing_summaries_today(now).unwrap(), 1);
+
+        // Refresh #3 (same Daily period & briefing_id): MUST still be blocked (max 1 LLM call/day).
+        let p3 = MockLlmProvider::new().with_response(mk_resp("Must NOT be called on refresh #3."));
+        let b3 = proactive::generate_and_save_briefing_with_llm(
+            &paths,
+            &lake,
+            BriefingPeriod::Daily,
+            UiLang::En,
+            true,
+            Some(LlmSource::Client(LlmClient::new(p3))),
+        )
+        .await
+        .unwrap();
+        assert!(!b3.is_quiet);
+        assert!(b3.executive_summary.is_none());
+        assert_eq!(b3.summary_tokens_used, 0);
+        assert_eq!(lake.count_briefing_summaries_today(now).unwrap(), 1);
+
+        let (pro_tokens, pro_cost) = lake.monthly_proactive_usage(month_start).unwrap();
+        assert_eq!(pro_tokens, first_tokens);
+        assert_eq!(pro_cost, first_cost);
+        drop(lake);
+
+        // Clean DuckDbLakehouse, rebuild, and verify daily count & monthly usage remain intact.
+        clean_storage_category(&paths, None, StorageCategory::DuckDbLakehouse).unwrap();
+        assert!(!paths.lake_db_path().exists());
+        assert!(briefing_usage_path(&paths).exists());
+
+        let rebuilt = LakeDb::open(&paths).unwrap();
+        assert_eq!(rebuilt.count_briefing_summaries_today(now).unwrap(), 1);
+        let (rebuilt_tokens, rebuilt_cost) = rebuilt.monthly_proactive_usage(month_start).unwrap();
+        assert_eq!(rebuilt_tokens, first_tokens);
+        assert_eq!(rebuilt_cost, first_cost);
 
         let _ = fs::remove_dir_all(&paths.repo_root);
     }
