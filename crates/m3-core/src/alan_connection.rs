@@ -227,6 +227,9 @@ struct ConnectionsToml {
     default_profile: Option<String>,
     #[serde(default)]
     profiles: BTreeMap<String, ProfileToml>,
+    /// Preserves top-level Alan Connection Store fields (`credentials`, etc.) on round-trip.
+    #[serde(flatten)]
+    extra: BTreeMap<String, toml::Value>,
 }
 
 fn default_connections_version() -> u32 {
@@ -240,6 +243,9 @@ struct ProfileToml {
     credential_id: Option<String>,
     #[serde(default)]
     settings: BTreeMap<String, String>,
+    /// Preserves profile metadata (`label`, `created_at`, `updated_at`, `source`, etc.).
+    #[serde(flatten)]
+    extra: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -280,9 +286,31 @@ fn managed_auth_json_path(host_root: &Path) -> PathBuf {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct ManagedChatgptTokens {
+    #[serde(default)]
+    access_token: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct ManagedAuthAccount {
     #[serde(default)]
     email: Option<String>,
+    #[serde(default)]
+    account_id: Option<String>,
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    tokens: Option<ManagedChatgptTokens>,
+}
+
+impl ManagedAuthAccount {
+    fn effective_access_token(&self) -> Option<&str> {
+        self.access_token
+            .as_deref()
+            .or_else(|| self.tokens.as_ref().and_then(|t| t.access_token.as_deref()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 /// Subset of Alan's Host Store `auth.json` (both v2 `*_accounts` maps and legacy v1 slots).
@@ -579,7 +607,23 @@ pub fn save_alan_connection_in(
     let mut conns = load_connections(system_root)?;
     let mut secrets = load_secrets(host_root).unwrap_or_default();
 
-    let existing_secret = secrets.secrets.get(&profile_id).cloned();
+    let existing_profile = conns.profiles.get(&profile_id).cloned();
+    let same_provider = existing_profile
+        .as_ref()
+        .and_then(|p| AlanConnectionProvider::parse(&p.provider).ok())
+        == Some(req.provider);
+    let existing_cred_id = if same_provider {
+        existing_profile
+            .as_ref()
+            .and_then(|p| p.credential_id.clone())
+    } else {
+        None
+    };
+    let secret_cred_id = existing_cred_id
+        .clone()
+        .unwrap_or_else(|| profile_id.clone());
+
+    let existing_secret = secrets.secrets.get(&secret_cred_id).cloned();
     let new_secret = non_empty_trimmed(req.api_key.as_deref());
     let effective_secret = new_secret.clone().or(existing_secret);
 
@@ -623,16 +667,24 @@ pub fn save_alan_connection_in(
     }
 
     if let Some(secret_val) = new_secret {
-        secrets.secrets.insert(profile_id.clone(), secret_val);
+        secrets.secrets.insert(secret_cred_id.clone(), secret_val);
         write_toml_atomic(&secrets_toml_path(host_root), &secrets, true)?;
     }
+
+    let final_credential_id = if effective_secret.is_some() {
+        Some(secret_cred_id)
+    } else {
+        existing_cred_id
+    };
+    let preserved_extra = existing_profile.map(|p| p.extra).unwrap_or_default();
 
     conns.profiles.insert(
         profile_id.clone(),
         ProfileToml {
             provider: req.provider.as_str().to_owned(),
-            credential_id: effective_secret.as_ref().map(|_| profile_id.clone()),
+            credential_id: final_credential_id.clone(),
             settings,
+            extra: preserved_extra,
         },
     );
 
@@ -642,10 +694,9 @@ pub fn save_alan_connection_in(
     write_toml_atomic(&connections_toml_path(system_root), &conns, false)?;
 
     let managed_auth = load_managed_auth(host_root);
-    let credential_id = effective_secret.as_ref().map(|_| profile_id.clone());
     let (has_secret, masked_hint) = resolve_profile_readiness(
         req.provider.as_str(),
-        credential_id.as_deref(),
+        final_credential_id.as_deref(),
         &profile_id,
         effective_project_id.as_deref(),
         &secrets,
@@ -756,6 +807,19 @@ pub fn test_alan_connection_in(
     test_with_paths_blocking(&system_owned, &host_owned, profile_owned.as_deref())
 }
 
+fn resolve_gcloud_adc_access_token() -> Option<String> {
+    let out = Command::new("gcloud")
+        .args(["auth", "application-default", "print-access-token"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let token = String::from_utf8(out.stdout).ok()?;
+    let trimmed = token.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 fn test_with_paths_blocking(
     system_root: &Path,
     host_root: &Path,
@@ -763,6 +827,7 @@ fn test_with_paths_blocking(
 ) -> Result<AlanConnectionTestResult> {
     let conns = load_connections(system_root)?;
     let secrets = load_secrets(host_root).unwrap_or_default();
+    let managed_auth = load_managed_auth(host_root);
 
     let target_id = profile_id
         .map(str::trim)
@@ -780,7 +845,11 @@ fn test_with_paths_blocking(
         .credential_id
         .as_deref()
         .unwrap_or(target_id.as_str());
-    let secret = secrets.secrets.get(cred_key).cloned();
+    let secret = secrets
+        .secrets
+        .get(cred_key)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
 
     let base_url = profile
         .settings
@@ -793,38 +862,105 @@ fn test_with_paths_blocking(
         });
     let model = profile.settings.get("model").cloned();
 
-    let probe_url = match provider {
-        AlanConnectionProvider::GoogleVertex => {
-            let loc = profile
-                .settings
-                .get("location")
-                .map(String::as_str)
-                .unwrap_or("global");
-            if loc.eq_ignore_ascii_case("global") {
-                "https://aiplatform.googleapis.com/v1/publishers/google/models".to_owned()
-            } else {
-                format!("https://{loc}-aiplatform.googleapis.com/v1/publishers/google/models")
-            }
-        }
-        _ => {
-            let base = base_url
-                .as_deref()
-                .context("Profile missing base_url")?
-                .trim_end_matches('/');
-            format!("{base}/models")
-        }
-    };
-
     let client = reqwest::blocking::Client::builder()
         .timeout(CONNECTION_TEST_TIMEOUT)
         .build()
         .context("build HTTP probe client")?;
 
+    let (probe_url, req) = match provider {
+        AlanConnectionProvider::Chatgpt => {
+            let acct = managed_auth
+                .chatgpt_account(profile.credential_id.as_deref())
+                .with_context(|| format!("ChatGPT profile `{target_id}` is not signed in"))?;
+            let token = acct.effective_access_token().with_context(|| {
+                format!("ChatGPT profile `{target_id}` has no OAuth access token in auth.json")
+            })?;
+            let base = base_url
+                .as_deref()
+                .context("Profile missing base_url")?
+                .trim_end_matches('/');
+            let url = format!("{base}/models?client_version=0.159.0");
+            let mut rb = client.get(&url).bearer_auth(token);
+            if let Some(acct_id) = acct
+                .account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                rb = rb.header("chatgpt-account-id", acct_id);
+            }
+            (url, rb)
+        }
+        AlanConnectionProvider::GoogleVertex => {
+            if let Some(api_key) = secret.as_deref() {
+                let model_slug = model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(AlanConnectionProvider::GoogleVertex.default_model());
+                let url = format!(
+                    "https://aiplatform.googleapis.com/v1/publishers/google/models/{model_slug}:generateContent"
+                );
+                let rb =
+                    client
+                        .post(&url)
+                        .header("x-goog-api-key", api_key)
+                        .json(&serde_json::json!({
+                            "contents": [{
+                                "role": "user",
+                                "parts": [{ "text": "ping" }]
+                            }]
+                        }));
+                (url, rb)
+            } else {
+                let token = managed_auth
+                    .google_account(profile.credential_id.as_deref())
+                    .and_then(|acct| acct.effective_access_token().map(str::to_owned))
+                    .or_else(resolve_gcloud_adc_access_token)
+                    .with_context(|| {
+                        format!("Google Vertex credentials unavailable for profile `{target_id}`")
+                    })?;
+                let loc = profile
+                    .settings
+                    .get("location")
+                    .map(String::as_str)
+                    .unwrap_or("global");
+                let url = if loc.eq_ignore_ascii_case("global") {
+                    "https://aiplatform.googleapis.com/v1/publishers/google/models".to_owned()
+                } else {
+                    format!("https://{loc}-aiplatform.googleapis.com/v1/publishers/google/models")
+                };
+                let mut rb = client.get(&url).bearer_auth(token);
+                if let Some(pid) = profile
+                    .settings
+                    .get("project_id")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    rb = rb.header("x-goog-user-project", pid);
+                }
+                (url, rb)
+            }
+        }
+        AlanConnectionProvider::OpenRouter
+        | AlanConnectionProvider::OpenAiResponses
+        | AlanConnectionProvider::Magpie => {
+            let base = base_url
+                .as_deref()
+                .context("Profile missing base_url")?
+                .trim_end_matches('/');
+            let url = format!("{base}/models");
+            let mut rb = client.get(&url);
+            if let Some(tok) = secret.as_deref() {
+                rb = rb.bearer_auth(tok);
+            } else if provider.requires_api_key() {
+                bail!("Profile `{target_id}` has no API key configured");
+            }
+            (url, rb)
+        }
+    };
+
     let started = Instant::now();
-    let mut req = client.get(&probe_url);
-    if let Some(tok) = secret.as_deref().filter(|s| !s.trim().is_empty()) {
-        req = req.bearer_auth(tok);
-    }
     let resp = req
         .send()
         .with_context(|| format!("probe request to {probe_url} failed"))?;
@@ -1089,6 +1225,168 @@ mod tests {
         assert_eq!(
             find("vertex-no-project").masked_hint.as_deref(),
             Some("vertex@example.com")
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn save_preserves_shared_store_schema_and_distinct_credential_id() {
+        let (root, sys, host) = temp_store_roots("schema_and_cred_id");
+        let conns_path = connections_toml_path(&sys);
+        fs::create_dir_all(conns_path.parent().unwrap()).unwrap();
+        fs::write(
+            &conns_path,
+            r#"version = 1
+default_profile = "openrouter-main"
+
+[credentials.shared-or-cred]
+kind = "secret_string"
+backend = "file"
+
+[profiles.openrouter-main]
+provider = "openrouter"
+credential_id = "shared-or-cred"
+label = "Primary OpenRouter"
+created_at = "2026-01-01T00:00:00Z"
+source = "alan-cli"
+
+[profiles.openrouter-main.settings]
+model = "moonshotai/kimi-k2.6"
+base_url = "https://openrouter.ai/api/v1"
+
+[profiles.unrelated-profile]
+provider = "magpie"
+label = "Local Magpie"
+source = "alan-cli"
+
+[profiles.unrelated-profile.settings]
+model = "default"
+base_url = "http://127.0.0.1:3425/v1"
+"#,
+        )
+        .unwrap();
+
+        let secrets_path = secrets_toml_path(&host);
+        fs::create_dir_all(secrets_path.parent().unwrap()).unwrap();
+        fs::write(
+            &secrets_path,
+            "[secrets]\nshared-or-cred = \"sk-or-v1-shared-key-9999\"\n",
+        )
+        .unwrap();
+
+        // Updating model without re-entering API key resolves secret via existing credential_id.
+        let updated = save_alan_connection_in(
+            &sys,
+            &host,
+            &SaveAlanConnectionRequest {
+                provider: AlanConnectionProvider::OpenRouter,
+                profile_id: "openrouter-main".to_owned(),
+                model: "anthropic/claude-sonnet-4".to_owned(),
+                base_url: None,
+                api_key: None,
+                project_id: None,
+                location: None,
+                set_as_default: true,
+            },
+        )
+        .unwrap();
+        assert!(updated.has_secret);
+        assert_eq!(updated.masked_hint.as_deref(), Some("sk-o••••9999"));
+
+        // Verify top-level credentials registry and profile metadata survived round-trip.
+        let raw_after = fs::read_to_string(&conns_path).unwrap();
+        let parsed: toml::Value = toml::from_str(&raw_after).unwrap();
+        assert_eq!(
+            parsed["credentials"]["shared-or-cred"]["kind"].as_str(),
+            Some("secret_string")
+        );
+        assert_eq!(
+            parsed["profiles"]["openrouter-main"]["credential_id"].as_str(),
+            Some("shared-or-cred")
+        );
+        assert_eq!(
+            parsed["profiles"]["openrouter-main"]["label"].as_str(),
+            Some("Primary OpenRouter")
+        );
+        assert_eq!(
+            parsed["profiles"]["openrouter-main"]["source"].as_str(),
+            Some("alan-cli")
+        );
+        assert_eq!(
+            parsed["profiles"]["unrelated-profile"]["label"].as_str(),
+            Some("Local Magpie")
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn chatgpt_probe_sends_oauth_bearer_and_account_header() {
+        let (root, sys, host) = temp_store_roots("chatgpt_probe");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut captured = String::new();
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                if let Ok(n) = stream.read(&mut buf) {
+                    captured = String::from_utf8_lossy(&buf[..n]).into_owned();
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"data\":[]}",
+                );
+            }
+            captured
+        });
+
+        fs::create_dir_all(&host).unwrap();
+        fs::write(
+            host.join("auth.json"),
+            r#"{
+                "version": 2,
+                "chatgpt_accounts": {
+                    "chatgpt": {
+                        "email": "munger@example.com",
+                        "account_id": "acct-test-42",
+                        "tokens": { "access_token": "oauth-token-xyz" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        save_alan_connection_in(
+            &sys,
+            &host,
+            &SaveAlanConnectionRequest {
+                provider: AlanConnectionProvider::Chatgpt,
+                profile_id: "chatgpt-local".to_owned(),
+                model: "gpt-5.3-codex".to_owned(),
+                base_url: Some(format!("http://{addr}/backend-api/codex")),
+                api_key: None,
+                project_id: None,
+                location: None,
+                set_as_default: true,
+            },
+        )
+        .unwrap();
+
+        let probe = test_alan_connection_in(&sys, &host, Some("chatgpt-local")).unwrap();
+        assert_eq!(probe.status_code, 200);
+        let req_text = server.join().unwrap();
+        let lower = req_text.to_ascii_lowercase();
+        assert!(
+            req_text.contains("/backend-api/codex/models?client_version=0.159.0"),
+            "unexpected request line: {req_text}"
+        );
+        assert!(
+            lower.contains("authorization: bearer oauth-token-xyz"),
+            "missing OAuth bearer header: {req_text}"
+        );
+        assert!(
+            lower.contains("chatgpt-account-id: acct-test-42"),
+            "missing chatgpt-account-id header: {req_text}"
         );
 
         let _ = fs::remove_dir_all(root);
