@@ -1124,12 +1124,12 @@ pub(crate) fn execute_inbox_triage(
     promote_watch: bool,
 ) -> Result<serde_json::Value> {
     ensure!(
-        LakeDb::open_read_only_if_exists(paths)?.is_some(),
+        m3_core::durable_research::inbox_triage_path(paths).exists()
+            || LakeDb::open_read_only_if_exists(paths)?.is_some(),
         "universe lake has not been synced yet; run `m3 universe sync` first"
     );
     let db = LakeDb::open(paths)?;
-    let now_ms = store::now_ms();
-    let updated = db.triage_signal(signal_id, target_status, now_ms)?;
+    let updated = db.triage_signal(signal_id, target_status, store::now_ms())?;
     ensure!(updated, "signal '{signal_id}' not found in signal_inbox");
 
     let signal = db
