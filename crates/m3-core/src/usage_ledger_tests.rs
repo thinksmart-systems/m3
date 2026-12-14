@@ -337,3 +337,120 @@ fn crash_reclaim_preserves_partial_usage_flags_unknown_and_survives_duckdb_clean
 
     let _ = fs::remove_dir_all(&paths.repo_root);
 }
+
+#[test]
+fn active_replay_non_terminal_finish_and_dry_run_triage_replay_stay_consistent() {
+    let paths = temp_paths("state_consistency");
+    let now = store::now_ms();
+    let month_start = crate::proactive::utc_month_start_ms(now);
+    let db = LakeDb::open(&paths).unwrap();
+
+    // 1. Replaying reserve/insert on an active Running run preserves started_at_ms & partial usage.
+    let mut active = sample_run("run-active-1", "COST", ResearchRunStatus::Running, now);
+    active.input_tokens = 3_000;
+    active.cost_usd = Decimal::new(4, 2);
+    assert_eq!(
+        db.reserve_research_run(&active).unwrap(),
+        ReserveOutcome::ReservedNew
+    );
+
+    let zero_replay = sample_run(
+        "run-active-1",
+        "COST",
+        ResearchRunStatus::Running,
+        now + 9_999,
+    );
+    assert_eq!(
+        db.reserve_research_run(&zero_replay).unwrap(),
+        ReserveOutcome::AlreadyActive
+    );
+    let runs = db.list_research_runs(Some("COST"), 10).unwrap();
+    assert_eq!(runs[0].started_at_ms, now);
+    assert_eq!(runs[0].input_tokens, 3_000);
+    assert_eq!(runs[0].cost_usd, Decimal::new(4, 2));
+
+    // 2. Non-terminal status passed to finish_research_run_with_usage_unknown is rejected.
+    assert!(
+        db.finish_research_run_with_usage_unknown(
+            "run-active-1",
+            ResearchRunStatus::Running,
+            1_000,
+            200,
+            Decimal::new(1, 2),
+            now + 1_000,
+            None,
+            None,
+            "[]",
+            "[]",
+            false,
+        )
+        .is_err()
+    );
+    assert!(
+        db.finish_research_run_with_usage_unknown(
+            "run-active-1",
+            ResearchRunStatus::Reserved,
+            0,
+            0,
+            Decimal::ZERO,
+            now + 1_000,
+            None,
+            None,
+            "[]",
+            "[]",
+            false,
+        )
+        .is_err()
+    );
+
+    // 3. Settling an active run via insert_research_run with terminal status settles BOTH stores.
+    let mut terminal = sample_run(
+        "run-active-1",
+        "COST",
+        ResearchRunStatus::Completed,
+        now + 5_000,
+    );
+    terminal.input_tokens = 7_000;
+    terminal.output_tokens = 1_500;
+    terminal.cost_usd = Decimal::new(9, 2);
+    terminal.finished_at_ms = Some(now + 5_000);
+    assert_eq!(
+        db.reserve_research_run(&terminal).unwrap(),
+        ReserveOutcome::AlreadySettled
+    );
+    let entry = get_usage_entry(&paths, "run-active-1").unwrap().unwrap();
+    assert_eq!(entry.lifecycle, UsageLifecycleState::Completed);
+    assert_eq!(entry.input_tokens, 7_000);
+    assert_eq!(entry.cost_usd, Decimal::new(9, 2));
+
+    // 4. Replaying a zero-usage dry_run upsert_signal_triage does not erase settled usage or quota.
+    let real_triage = SignalTriageRecord {
+        signal_id: "sig-replay-1".to_owned(),
+        ticker: "MCO".to_owned(),
+        verdict: TriageVerdict::Material,
+        headline: "Real LLM triage".to_owned(),
+        rationale: "Confirmed.".to_owned(),
+        matched_metrics: vec![],
+        suggested_metrics: vec![],
+        quotes: vec![],
+        fallback_no_metrics_warning: false,
+        model_used: "gpt-5.4".to_owned(),
+        tokens_used: 550,
+        cost_usd: Decimal::new(3, 2),
+        created_at_ms: now,
+    };
+    db.upsert_signal_triage(&real_triage).unwrap();
+
+    let mut dry_replay = real_triage;
+    dry_replay.model_used = "dry_run".to_owned();
+    dry_replay.tokens_used = 0;
+    dry_replay.cost_usd = Decimal::ZERO;
+    db.upsert_signal_triage(&dry_replay).unwrap();
+
+    assert_eq!(db.count_triages_today(now + 1_000).unwrap(), 1);
+    let (pro_tokens, pro_cost) = db.monthly_proactive_usage(month_start).unwrap();
+    assert_eq!(pro_tokens, 550);
+    assert_eq!(pro_cost, Decimal::new(3, 2));
+
+    let _ = fs::remove_dir_all(&paths.repo_root);
+}

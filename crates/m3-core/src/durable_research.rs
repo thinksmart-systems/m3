@@ -637,7 +637,8 @@ fn merged_briefing_usage(
 }
 
 /// Idempotently reserves or starts a [`ResearchRunRow`] keyed by `run_id`.
-/// Re-submitting an already-settled `run_id` is a no-op and never resets settled usage.
+/// Re-submitting an already-settled `run_id` is a no-op and never resets settled usage;
+/// re-submitting an active `run_id` never wipes partial usage or `started_at_ms`.
 pub fn reserve_research_run(
     paths: &WorkspacePaths,
     legacy_conn: Option<&Connection>,
@@ -652,6 +653,85 @@ pub fn reserve_research_run(
         normalized.ticker = normalized.ticker.trim().to_ascii_uppercase();
         normalized.cost_usd = normalized.cost_usd.normalize();
 
+        if let Some(existing) = map.get_mut(&normalized.run_id) {
+            if existing.status.is_terminal() {
+                return Ok(crate::usage_ledger::ReserveOutcome::AlreadySettled);
+            }
+            if normalized.status.is_terminal() {
+                existing.status = normalized.status;
+                existing.input_tokens = existing.input_tokens.max(normalized.input_tokens);
+                existing.output_tokens = existing.output_tokens.max(normalized.output_tokens);
+                existing.cost_usd = existing.cost_usd.max(normalized.cost_usd).normalize();
+                existing.finished_at_ms =
+                    normalized.finished_at_ms.or(Some(normalized.started_at_ms));
+                existing.error = normalized.error.or_else(|| existing.error.clone());
+                existing.memo_path = normalized.memo_path.or_else(|| existing.memo_path.clone());
+                let (ticker, model, started, finished) = (
+                    existing.ticker.clone(),
+                    existing.model.clone(),
+                    existing.started_at_ms,
+                    existing.finished_at_ms.unwrap_or(existing.started_at_ms),
+                );
+                let (fin_in, fin_out, fin_cost, err_opt) = (
+                    existing.input_tokens,
+                    existing.output_tokens,
+                    existing.cost_usd,
+                    existing.error.clone(),
+                );
+                save_research_runs_map(paths, &map)?;
+                let _ = crate::usage_ledger::settle_research_run_unlocked(
+                    paths,
+                    &normalized.run_id,
+                    &ticker,
+                    &model,
+                    normalized.status,
+                    started,
+                    finished,
+                    fin_in,
+                    fin_out,
+                    fin_cost,
+                    false,
+                    err_opt.as_deref(),
+                )?;
+                return Ok(crate::usage_ledger::ReserveOutcome::AlreadySettled);
+            }
+            if existing.status == ResearchRunStatus::Reserved
+                && normalized.status == ResearchRunStatus::Running
+            {
+                existing.status = ResearchRunStatus::Running;
+                existing.input_tokens = existing.input_tokens.max(normalized.input_tokens);
+                existing.output_tokens = existing.output_tokens.max(normalized.output_tokens);
+                existing.cost_usd = existing.cost_usd.max(normalized.cost_usd).normalize();
+                if !normalized.model.trim().is_empty() {
+                    existing.model = normalized.model.clone();
+                }
+                let (ticker, model, started, fin_in, fin_out, fin_cost, err_opt) = (
+                    existing.ticker.clone(),
+                    existing.model.clone(),
+                    existing.started_at_ms,
+                    existing.input_tokens,
+                    existing.output_tokens,
+                    existing.cost_usd,
+                    existing.error.clone(),
+                );
+                save_research_runs_map(paths, &map)?;
+                let _ = crate::usage_ledger::sync_research_run_insert_unlocked(
+                    paths,
+                    &normalized.run_id,
+                    &ticker,
+                    &model,
+                    ResearchRunStatus::Running,
+                    started,
+                    None,
+                    fin_in,
+                    fin_out,
+                    fin_cost,
+                    err_opt.as_deref(),
+                )?;
+            }
+            return Ok(crate::usage_ledger::ReserveOutcome::AlreadyActive);
+        }
+
         let outcome = crate::usage_ledger::sync_research_run_insert_unlocked(
             paths,
             &normalized.run_id,
@@ -665,18 +745,6 @@ pub fn reserve_research_run(
             normalized.cost_usd,
             normalized.error.as_deref(),
         )?;
-
-        if let Some(existing) = map.get(&normalized.run_id)
-            && existing.status.is_terminal()
-        {
-            return Ok(crate::usage_ledger::ReserveOutcome::AlreadySettled);
-        }
-        if let Some(existing) = map.get(&normalized.run_id)
-            && existing.status == ResearchRunStatus::Running
-            && normalized.status == ResearchRunStatus::Reserved
-        {
-            return Ok(crate::usage_ledger::ReserveOutcome::AlreadyActive);
-        }
         map.insert(normalized.run_id.clone(), normalized);
         save_research_runs_map(paths, &map)?;
         Ok(outcome)
@@ -711,6 +779,10 @@ pub fn finish_research_run_detailed(
     citations_json: &str,
     usage_unknown: bool,
 ) -> Result<crate::usage_ledger::SettleOutcome> {
+    anyhow::ensure!(
+        status.is_terminal(),
+        "finish_research_run requires a terminal status (completed|failed|blocked_budget), got '{status}'"
+    );
     with_store_write_lock(paths, || {
         if let Some(conn) = legacy_conn {
             migrate_from_conn_unlocked(paths, conn)?;
@@ -944,6 +1016,22 @@ pub fn upsert_signal_triage(
         let mut normalized = record.clone();
         normalized.ticker = normalized.ticker.trim().to_ascii_uppercase();
         normalized.cost_usd = normalize_usd_cost(normalized.cost_usd);
+        if let Some(existing) = map.get(&normalized.signal_id) {
+            normalized.tokens_used = existing.tokens_used.max(normalized.tokens_used);
+            normalized.cost_usd = existing.cost_usd.max(normalized.cost_usd).normalize();
+            let existing_is_llm = !matches!(
+                existing.model_used.trim().to_ascii_lowercase().as_str(),
+                "dry_run" | "deterministic"
+            );
+            let incoming_is_dry = matches!(
+                normalized.model_used.trim().to_ascii_lowercase().as_str(),
+                "dry_run" | "deterministic"
+            );
+            if existing_is_llm && incoming_is_dry {
+                normalized.model_used = existing.model_used.clone();
+                normalized.created_at_ms = existing.created_at_ms;
+            }
+        }
         let _ = crate::usage_ledger::sync_signal_triage_unlocked(paths, &normalized)?;
         map.insert(normalized.signal_id.clone(), normalized);
         save_signal_triages_map(paths, &map)
