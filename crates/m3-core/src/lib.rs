@@ -21,6 +21,7 @@ pub mod domain_types;
 pub mod durable_research;
 pub mod edgar;
 pub mod events;
+pub mod evidence_snapshot;
 pub mod feynman;
 pub mod i18n;
 pub mod industry;

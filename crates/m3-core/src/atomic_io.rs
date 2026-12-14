@@ -91,6 +91,7 @@ mod tests {
             benchmark_price: None,
             rationale: "Waiting for wider margin of safety".to_owned(),
             falsification_trigger: "Renewal rate < 88%".to_owned(),
+            evidence_snapshot_id: None,
         }
     }
 

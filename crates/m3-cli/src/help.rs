@@ -112,6 +112,7 @@ COMMANDS:
   System & Maintenance:
     storage           Inspect and clean local SEC/DuckDB/cache storage footprint
     backup            Create, verify, and safely restore protected workspace backups
+    evidence          List and verify immutable point-in-time evidence snapshots
     doctor            Check binary, workspace, lakehouse, storage, and host tools
     workspace         Show or set persistent workbench root path
     update            Check or apply signed/verified macOS app & CLI updates
@@ -556,6 +557,23 @@ EXAMPLES:
   m3 backup verify ~/Desktop/m3-backup-2026-12-14
   m3 backup restore ~/Desktop/m3-backup-2026-12-14 --target /tmp/m3-restored-copy
   m3 backup restore ~/Desktop/m3-backup-2026-12-14 --target ~/Documents/m3-workbench --replace
+"
+        }
+        "evidence" => {
+            "m3 evidence — List and verify immutable point-in-time evidence snapshots
+
+USAGE:
+  m3 evidence list [TICKER]
+  m3 evidence show <SNAPSHOT_ID>
+
+SUBCOMMANDS:
+  list                List captured evidence snapshots (optionally filtered by ticker)
+  show                Verify SHA-256 integrity and print full evidence snapshot JSON
+
+EXAMPLES:
+  m3 evidence list
+  m3 evidence list COST
+  m3 evidence show ev-0123456789abcdef01234567
 "
         }
         "doctor" => {
