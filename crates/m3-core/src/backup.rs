@@ -104,9 +104,16 @@ fn validate_relative_path(raw: &str) -> Result<PathBuf> {
         "backup manifest path `{raw}` contains forbidden characters"
     );
     let mut clean = PathBuf::new();
+    let mut parts = Vec::new();
     for component in Path::new(raw).components() {
         match component {
-            Component::Normal(part) => clean.push(part),
+            Component::Normal(part) => {
+                let seg = part
+                    .to_str()
+                    .with_context(|| format!("backup manifest path `{raw}` is not valid UTF-8"))?;
+                clean.push(part);
+                parts.push(seg);
+            }
             Component::ParentDir => {
                 bail!("backup manifest path `{raw}` contains forbidden path traversal (`..`)");
             }
@@ -118,6 +125,11 @@ fn validate_relative_path(raw: &str) -> Result<PathBuf> {
             }
         }
     }
+    let canonical = parts.join("/");
+    ensure!(
+        canonical == raw,
+        "backup manifest path `{raw}` must be in canonical POSIX form (`{canonical}`)"
+    );
     ensure!(
         PROTECTED_PREFIXES
             .iter()
@@ -143,30 +155,70 @@ fn check_no_symlink_components(base: &Path, rel: &Path) -> Result<fs::Metadata> 
         .with_context(|| format!("missing or unreadable path {}", cursor.display()))
 }
 
+fn resolve_path_via_existing_ancestor(path: &Path) -> Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("resolve current working directory")?
+            .join(path)
+    };
+    let mut tail = Vec::new();
+    let mut cursor = abs.as_path();
+    while fs::symlink_metadata(cursor).is_err() {
+        let Some(name) = cursor.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        cursor = parent;
+    }
+    let mut resolved = fs::canonicalize(cursor).unwrap_or_else(|_| cursor.to_path_buf());
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
 fn ensure_not_inside_protected_root(dest_dir: &Path, protected_root: &Path) -> Result<()> {
     let Ok(canon_protected) = fs::canonicalize(protected_root) else {
         return Ok(());
     };
-    let probe = if dest_dir.exists() {
-        fs::canonicalize(dest_dir).ok()
-    } else {
-        dest_dir
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .and_then(|p| fs::canonicalize(p).ok())
-            .map(|parent| {
-                dest_dir
-                    .file_name()
-                    .map_or(parent.clone(), |name| parent.join(name))
-            })
-    };
-    if let Some(canon_dest) = probe {
-        ensure!(
-            !canon_dest.starts_with(&canon_protected),
-            "backup destination {} must not be inside protected directory {}",
-            dest_dir.display(),
-            protected_root.display()
-        );
+    let resolved_dest = resolve_path_via_existing_ancestor(dest_dir)?;
+    ensure!(
+        !resolved_dest.starts_with(&canon_protected),
+        "backup destination {} must not be inside protected directory {}",
+        dest_dir.display(),
+        protected_root.display()
+    );
+    Ok(())
+}
+
+fn ensure_no_symlink_on_target_prefix(target_root: &Path, rel_prefix: &str) -> Result<()> {
+    let mut cursor = target_root.to_path_buf();
+    for part in rel_prefix.split('/') {
+        cursor.push(part);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                ensure!(
+                    !meta.file_type().is_symlink(),
+                    "refusing to restore across symlink at {}",
+                    cursor.display()
+                );
+                ensure!(
+                    meta.is_dir(),
+                    "expected directory at restore target path {}",
+                    cursor.display()
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("inspect restore target path {}", cursor.display()));
+            }
+        }
     }
     Ok(())
 }
@@ -536,7 +588,15 @@ fn stage_backup_files(
 }
 
 fn swap_protected_subtrees(staging_root: &Path, target_root: &Path) -> Result<()> {
-    let rollback_root = atomic_temp_path(&target_root.join("restore-rollback"));
+    for rel_prefix in PROTECTED_PREFIXES {
+        ensure_no_symlink_on_target_prefix(target_root, rel_prefix)?;
+    }
+    let target_name = target_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("workspace");
+    let rollback_root =
+        atomic_temp_path(&target_root.with_file_name(format!("{target_name}.restore-rollback")));
     fs::create_dir_all(&rollback_root)
         .with_context(|| format!("create rollback staging dir {}", rollback_root.display()))?;
 
@@ -553,7 +613,7 @@ fn swap_protected_subtrees(staging_root: &Path, target_root: &Path) -> Result<()
             let staged_sub = staging_root.join(rel_prefix);
             let rollback_slot = rollback_root.join(format!("slot-{idx}"));
 
-            let moved_old = if target_sub.exists() {
+            let moved_old = if fs::symlink_metadata(&target_sub).is_ok() {
                 fs::rename(&target_sub, &rollback_slot).with_context(|| {
                     format!(
                         "move existing {} to rollback slot before restore",
@@ -674,20 +734,24 @@ pub fn restore_workspace_backup(
                 fs::create_dir_all(target_root)
                     .with_context(|| format!("create restore target {}", target_root.display()))?;
             }
+            let canon_target = fs::canonicalize(target_root).with_context(|| {
+                format!("canonicalize restore target {}", target_root.display())
+            })?;
+            for rel_prefix in PROTECTED_PREFIXES {
+                ensure_no_symlink_on_target_prefix(&canon_target, rel_prefix)?;
+            }
 
-            let target_paths = WorkspacePaths::from_root(target_root.to_path_buf());
-            let has_existing_protected = target_paths.workbench_dir.exists()
-                || target_paths.lake_preserved_raw_sec_dir().exists();
+            let target_paths = WorkspacePaths::from_root(canon_target.clone());
+            let has_existing_protected = fs::symlink_metadata(&target_paths.workbench_dir).is_ok()
+                || fs::symlink_metadata(target_paths.lake_preserved_raw_sec_dir()).is_ok();
             let safety_snapshot_dir = if has_existing_protected {
-                let target_name = target_root
+                let target_name = canon_target
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("workspace");
-                let snap_dir = target_root.with_file_name(format!(
-                    "{target_name}.pre-restore-{}-{}",
-                    now_ms(),
-                    std::process::id()
-                ));
+                let snap_dir = atomic_temp_path(
+                    &canon_target.with_file_name(format!("{target_name}.pre-restore-{}", now_ms())),
+                );
                 create_workspace_backup(&target_paths, &snap_dir)
                     .context("create pre-restore safety snapshot")?;
                 Some(snap_dir)
@@ -695,18 +759,18 @@ pub fn restore_workspace_backup(
                 None
             };
 
-            let staging_root = atomic_temp_path(target_root);
+            let staging_root = atomic_temp_path(&canon_target);
             if let Err(err) = stage_backup_files(backup_dir, &manifest, &staging_root) {
                 let _ = fs::remove_dir_all(&staging_root);
                 return Err(err);
             }
-            let swap_res = swap_protected_subtrees(&staging_root, target_root);
+            let swap_res = swap_protected_subtrees(&staging_root, &canon_target);
             let _ = fs::remove_dir_all(&staging_root);
             swap_res?;
 
             Ok(BackupRestoreReport {
                 backup_dir: backup_dir.to_path_buf(),
-                target_root: target_root.to_path_buf(),
+                target_root: canon_target,
                 mode,
                 restored_files: verified.verified_files,
                 restored_bytes: verified.total_bytes,
@@ -933,6 +997,68 @@ mod tests {
             .err()
             .context("unexpected file must be rejected")?;
         assert!(extra_err.to_string().contains("unexpected file"));
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn nested_recursive_dest_non_canonical_manifest_and_target_symlinks_are_rejected() -> Result<()>
+    {
+        let base = temp_test_dir("edge-cases");
+        let src_root = base.join("src-ws");
+        let src_paths = seed_sample_workspace(&src_root)?;
+
+        // 1. Nested non-existent destination inside protected workbench/ must be rejected.
+        let nested_dest = src_paths.workbench_dir.join("backups/2026/v1");
+        let nested_err = create_workspace_backup(&src_paths, &nested_dest)
+            .err()
+            .context("nested destination inside workbench must be rejected")?;
+        assert!(nested_err.to_string().contains("must not be inside"));
+        assert!(!src_paths.workbench_dir.join("backups").exists());
+
+        // 2. Non-canonical duplicate manifest paths (`workbench//watchlist.json`) must be rejected.
+        let backup_dir = base.join("dup-backup");
+        let created = create_workspace_backup(&src_paths, &backup_dir)?;
+        let mut bad_manifest = created.manifest.clone();
+        let wl = bad_manifest
+            .files
+            .iter()
+            .find(|f| f.relative_path == "workbench/watchlist.json")
+            .cloned()
+            .context("expected watchlist entry")?;
+        bad_manifest.total_bytes += wl.byte_len;
+        bad_manifest.files.push(BackupFileEntry {
+            relative_path: "workbench//watchlist.json".to_owned(),
+            byte_len: wl.byte_len,
+            sha256: wl.sha256,
+        });
+        write_json_atomic(&backup_dir.join(BACKUP_MANIFEST_FILE), &bad_manifest)?;
+        let canon_err = verify_workspace_backup(&backup_dir)
+            .err()
+            .context("non-canonical manifest path must be rejected")?;
+        assert!(canon_err.to_string().contains("canonical POSIX form"));
+
+        // 3. Broken symlink at target protected subtree must be rejected by ReplaceExisting.
+        #[cfg(unix)]
+        {
+            let clean_backup = base.join("clean-backup");
+            create_workspace_backup(&src_paths, &clean_backup)?;
+            let symlink_target = base.join("symlink-ws");
+            fs::create_dir_all(&symlink_target)?;
+            std::os::unix::fs::symlink(
+                base.join("nonexistent-target"),
+                symlink_target.join("workbench"),
+            )?;
+            let sym_err = restore_workspace_backup(
+                &clean_backup,
+                &symlink_target,
+                RestoreMode::ReplaceExisting,
+            )
+            .err()
+            .context("broken symlink at workbench must be rejected")?;
+            assert!(sym_err.to_string().contains("symlink"));
+        }
 
         let _ = fs::remove_dir_all(&base);
         Ok(())
