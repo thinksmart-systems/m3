@@ -245,7 +245,8 @@ pub struct UnderstandingVersion {
     pub change_summary: String,
 }
 
-/// Per-company durable understanding record with active unconfirmed draft and append-only history.
+/// Per-company durable understanding record with active unconfirmed draft, append-only
+/// archived draft history, and immutable confirmed/superseded/revoked judgment history.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompanyUnderstandingRecord {
     pub schema_version: u32,
@@ -253,6 +254,8 @@ pub struct CompanyUnderstandingRecord {
     pub current_version: u64,
     #[serde(default)]
     pub active_draft: Option<UnderstandingVersion>,
+    #[serde(default)]
+    pub draft_history: Vec<UnderstandingVersion>,
     #[serde(default)]
     pub history: Vec<UnderstandingVersion>,
 }
@@ -264,6 +267,7 @@ impl CompanyUnderstandingRecord {
             ticker,
             current_version: 0,
             active_draft: None,
+            draft_history: Vec::new(),
             history: Vec::new(),
         }
     }
@@ -367,13 +371,22 @@ pub fn save_understanding_draft(
 
         let now = store::now_ms();
         let next_version = record.current_version.saturating_add(1);
+        let merged_notes = match record.active_draft.take() {
+            Some(mut outgoing) => {
+                let merged = merge_notes_with_draft(&req.notes, &outgoing.notes);
+                outgoing.status = JudgmentStatus::Superseded;
+                record.draft_history.push(outgoing);
+                merged
+            }
+            None => normalize_notes(&req.notes),
+        };
         record.current_version = next_version;
         record.active_draft = Some(UnderstandingVersion {
             version: next_version,
             ticker: ticker.clone(),
             understanding: req.understanding,
             willing_to_own: req.willing_to_own,
-            notes: normalize_notes(&req.notes),
+            notes: merged_notes,
             origin: req.origin,
             status: JudgmentStatus::Draft,
             evidence_snapshot_id: None,
@@ -445,12 +458,16 @@ pub fn confirm_understanding(
 
         let now = store::now_ms();
         let next_version = record.current_version.saturating_add(1);
-        let merged_notes = match record.active_draft.as_ref() {
-            Some(draft) => merge_notes_with_draft(&req.notes, &draft.notes),
+        let merged_notes = match record.active_draft.take() {
+            Some(mut draft) => {
+                let merged = merge_notes_with_draft(&req.notes, &draft.notes);
+                draft.status = JudgmentStatus::Superseded;
+                record.draft_history.push(draft);
+                merged
+            }
             None => normalize_notes(&req.notes),
         };
         record.current_version = next_version;
-        record.active_draft = None;
         record.history.push(UnderstandingVersion {
             version: next_version,
             ticker: ticker.clone(),
@@ -959,15 +976,53 @@ mod tests {
         .unwrap();
         assert_eq!(with_counter_draft.current_version, 2);
 
+        // Saving a follow-up draft with only a new next_question archives the prior draft
+        // in draft_history AND preserves its counterevidence in the new active_draft.
+        let follow_up_draft = save_understanding_draft(
+            &paths,
+            &DraftUnderstandingRequest {
+                ticker: "MCO".to_owned(),
+                expected_version: 2,
+                origin: JudgmentOrigin::HumanDirect,
+                understanding: UnderstandingLevel::NotYet,
+                willing_to_own: OwnershipWillingness::Undecided,
+                notes: SixQuestionNotes {
+                    next_question: Some("Verify European fee-cap precedent".to_owned()),
+                    ..SixQuestionNotes::default()
+                },
+                change_summary: "Updated next question".to_owned(),
+            },
+        )
+        .unwrap();
+        assert_eq!(follow_up_draft.current_version, 3);
+        assert_eq!(follow_up_draft.draft_history.len(), 1);
+        assert_eq!(
+            follow_up_draft.draft_history[0].status,
+            JudgmentStatus::Superseded
+        );
+        assert_eq!(
+            follow_up_draft.draft_history[0].notes.falsification_facts,
+            vec!["New regulator caps rating fees".to_owned()]
+        );
+        assert_eq!(
+            follow_up_draft
+                .active_draft
+                .as_ref()
+                .unwrap()
+                .notes
+                .falsification_facts,
+            vec!["New regulator caps rating fees".to_owned()]
+        );
+
         let mco_revoked = revoke_understanding(
             &paths,
             "MCO",
-            2,
+            3,
             JudgmentOrigin::HumanDirect,
             "Need to re-verify moat after new filing",
         )
         .unwrap();
-        assert_eq!(mco_revoked.current_version, 3);
+        assert_eq!(mco_revoked.current_version, 4);
         assert_eq!(mco_revoked.history.len(), 2);
         assert_eq!(mco_revoked.history[0].status, JudgmentStatus::Superseded);
         assert!(mco_revoked.history[0].confirmed_at_ms.is_some());
@@ -980,7 +1035,7 @@ mod tests {
         );
         assert_eq!(
             mco_revoked.history[1].notes.next_question.as_deref(),
-            Some("Quantify fee cap impact on EBIT")
+            Some("Verify European fee-cap precedent")
         );
         assert!(mco_revoked.active_draft.is_some());
         assert!(!is_owner_eligible(&mco_revoked));
