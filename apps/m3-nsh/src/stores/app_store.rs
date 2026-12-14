@@ -1129,31 +1129,32 @@ impl AppStore {
         let ticker_upper = upper.clone();
         run_blocking_result(
             move || {
-                let mut research_runs = Vec::new();
-                let mut peers = None;
-                let mut similar_hits = Vec::new();
-                let mut budget_report = None;
-
-                if let Ok(Some(db)) = LakeDb::open_read_only_if_exists(&paths) {
-                    research_runs = db
-                        .list_research_runs(Some(&ticker_upper), 8)
-                        .unwrap_or_default();
-                    peers = db.query_peers(&ticker_upper, 6).ok();
-                    similar_hits = db
-                        .search_similar(
-                            &ticker_upper,
-                            true,
-                            &SimilarSearchFilter {
-                                exclude_financials: true,
-                                limit: 5,
-                                ..Default::default()
-                            },
+                let (research_runs, peers, similar_hits, budget_report) =
+                    if let Ok(Some(db)) = LakeDb::open_read_only_if_exists(&paths) {
+                        (
+                            db.list_research_runs(Some(&ticker_upper), 8)
+                                .unwrap_or_default(),
+                            db.query_peers(&ticker_upper, 6).ok(),
+                            db.search_similar(
+                                &ticker_upper,
+                                true,
+                                &SimilarSearchFilter {
+                                    exclude_financials: true,
+                                    limit: 5,
+                                    ..Default::default()
+                                },
+                            )
+                            .unwrap_or_default(),
+                            db.budget_status_report(&paths).ok(),
                         )
-                        .unwrap_or_default();
-                    budget_report = db.budget_status_report(&paths).ok();
-                } else if let Ok(report) = lake_l2::load_budget_status_report(&paths) {
-                    budget_report = Some(report);
-                }
+                    } else {
+                        let (runs, budget) = m3_core::durable_research::load_research_desk_fallback(
+                            &paths,
+                            &ticker_upper,
+                            8,
+                        );
+                        (runs, None, Vec::new(), budget)
+                    };
 
                 (
                     ticker_upper,
@@ -5777,14 +5778,13 @@ impl AppStore {
             return;
         }
         let paths = self.paths.get_untracked();
-        let Ok(Some(db)) = LakeDb::open_read_only_if_exists(&paths) else {
-            self.briefings.set(Vec::new());
-            self.signal_triages.set(Vec::new());
-            self.selected_briefing_id.set(None);
-            return;
+        let (briefings, triages) = match LakeDb::open_read_only_if_exists(&paths) {
+            Ok(Some(db)) => (
+                db.list_circle_briefings(None, 24).unwrap_or_default(),
+                db.list_signal_triages(None, None, 200).unwrap_or_default(),
+            ),
+            _ => m3_core::durable_research::load_proactive_snapshot(&paths),
         };
-        let briefings = db.list_circle_briefings(None, 24).unwrap_or_default();
-        let triages = db.list_signal_triages(None, None, 200).unwrap_or_default();
         self.apply_proactive_snapshot(briefings, triages);
     }
 
@@ -5801,7 +5801,7 @@ impl AppStore {
         run_blocking_result(
             move || {
                 let Ok(Some(db)) = LakeDb::open_read_only_if_exists(&paths) else {
-                    return (Vec::new(), Vec::new());
+                    return m3_core::durable_research::load_proactive_snapshot(&paths);
                 };
                 let briefings = db.list_circle_briefings(None, 24).unwrap_or_default();
                 let triages = db.list_signal_triages(None, None, 200).unwrap_or_default();
