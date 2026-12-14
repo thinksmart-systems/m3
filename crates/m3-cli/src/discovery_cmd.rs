@@ -2,12 +2,55 @@
 
 use anyhow::{Context, Result, bail};
 use m3_core::{
+    app_config::{self, M3Paths},
     discovery::{self, DiscoveryOptions},
     store::WorkspacePaths,
 };
 use serde_json::json;
+use std::path::PathBuf;
 
 const DISCOVERY_USAGE: &str = "usage: m3 discovery [--limit N] [--query TEXT] [--demo] [--exclude TICKER] [--scanning] [--offline REASON]";
+
+/// Resolves the target workspace root for `m3 discovery` without ever initializing
+/// or mutating `workbench/watchlist.json`, `workbench/dossiers/`, or `workbench/journal.json`.
+fn resolve_discovery_workspace_root(m3_paths: &M3Paths) -> PathBuf {
+    if let Ok(explicit) = std::env::var("M3_REPO_ROOT") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            return path.canonicalize().unwrap_or(path);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            if ancestor.join("workbench/watchlist.json").exists()
+                || ancestor.join("data/munger/lake/m3.duckdb").exists()
+            {
+                return ancestor
+                    .canonicalize()
+                    .unwrap_or_else(|_| ancestor.to_path_buf());
+            }
+        }
+    }
+    if let Some(configured) = app_config::read_workspace_root_with_paths(m3_paths) {
+        return configured;
+    }
+    m3_paths.default_workspace_dir()
+}
+
+pub(crate) fn cmd_discovery_standalone(args: &[String]) -> Result<serde_json::Value> {
+    let m3_paths = M3Paths::resolve()?;
+    cmd_discovery_standalone_with_paths(&m3_paths, args)
+}
+
+fn cmd_discovery_standalone_with_paths(
+    m3_paths: &M3Paths,
+    args: &[String],
+) -> Result<serde_json::Value> {
+    let root = resolve_discovery_workspace_root(m3_paths);
+    let paths = WorkspacePaths::from_root(root);
+    cmd_discovery(&paths, args)
+}
 
 pub(crate) fn cmd_discovery(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value> {
     let mut options = DiscoveryOptions::default();
@@ -136,5 +179,37 @@ mod tests {
         assert!(!paths.lake_db_path().exists());
 
         let _ = fs::remove_dir_all(&paths.repo_root);
+    }
+
+    #[test]
+    fn cli_discovery_standalone_never_initializes_unconfigured_default_workspace() {
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "m3_cli_discovery_standalone_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let m3_paths = M3Paths {
+            config_dir: base.join("config"),
+            data_dir: base.join("data"),
+        };
+
+        // Run both default discovery and `--demo` through the standalone CLI entry resolver.
+        let empty = cmd_discovery_standalone_with_paths(&m3_paths, &[]).unwrap();
+        assert_eq!(empty["ok"], true);
+        assert_eq!(empty["data"]["mutates_personal_watchlist"], false);
+
+        let demo = cmd_discovery_standalone_with_paths(&m3_paths, &["--demo".to_owned()]).unwrap();
+        assert_eq!(demo["ok"], true);
+        assert_eq!(demo["data"]["demo_mode"], true);
+
+        // Neither the default workspace dir nor any personal files were created.
+        let default_ws = m3_paths.default_workspace_dir();
+        assert!(!default_ws.exists());
+        assert!(!default_ws.join("workbench/watchlist.json").exists());
+        assert!(!default_ws.join("workbench/dossiers").exists());
+        assert!(!default_ws.join("workbench/journal.json").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

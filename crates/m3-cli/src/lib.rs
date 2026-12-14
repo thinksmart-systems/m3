@@ -113,7 +113,6 @@ fn maybe_handle_help(args: &[String], format: OutputFormat) -> Option<i32> {
 /// print the output to stdout, and return the process exit code (`0` or `1`).
 pub fn run_cli_args(args: &[String]) -> Result<i32> {
     let (format, forwarded) = extract_global_format(args);
-
     if forwarded == ["-V"] {
         println!("m3 {}", update::current_binary_version());
         return Ok(0);
@@ -125,17 +124,18 @@ pub fn run_cli_args(args: &[String]) -> Result<i32> {
     if let Some(help_code) = maybe_handle_help(&forwarded, format) {
         return Ok(help_code);
     }
-
     if forwarded.first().map(String::as_str) == Some("mcp") {
         return mcp::run_cli_mcp(&forwarded[1..]);
     }
-
+    if forwarded.first().map(String::as_str) == Some("discovery") {
+        let res = discovery_cmd::cmd_discovery_standalone(&forwarded[1..]);
+        return Ok(print_cli_result(res, format));
+    }
     if !forwarded.is_empty()
         && let Some(standalone) = run_standalone(&forwarded)
     {
         return Ok(print_cli_result(standalone, format));
     }
-
     let repo_root = store::resolve_repo_root()?;
     let paths = WorkspacePaths::from_root(repo_root);
     Ok(print_cli_result(run(&paths, &forwarded), format))

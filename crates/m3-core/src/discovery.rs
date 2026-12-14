@@ -182,7 +182,7 @@ fn build_discovery_feed_from_lake(
         query: options.query.clone(),
         sort_by: UniverseSortBy::QualityScore,
         sort_asc: false,
-        limit: 500,
+        limit: usize::MAX,
         ..UniverseFilter::default()
     };
     let rows = lake.screen_universe(&filter)?;
