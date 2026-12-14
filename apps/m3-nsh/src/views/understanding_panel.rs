@@ -261,28 +261,51 @@ fn render_version_block(
                 .text_color(rgb(INK_HERO)),
         );
 
-    if !ver.notes.how_it_makes_money.is_empty() {
-        block = block.child(
-            text(format!(
-                "{} {}",
-                l.t("怎么赚钱：", "How it makes money:"),
-                ver.notes.how_it_makes_money
-            ))
-            .font_family(FONT_UI)
-            .text_size(px(TEXT_XS))
-            .text_color(rgb(INK_PRIMARY)),
-        );
+    for (zh, en, val) in [
+        (
+            "怎么赚钱：",
+            "How it makes money:",
+            ver.notes.how_it_makes_money.as_str(),
+        ),
+        (
+            "客户为何留下：",
+            "Why customers stay:",
+            ver.notes.why_customers_stay.as_str(),
+        ),
+        (
+            "对手为何难替代：",
+            "Why competitors can't replace:",
+            ver.notes.why_competitors_cant_replace.as_str(),
+        ),
+        (
+            "钱最后去哪了：",
+            "Where cash goes:",
+            ver.notes.where_cash_goes.as_str(),
+        ),
+        (
+            "管理层可信度：",
+            "Management trust:",
+            ver.notes.management_trust.as_str(),
+        ),
+    ] {
+        if !val.is_empty() {
+            block = block.child(
+                text(format!("{} {val}", l.t(zh, en)))
+                    .font_family(FONT_UI)
+                    .text_size(px(TEXT_XS))
+                    .text_color(rgb(INK_PRIMARY)),
+            );
+        }
     }
-    if !ver.notes.why_customers_stay.is_empty() {
+    if let Some(ref missing) = ver.notes.missing_knowledge {
         block = block.child(
             text(format!(
-                "{} {}",
-                l.t("客户为何留下：", "Why customers stay:"),
-                ver.notes.why_customers_stay
+                "{} {missing}",
+                l.t("尚缺知识/证据：", "Missing knowledge:")
             ))
             .font_family(FONT_UI)
             .text_size(px(TEXT_XS))
-            .text_color(rgb(INK_PRIMARY)),
+            .text_color(rgb(GOLD_FG)),
         );
     }
     if let Some(ref reason) = ver.notes.rejection_reason {
@@ -306,6 +329,22 @@ fn render_version_block(
             .font_family(FONT_UI)
             .text_size(px(TEXT_XS))
             .text_color(rgb(INK_SECONDARY)),
+        );
+    }
+    if let Some(ref next_q) = ver.notes.next_question {
+        block = block.child(
+            text(format!("{} {next_q}", l.t("下一问：", "Next question:")))
+                .font_family(FONT_UI)
+                .text_size(px(TEXT_XS))
+                .text_color(rgb(GOLD_FG)),
+        );
+    }
+    if let Some(ref review_at) = ver.notes.review_at_hint {
+        block = block.child(
+            text(format!("{} {review_at}", l.t("复查时点：", "Review at:")))
+                .font_family(FONT_MONO_NUM)
+                .text_size(px(TEXT_XS))
+                .text_color(rgb(INK_MUTED)),
         );
     }
 
