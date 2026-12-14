@@ -605,7 +605,7 @@ pub fn save_alan_connection_in(
 ) -> Result<AlanConnectionProfileSummary> {
     let profile_id = sanitize_profile_id(&req.profile_id)?;
     let mut conns = load_connections(system_root)?;
-    let mut secrets = load_secrets(host_root).unwrap_or_default();
+    let mut secrets = load_secrets(host_root)?;
 
     let existing_profile = conns.profiles.get(&profile_id).cloned();
     let same_provider = existing_profile
@@ -623,7 +623,11 @@ pub fn save_alan_connection_in(
         .clone()
         .unwrap_or_else(|| profile_id.clone());
 
-    let existing_secret = secrets.secrets.get(&secret_cred_id).cloned();
+    let existing_secret = if same_provider {
+        secrets.secrets.get(&secret_cred_id).cloned()
+    } else {
+        None
+    };
     let new_secret = non_empty_trimmed(req.api_key.as_deref());
     let effective_secret = new_secret.clone().or(existing_secret);
 
@@ -1380,6 +1384,69 @@ base_url = "http://127.0.0.1:3425/v1"
             lower.contains("chatgpt-account-id: acct-test-42"),
             "missing chatgpt-account-id header: {req_text}"
         );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn save_rejects_corrupt_secrets_and_does_not_reuse_secret_across_providers() {
+        let (root, sys, host) = temp_store_roots("corrupt_and_cross_provider");
+
+        // 1. Corrupt secrets.toml must fail rather than silently overwriting unrelated secrets.
+        let secrets_path = secrets_toml_path(&host);
+        fs::create_dir_all(secrets_path.parent().unwrap()).unwrap();
+        fs::write(&secrets_path, "not valid = [ toml").unwrap();
+        let err = save_alan_connection_in(
+            &sys,
+            &host,
+            &SaveAlanConnectionRequest {
+                provider: AlanConnectionProvider::OpenRouter,
+                profile_id: "openrouter-main".to_owned(),
+                model: "moonshotai/kimi-k2.6".to_owned(),
+                base_url: None,
+                api_key: Some("sk-or-v1-new-key-123456".to_owned()),
+                project_id: None,
+                location: None,
+                set_as_default: true,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("failed to parse"));
+
+        // 2. Switching provider on an existing profile ID must NOT reuse the old provider's key.
+        fs::remove_file(&secrets_path).unwrap();
+        save_alan_connection_in(
+            &sys,
+            &host,
+            &SaveAlanConnectionRequest {
+                provider: AlanConnectionProvider::OpenRouter,
+                profile_id: "shared-id".to_owned(),
+                model: "moonshotai/kimi-k2.6".to_owned(),
+                base_url: None,
+                api_key: Some("sk-or-v1-openrouter-key-1234".to_owned()),
+                project_id: None,
+                location: None,
+                set_as_default: true,
+            },
+        )
+        .unwrap();
+
+        let switch_err = save_alan_connection_in(
+            &sys,
+            &host,
+            &SaveAlanConnectionRequest {
+                provider: AlanConnectionProvider::OpenAiResponses,
+                profile_id: "shared-id".to_owned(),
+                model: "gpt-5.4".to_owned(),
+                base_url: None,
+                api_key: None,
+                project_id: None,
+                location: None,
+                set_as_default: true,
+            },
+        )
+        .unwrap_err();
+        assert!(switch_err.to_string().contains("requires an API key"));
 
         let _ = fs::remove_dir_all(root);
     }
