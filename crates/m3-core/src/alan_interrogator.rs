@@ -1,19 +1,11 @@
 //! Alan interrogator for Project-M3 backed by `alan-app-sdk` and `/mnt/m3` (ADR-0069).
 //!
-//! - Mounts read-only `/mnt/m3` exposing `watchlist.json`, `journal.json`,
-//!   `computed/<TICKER>.json`, `dossiers/<TICKER>.json`, `industries/index.json`,
-//!   `industries/<slug>.json`, `memos/<TICKER>.md`, `memos/<TICKER>-feynman.md`,
-//!   `briefings/latest.json`, and `events/recent.json`.
-//! - Registers deterministic M3 tools (`m3_status`, `m3_report`, `m3_dossier`,
-//!   `m3_update_draft`, `m3_fs_list`, `m3_fs_read`, `m3_universe_query`,
-//!   `m3_peer_percentiles`, `m3_semantic_neighbors`, `m3_events_for_ticker`,
-//!   `m3_industry_matrix`, `m3_web_search`) backed directly by `M3WorkbenchFs`,
-//!   `store.rs`, `calculator.rs`, `industry.rs`, `lake.rs`, and `lake_l1.rs`.
-//! - Enforces structural RO/RW boundaries at the `/mnt/m3` `aP` `FileServer`
-//!   layer (`m3_fs`), protecting `human_judgment`, `computed/`, `raw/`,
-//!   `data/munger/`, `m3.duckdb`, `.parquet`, `lake/`, `journal.json`,
-//!   `watchlist.json`, `budget.json`, `themes.json`, `memos/`, `industries/`,
-//!   `briefings/`, and `events/`.
+//! - Mounts `/mnt/m3` (`M3WorkbenchFs`) exposing read-only facts (`watchlist.json`,
+//!   `journal.json`, `computed/<TICKER>.json`, `dossiers/<TICKER>.json`,
+//!   `dossiers/<TICKER>/human_judgment.json`, `industries/*`, `memos/*`,
+//!   `briefings/latest.json`, `events/recent.json`), controlled draft writes
+//!   (`dossiers/<TICKER>/draft/*`), and deterministic read-only DuckDB queries
+//!   (`/mnt/m3/lake/query`).
 //! - Emits live streamed prose, `alanworks.app`-style Turing Tape rows,
 //!   clickable Acme evidence tokens (`[report:TICKER]`, `[xbrl:TICKER]`,
 //!   `[dossier:TICKER]`), and deterministic [`InlineEvidenceCard`] summaries.
@@ -42,8 +34,8 @@ use crate::store::{self, WorkspacePaths};
 
 const M3_INTERROGATOR_SYSTEM_PROMPT: &str = "\
 你是 Project-M3 的查理·芒格跨学科研究幕僚 Alan（费曼审讯台）。请严格遵循以下纪律：
-1. 严禁自行心算、编造或篡改任何财务数字、估值倍数、ROIC 或击球价；需要数据时必须调用 `m3_status`、`m3_report`、`m3_dossier`、只读湖仓工具（`m3_universe_query`、`m3_peer_percentiles`、`m3_semantic_neighbors`、`m3_events_for_ticker`、`m3_industry_matrix`），或使用只读 `/mnt/m3` 文件工具 `m3_fs_list` 与 `m3_fs_read`（可读取 `/mnt/m3/watchlist.json`、`/mnt/m3/industries/*`、`/mnt/m3/memos/*`、`/mnt/m3/briefings/latest.json`、`/mnt/m3/events/recent.json`、`/mnt/m3/computed/*`、`/mnt/m3/dossiers/*`）。
-2. 允许通过 `m3_update_draft` 更新公司档案草稿区（`three_sentence_business`、`latticework`、`premortem`、`open_questions`），但严禁修改或代填 `human_judgment`、`computed/`、`raw/`、`data/munger/`、`m3.duckdb`、`.parquet`、`watchlist.json`、`journal.json`、`budget.json`、`themes.json` 与 `memos/`（系统会在工具策略层硬拦截）。
+1. 严禁自行心算、编造或篡改任何财务数字、估值倍数、ROIC 或击球价；所有事实必须直接读取 `/mnt/m3` 挂载文件系统（`/mnt/m3/watchlist.json`、`/mnt/m3/journal.json`、`/mnt/m3/computed/<TICKER>.json`、`/mnt/m3/dossiers/<TICKER>.json`、`/mnt/m3/industries/*`、`/mnt/m3/memos/*`、`/mnt/m3/briefings/latest.json`、`/mnt/m3/events/recent.json`），或通过 `/mnt/m3/lake/query` 执行只读湖仓查询（读取该文件可查看请求 Schema；以读写模式写入 JSON 请求，支持 `kind` 为 `universe_screen`、`peer_percentiles`、`semantic_neighbors`、`events_for_ticker`、`industry_matrix`，再读回 JSON 结果）。
+2. 如需更新公司档案草稿，仅允许写入 `/mnt/m3/dossiers/<TICKER>/draft/patch.json`（或对应草稿字段文件 `three_sentence_business.txt`、`latticework.json`、`premortem.json`、`open_questions.json`）；严禁修改或代填 `human_judgment`、`computed/`、`watchlist.json`、`journal.json`、`industries/` 或 `memos/`（文件系统已物理只读锁定）。
 3. 回答中引用确定性数据与档案时，附上可点击证据标记 `[report:TICKER]`、`[xbrl:TICKER]`、`[dossier:TICKER]`。
 4. 先核对财务与护城河事实，再提出锋利的 5 年逆向事前验尸问题与费曼追问；严禁直接给出买卖指令。";
 
@@ -875,7 +867,7 @@ pub fn compose_interrogation_turn(
 ) -> String {
     format!(
         "[当前审讯标的: {ticker} · {name} · 分桶 {}]\n\
-         请先借助 `m3_report` / `m3_dossier` 核对确定性数据，再用 `[report:{ticker}]`、`[xbrl:{ticker}]`、`[dossier:{ticker}]` 标注核心依据：\n\n\
+         请先读取 `/mnt/m3/computed/{ticker}.json` 与 `/mnt/m3/dossiers/{ticker}.json` 核对确定性数据，再用 `[report:{ticker}]`、`[xbrl:{ticker}]`、`[dossier:{ticker}]` 标注核心依据：\n\n\
          {question}",
         bucket.code()
     )
@@ -902,11 +894,11 @@ pub fn compose_industry_tutor_turn(
     };
     format!(
         "[当前行业学习台：{} (slug: `{}`) | 代表公司池：{tickers} | 人类估值锚：{anchor}]\n\
-         请务必调用 `m3_industry_matrix`、`m3_events_for_ticker`（按需）或 `m3_web_search` 核对事实；\n\
+         请先读取 `/mnt/m3/industries/{}.json` 并通过 `/mnt/m3/lake/query` 查询 `industry_matrix` / `events_for_ticker` 核对事实；\n\
          并在引用出处时严格区分 `[SEC 10-K: TICKER]`（一手官方年报/财务）与 `[Web: 标题 (URL)]`（公开网页资料）；严禁给出买卖建议或代改人类判断。\n\n\
          当前行业活手册摘要：\n{excerpt}\n\n\
          人类提问：{question}",
-        profile.title, profile.slug
+        profile.title, profile.slug, profile.slug
     )
 }
 
@@ -919,7 +911,7 @@ pub fn compose_feynman_quiz_turn(profile: &IndustryProfile, primer_excerpt: &str
     let excerpt = truncate_chars(primer_excerpt, 2000);
     format!(
         "[费曼通关自测：{} (slug: `{}`) | 代表公司池：{tickers}]\n\
-         请先用 `m3_industry_matrix` 查看代表公司 5Y ROIC、毛利与资本开支差异，然后严格模仿查理·芒格，向我提出 **4 道极具穿透力的费曼通关拷问**（编号 1–4）：\n\
+         请先通过 `/mnt/m3/lake/query` 查询 `industry_matrix` 查看代表公司 5Y ROIC、毛利与资本开支差异，然后严格模仿查理·芒格，向我提出 **4 道极具穿透力的费曼通关拷问**（编号 1–4）：\n\
          1. 利润池与单位经济（为什么不是最赚钱的环节在承担周期风险？）\n\
          2. 护城河与替代品边界（客户为什么不能自己做，或者几年后会被谁颠覆？）\n\
          3. 历史死法与杠杆反噬（这个行业过去 20 年破产或长期毁灭股东价值的公司通常犯了什么错？）\n\
@@ -1007,12 +999,12 @@ fn build_company_context_preamble(paths: &WorkspacePaths, ticker: &str, lang: Ui
 
     lines.push(match lang {
         UiLang::Zh => format!(
-            "请优先调用 `m3_report`、`m3_dossier`、`m3_events_for_ticker`，或使用 `m3_fs_list` / `m3_fs_read` 读取只读 `/mnt/m3/computed/{safe}.json`、`/mnt/m3/dossiers/{safe}.json`{}{}; 引用依据时请标注 `[report:{upper}]`、`[xbrl:{upper}]`、`[dossier:{upper}]`，严禁修改 `human_judgment` 或直接给出买卖指令。",
+            "请优先读取 `/mnt/m3/computed/{safe}.json`、`/mnt/m3/dossiers/{safe}.json`{}{}，并按需通过 `/mnt/m3/lake/query` 查询 `events_for_ticker`；引用依据时请标注 `[report:{upper}]`、`[xbrl:{upper}]`、`[dossier:{upper}]`，严禁修改 `human_judgment` 或直接给出买卖指令。",
             if has_memo { format!("、`/mnt/m3/memos/{safe}.md`") } else { String::new() },
             if has_feynman { format!("、`/mnt/m3/memos/{safe}-feynman.md`") } else { String::new() },
         ),
         UiLang::En => format!(
-            "Verify facts via `m3_report`, `m3_dossier`, `m3_events_for_ticker`, or use `m3_fs_list` / `m3_fs_read` on read-only `/mnt/m3/computed/{safe}.json` and `/mnt/m3/dossiers/{safe}.json`{}{}; cite `[report:{upper}]`, `[xbrl:{upper}]`, `[dossier:{upper}]`. Never modify `human_judgment` or issue buy/sell commands.",
+            "Verify facts from read-only `/mnt/m3/computed/{safe}.json`, `/mnt/m3/dossiers/{safe}.json`{}{}, and `/mnt/m3/lake/query` (`events_for_ticker`); cite `[report:{upper}]`, `[xbrl:{upper}]`, `[dossier:{upper}]`. Never modify `human_judgment` or issue buy/sell commands.",
             if has_memo { format!(", `/mnt/m3/memos/{safe}.md`") } else { String::new() },
             if has_feynman { format!(", `/mnt/m3/memos/{safe}-feynman.md`") } else { String::new() },
         ),
@@ -1042,7 +1034,7 @@ fn build_industry_context_preamble(paths: &WorkspacePaths, slug: &str, lang: UiL
         return match lang {
             UiLang::Zh => format!(
                 "[当前研究范围：行业 {} (slug: `{}`) | 状态 {} | 代表公司池：{tickers} | 人类估值锚：{anchor}]\n\
-                 请使用 `m3_industry_matrix`、`m3_events_for_ticker`、`m3_web_search` 及 `m3_fs_list` / `m3_fs_read` 读取只读 `/mnt/m3/industries/{}.json` 核对事实；严格区分 `[SEC 10-K: TICKER]` 与 `[Web: 标题 (URL)]`，禁止修改人类判断。\n\
+                 请读取 `/mnt/m3/industries/{}.json` 并通过 `/mnt/m3/lake/query` 查询 `industry_matrix` / `events_for_ticker` 核对事实；严格区分 `[SEC 10-K: TICKER]` 与 `[Web: 标题 (URL)]`，禁止修改人类判断。\n\
                  行业活手册摘要：\n{excerpt}",
                 profile.title,
                 profile.slug,
@@ -1051,7 +1043,7 @@ fn build_industry_context_preamble(paths: &WorkspacePaths, slug: &str, lang: UiL
             ),
             UiLang::En => format!(
                 "[Active Scope: Industry {} (slug: `{}`) | Status {} | Bound Tickers: {tickers} | Human Valuation Anchor: {anchor}]\n\
-                 Verify facts via `m3_industry_matrix`, `m3_events_for_ticker`, `m3_web_search`, and `m3_fs_list` / `m3_fs_read` on read-only `/mnt/m3/industries/{}.json`; distinguish `[SEC 10-K: TICKER]` from `[Web: Title (URL)]`. Never alter human judgment.\n\
+                 Verify facts from `/mnt/m3/industries/{}.json` and `/mnt/m3/lake/query` (`industry_matrix`, `events_for_ticker`); distinguish `[SEC 10-K: TICKER]` from `[Web: Title (URL)]`. Never alter human judgment.\n\
                  Primer Excerpt:\n{excerpt}",
                 profile.title,
                 profile.slug,
@@ -1064,11 +1056,11 @@ fn build_industry_context_preamble(paths: &WorkspacePaths, slug: &str, lang: UiL
     match lang {
         UiLang::Zh => format!(
             "[当前研究范围：行业 `{trimmed}`]\n\
-             未找到该行业档案，可先调用 `m3_fs_list` / `m3_fs_read` 读取只读 `/mnt/m3/industries/index.json` 或调用 `m3_universe_query` 核对。"
+             未找到该行业档案，可先读取 `/mnt/m3/industries/index.json` 或通过 `/mnt/m3/lake/query` 查询 `universe_screen` 核对。"
         ),
         UiLang::En => format!(
             "[Active Scope: Industry `{trimmed}`]\n\
-             Industry profile not found on disk; use `m3_fs_list` / `m3_fs_read` on `/mnt/m3/industries/index.json` or call `m3_universe_query`."
+             Industry profile not found on disk; read `/mnt/m3/industries/index.json` or query `universe_screen` via `/mnt/m3/lake/query`."
         ),
     }
 }
@@ -1122,7 +1114,7 @@ fn build_briefing_context_preamble(
                     "[当前研究范围：能力圈简报 {} ({}) | 击球雷达 {} 项: {radar_label} | 财报异动 {} 项 | L1.5 哨兵命中 {} 项 | 近 40 条信号 {recent_signals_count} / 研判 {recent_triages_count}]\n\
                      简报标题：{}\n\
                      摘要：{exec_summary}\n\
-                     请使用 `m3_fs_read` 读取只读 `/mnt/m3/briefings/latest.json`、`/mnt/m3/events/recent.json`，并结合 `m3_report` / `m3_events_for_ticker` 回答，并用 `[report:TICKER]` / `[xbrl:TICKER]` 标注相关标的。",
+                     请读取 `/mnt/m3/briefings/latest.json`、`/mnt/m3/events/recent.json`、`/mnt/m3/computed/<TICKER>.json` 及 `/mnt/m3/lake/query`（`events_for_ticker`）回答，并用 `[report:TICKER]` / `[xbrl:TICKER]` 标注相关标的。",
                     b.period_key,
                     b.period.as_str(),
                     b.strike_radar.len(),
@@ -1134,7 +1126,7 @@ fn build_briefing_context_preamble(
                     "[Active Scope: Circle Briefing {} ({}) | Strike Radar {}: {radar_label} | Filing Deltas {} | Watchdog Hits {} | Recent signals {recent_signals_count} / triages {recent_triages_count}]\n\
                      Headline: {}\n\
                      Summary: {exec_summary}\n\
-                     Use `m3_fs_read` on `/mnt/m3/briefings/latest.json` and `/mnt/m3/events/recent.json`, plus `m3_report` and `m3_events_for_ticker`, citing `[report:TICKER]` / `[xbrl:TICKER]`.",
+                     Read `/mnt/m3/briefings/latest.json`, `/mnt/m3/events/recent.json`, `/mnt/m3/computed/<TICKER>.json`, and query `events_for_ticker` via `/mnt/m3/lake/query`, citing `[report:TICKER]` / `[xbrl:TICKER]`.",
                     b.period_key,
                     b.period.as_str(),
                     b.strike_radar.len(),
@@ -1147,11 +1139,11 @@ fn build_briefing_context_preamble(
         None => match lang {
             UiLang::Zh => format!(
                 "[当前研究范围：能力圈简报 `{target_id}`（暂未持久化简报）| 近 40 条信号 {recent_signals_count} / 研判 {recent_triages_count}]\n\
-                 请调用 `m3_fs_read` 读取只读 `/mnt/m3/briefings/latest.json`、`/mnt/m3/events/recent.json` 及 `m3_status` 核对最新观察池与事件动态。"
+                 请读取 `/mnt/m3/briefings/latest.json`、`/mnt/m3/events/recent.json` 与 `/mnt/m3/watchlist.json` 核对最新观察池与事件动态。"
             ),
             UiLang::En => format!(
                 "[Active Scope: Circle Briefing `{target_id}` (no persisted briefing yet) | Recent signals {recent_signals_count} / triages {recent_triages_count}]\n\
-                 Use `m3_fs_read` on `/mnt/m3/briefings/latest.json` and `/mnt/m3/events/recent.json`, plus `m3_status` for current circle and event state."
+                 Read `/mnt/m3/briefings/latest.json`, `/mnt/m3/events/recent.json`, and `/mnt/m3/watchlist.json` for current circle and event state."
             ),
         },
     }
@@ -1208,12 +1200,12 @@ fn build_portfolio_context_preamble(paths: &WorkspacePaths, lang: UiLang) -> Str
     match lang {
         UiLang::Zh => format!(
             "[当前研究范围：全局能力圈组合 | 观察池 IN={core_n}, WATCH={watch_n}, OUT={out_n}, TOO_HARD={hard_n} | 击球雷达：{strike_summary} | 模拟持仓 {positions_n} 笔 · 现金 {cash_label} | 行业研究 {} 个]\n\
-             请调用 `m3_status`、`m3_universe_query`、`m3_industry_matrix` 或使用 `m3_fs_list` / `m3_fs_read` 读取只读 `/mnt/m3/watchlist.json`、`/mnt/m3/journal.json`、`/mnt/m3/industries/index.json` 核对全盘数据；引用标的时标注 `[report:TICKER]`、`[xbrl:TICKER]`、`[dossier:TICKER]`，严禁篡改 `watchlist.json`、`journal.json` 或 `human_judgment`。",
+             请读取 `/mnt/m3/watchlist.json`、`/mnt/m3/journal.json`、`/mnt/m3/industries/index.json` 并按需通过 `/mnt/m3/lake/query` 查询 `universe_screen` / `industry_matrix` 核对全盘数据；引用标的时标注 `[report:TICKER]`、`[xbrl:TICKER]`、`[dossier:TICKER]`，严禁篡改 `watchlist.json`、`journal.json` 或 `human_judgment`。",
             industries.len()
         ),
         UiLang::En => format!(
             "[Active Scope: Circle Portfolio | Watchlist IN={core_n}, WATCH={watch_n}, OUT={out_n}, TOO_HARD={hard_n} | Strike Radar: {strike_summary} | Paper Positions: {positions_n} · Cash {cash_label} | Industry Studies: {}]\n\
-             Call `m3_status`, `m3_universe_query`, `m3_industry_matrix`, or use `m3_fs_list` / `m3_fs_read` on `/mnt/m3/watchlist.json`, `/mnt/m3/journal.json`, `/mnt/m3/industries/index.json`; cite `[report:TICKER]`, `[xbrl:TICKER]`, `[dossier:TICKER]`. Never mutate `watchlist.json`, `journal.json`, or `human_judgment`.",
+             Read `/mnt/m3/watchlist.json`, `/mnt/m3/journal.json`, `/mnt/m3/industries/index.json`, and query `universe_screen` / `industry_matrix` via `/mnt/m3/lake/query`; cite `[report:TICKER]`, `[xbrl:TICKER]`, `[dossier:TICKER]`. Never mutate `watchlist.json`, `journal.json`, or `human_judgment`.",
             industries.len()
         ),
     }

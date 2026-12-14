@@ -369,6 +369,12 @@ where
                                 break;
                             }
                         }
+                        AppEvent::PendingRequest { request_id, .. } => {
+                            let _ = runtime
+                                .client()
+                                .respond_request(&request_id, "reject")
+                                .await;
+                        }
                         AppEvent::Error {
                             message,
                             recoverable: false,

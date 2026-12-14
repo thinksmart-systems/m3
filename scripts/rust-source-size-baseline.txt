@@ -13,7 +13,7 @@ apps/m3-nsh/src/views/settings.rs 2565
 apps/m3-nsh/src/views/universe.rs 3908
 crates/m3-cli/src/lib.rs 5541
 crates/m3-cli/src/mcp.rs 3616
-crates/m3-core/src/alan_interrogator.rs 2184
+crates/m3-core/src/alan_interrogator.rs 2176
 crates/m3-core/src/calculator.rs 1839
 crates/m3-core/src/events.rs 3481
 crates/m3-core/src/lake.rs 10047

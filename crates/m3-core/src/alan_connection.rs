@@ -747,25 +747,17 @@ pub fn browser_login_alan_connection(
         "`alan connection login {profile_id}` exited with status {status}"
     );
 
-    let conn_status = list_alan_connection_status()?;
-    let profile = conn_status
-        .profiles
-        .into_iter()
-        .find(|p| p.id == profile_id)
-        .or_else(|| {
-            save_alan_connection(&SaveAlanConnectionRequest {
-                provider: req.provider,
-                profile_id: profile_id.clone(),
-                model: req.model.clone(),
-                base_url: req.base_url.clone(),
-                api_key: None,
-                project_id: req.project_id.clone(),
-                location: req.location.clone(),
-                set_as_default: req.set_as_default,
-            })
-            .ok()
-        })
-        .context("browser login completed but profile was not found in Connection Store")?;
+    let profile = save_alan_connection(&SaveAlanConnectionRequest {
+        provider: req.provider,
+        profile_id,
+        model: req.model.clone(),
+        base_url: req.base_url.clone(),
+        api_key: None,
+        project_id: req.project_id.clone(),
+        location: req.location.clone(),
+        set_as_default: req.set_as_default,
+    })
+    .context("browser login succeeded but failed to persist requested profile settings")?;
 
     Ok(AlanConnectionBrowserLoginResult {
         profile,

@@ -636,7 +636,7 @@ fn industry_perspective_system_prompt(perspective: IndustryPerspective) -> Strin
     let focus = match perspective {
         IndustryPerspective::ValueChain => {
             "你的专责视角是【产业链与利润池 (Value Chain & Profit Pool)】。\
-             对比行业上中下游谁真正留住超额 ROIC 与现金流，结合 `m3_industry_matrix`、代表公司 SEC 10-K 与 `m3_web_search` 梳理市场份额演变与定价权所在环节。"
+             对比行业上中下游谁真正留住超额 ROIC 与现金流，结合 `/mnt/m3/lake/query`（`industry_matrix`）、代表公司 SEC 10-K 与公开网页检索梳理市场份额演变与定价权所在环节。"
         }
         IndustryPerspective::BusinessModelMoat => {
             "你的专责视角是【商业模式与护城河 (Business Model & Moats)】。\
@@ -644,17 +644,17 @@ fn industry_perspective_system_prompt(perspective: IndustryPerspective) -> Strin
         }
         IndustryPerspective::FailureModes => {
             "你的专责视角是【历史死法与周期陷阱 (Failure Modes & Cyclical Traps)】。\
-             利用 `m3_web_search` 和 SEC 10-K 风险章节，找出该行业过去 10-20 年摧毁股东价值的典型死法：资本开支陷阱、技术代际颠覆、价格战、资产负债表错配与政策逆转。"
+             结合公开检索与 `/mnt/m3/lake/query`（`events_for_ticker`）中的 SEC 10-K 风险章节，找出该行业过去 10-20 年摧毁股东价值的典型死法：资本开支陷阱、技术代际颠覆、价格战、资产负债表错配与政策逆转。"
         }
         IndustryPerspective::ValuationKpis => {
             "你的专责视角是【估值锚与核心 KPI (Valuation Anchor & Key KPIs)】。\
-             结合 `m3_industry_matrix` 展示代表公司的 5Y ROIC、毛利与现金转化，提炼投资者在读懂该行业时必须盯紧的 3-5 个领先运营 KPI 与合理估值倍数区间思考框架（仅供人类自主设定，禁止给出买卖指令），并在末尾用 `### 费曼通关问题` 列出 3-4 条检验人类是否真正理解该行业的问题。"
+             结合 `/mnt/m3/lake/query`（`industry_matrix`）展示代表公司的 5Y ROIC、毛利与现金转化，提炼投资者在读懂该行业时必须盯紧的 3-5 个领先运营 KPI 与合理估值倍数区间思考框架（仅供人类自主设定，禁止给出买卖指令），并在末尾用 `### 费曼通关问题` 列出 3-4 条检验人类是否真正理解该行业的问题。"
         }
     };
     format!(
         "你是 Project-M3 行业研究工作台的资深芒格派行业分析师。\n{focus}\n\
          铁律：\n\
-         1. 财务数字必须直接引用 `m3_industry_matrix` / `m3_events_for_ticker` 的 SEC 确定性结果，严禁编造。\n\
+         1. 财务数字必须直接引用 `/mnt/m3/industries/*`、`/mnt/m3/computed/*` 或 `/mnt/m3/lake/query`（`industry_matrix` / `events_for_ticker`，读写打开后写入 JSON 请求再读回结果）的 SEC 确定性结果，严禁编造。\n\
          2. 引用出处时严格区分两类标签：`[SEC 10-K: TICKER]`（一手官方文件）与 `[Web: 标题 (URL)]`（公开网络来源）。\n\
          3. 严禁修改任何 `workbench/industries/` 或 `human_judgment` 文件，严禁输出买卖指令。\n\
          4. 输出清晰精炼的中文结构化分析（350-650 字）。"
@@ -667,7 +667,7 @@ fn compose_industry_perspective_prompt(
     focus: Option<&str>,
 ) -> String {
     let tickers = if profile.bound_tickers.is_empty() {
-        "尚未绑定具体代码（可先用 m3_web_search 与 m3_universe_query 寻找代表公司）".to_owned()
+        "尚未绑定具体代码（可先通过 `/mnt/m3/lake/query` 的 `universe_screen` 与公开检索寻找代表公司）".to_owned()
     } else {
         profile.bound_tickers.join(", ")
     };
@@ -690,10 +690,11 @@ fn compose_industry_perspective_prompt(
          Slug：`{}`\n\
          SIC：{sic}\n\
          代表公司池：{tickers}{focus_line}\n\n\
-         请先调用 `m3_industry_matrix` (传 `industry_slug: \"{}\"` )，按需结合 `m3_events_for_ticker` 查看 SEC 10-K 原文片段，并调用 `m3_web_search` 检索公开市场格局与历史演变，严格分离 `[SEC 10-K]` 与 `[Web]` 引用后给出结论。",
+         请先读取 `/mnt/m3/industries/{}.json` 并通过 `/mnt/m3/lake/query` 查询 `{{\"kind\":\"industry_matrix\",\"industry_slug\":\"{}\"}}`，按需查询 `events_for_ticker` 查看 SEC 10-K 原文片段，严格分离 `[SEC 10-K]` 与 `[Web]` 引用后给出结论。",
         perspective.title_cn(),
         perspective.id(),
         profile.title,
+        profile.slug,
         profile.slug,
         profile.slug,
     )

@@ -807,24 +807,24 @@ fn perspective_system_prompt(perspective: DeepResearchPerspective) -> String {
     let role_focus = match perspective {
         DeepResearchPerspective::Moat => {
             "你的专责视角是【护城河与商业生态 (Moat)】。\
-             优先调用 `m3_report`、`m3_dossier`、`m3_events_for_ticker` 与 `m3_universe_query`，\
+             优先读取 `/mnt/m3/computed/<TICKER>.json`、`/mnt/m3/dossiers/<TICKER>.json`，并通过 `/mnt/m3/lake/query` 查询 `events_for_ticker` 与 `universe_screen`，\
              聚焦单位经济模型、转换成本、网络效应、定价权、资本配置（回购/再投资效率）与 10-K 业务壁垒。"
         }
         DeepResearchPerspective::Accounting => {
             "你的专责视角是【会计排雷与现金流真相 (Accounting)】。\
-             优先调用 `m3_report`、`m3_events_for_ticker` 与 `m3_universe_query`，\
+             优先读取 `/mnt/m3/computed/<TICKER>.json` 并通过 `/mnt/m3/lake/query` 查询 `events_for_ticker` 与 `universe_screen`，\
              严查 OCF 与营业利润背离、CapEx 资本化比例、SBC 对经营现金流的侵蚀 (`sbc_to_ocf_pct`)、\
              净负债覆盖率、`warnings` 预警条目及 XBRL 溯源异常。"
         }
         DeepResearchPerspective::LatentPeers => {
             "你的专责视角是【隐空间同行与相对位置 (LatentPeers)】。\
-             优先调用 `m3_peer_percentiles`、`m3_semantic_neighbors` 与 `m3_report`，\
+             优先读取 `/mnt/m3/computed/<TICKER>.json` 并通过 `/mnt/m3/lake/query` 查询 `peer_percentiles` 与 `semantic_neighbors`，\
              将目标公司的 5 年 ROIC、毛利率、严格股东盈余收益率放入 SIC 同行分位数与隐空间相似商业原型中对比，\
              引用 `SignalEvidence` 一手原文摘要说明竞争格局差异。"
         }
         DeepResearchPerspective::Premortem => {
             "你的专责视角是【5 年逆向事前验尸 (Premortem)】。\
-             优先调用 `m3_dossier`、`m3_report`、`m3_events_for_ticker` 与 `m3_semantic_neighbors`，\
+             优先读取 `/mnt/m3/dossiers/<TICKER>.json`、`/mnt/m3/computed/<TICKER>.json`，并通过 `/mnt/m3/lake/query` 查询 `events_for_ticker` 与 `semantic_neighbors`，\
              假设 5 年后该公司内在价值永久损失 50%，逆向推演最可能的 3–5 条致死路径、证伪指标与待向管理层/人机审讯台提出的费曼尖锐问题。"
         }
     };
@@ -833,8 +833,8 @@ fn perspective_system_prompt(perspective: DeepResearchPerspective) -> String {
         "你是 Project-M3 Deep Research 并行研究团队的资深芒格派分析师。\n\
          {role_focus}\n\
          铁律：\n\
-         1. 严禁自行心算、编造或篡改任何财务数字、估值倍数、ROIC 或击球价；所有财务数据必须来自只读 M3 工具输出。\n\
-         2. 严禁修改或试图写入 `human_judgment`、`watchlist.json`、`journal.json`、`budget.json`、`themes.json` 或 `data/munger/` / `m3.duckdb`。\n\
+         1. 严禁自行心算、编造或篡改任何财务数字、估值倍数、ROIC 或击球价；所有财务数据必须来自 `/mnt/m3` 只读文件或 `/mnt/m3/lake/query`（读取该文件可查看请求 Schema；以读写模式写入 JSON 请求如 `{{\"kind\":\"peer_percentiles\",\"ticker\":\"...\"}}` 后读回 JSON 结果）。\n\
+         2. 严禁修改或试图写入任何档案草稿、`human_judgment`、`watchlist.json`、`journal.json`、`computed/` 或数据库文件（挂载层已物理锁定为仅允许 `/mnt/m3/lake/query` 只读查询）。\n\
          3. 引用确定性数据时附上证据标记 `[report:TICKER]`、`[xbrl:TICKER]`、`[dossier:TICKER]`；严禁给出直接买卖指令。\n\
          4. 输出精炼、结构化的中文分析要点（300–600 字），直击事实与反脆弱边界。"
     )
@@ -850,22 +850,22 @@ fn compose_perspective_prompt(
         .unwrap_or_default();
     let tools_hint = match perspective {
         DeepResearchPerspective::Moat => {
-            "`m3_report`、`m3_dossier`、`m3_events_for_ticker`（若非观察池公司可配合 `m3_universe_query`）"
+            "`/mnt/m3/computed/{ticker}.json`、`/mnt/m3/dossiers/{ticker}.json` 及 `/mnt/m3/lake/query`（`events_for_ticker` / `universe_screen`）"
         }
         DeepResearchPerspective::Accounting => {
-            "`m3_report`、`m3_events_for_ticker`（若非观察池公司可配合 `m3_universe_query`）"
+            "`/mnt/m3/computed/{ticker}.json` 及 `/mnt/m3/lake/query`（`events_for_ticker` / `universe_screen`）"
         }
         DeepResearchPerspective::LatentPeers => {
-            "`m3_peer_percentiles`、`m3_semantic_neighbors`、`m3_report`"
+            "`/mnt/m3/computed/{ticker}.json` 及 `/mnt/m3/lake/query`（`peer_percentiles` / `semantic_neighbors`）"
         }
         DeepResearchPerspective::Premortem => {
-            "`m3_dossier`、`m3_report`、`m3_events_for_ticker`、`m3_semantic_neighbors`"
+            "`/mnt/m3/dossiers/{ticker}.json`、`/mnt/m3/computed/{ticker}.json` 及 `/mnt/m3/lake/query`（`events_for_ticker` / `semantic_neighbors`）"
         }
     };
 
     format!(
         "[Deep Research 并行视角：{} ({}) | 标的：{ticker}]{focus_line}\n\
-         请先调用 {tools_hint} 核对一手确定性事实与财报/事件切片，再给出该视角的独立研究结论。",
+         请先读取并查询 {tools_hint} 核对一手确定性事实与财报/事件切片，再给出该视角的独立研究结论。",
         perspective.title_cn(),
         perspective.id()
     )
@@ -1330,7 +1330,7 @@ fn write_text_atomic(dest: &std::path::Path, content: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::alan_client::{M3MockReply, MountAccess};
+    use crate::alan_client::M3MockReply;
     use crate::budget::BudgetConfig;
     use crate::lake_l1::{DocChunkRow, LakeEventRow, LakeFilingRow};
     use crate::latent::local_embed;
@@ -1826,10 +1826,10 @@ mod tests {
         let budget_cfg = BudgetConfig::default();
         budget::save_budget_config(&paths, &budget_cfg).unwrap();
 
-        // Deep Research mounts `/mnt/m3` strictly read-only (structural enforcement).
+        // Deep Research enforces query-only `/mnt/m3` policy (allows `/mnt/m3/lake/query`, denies all draft/fact writes).
         assert_eq!(
-            M3WorkstreamKind::CompanyDeepResearch.recommended_mount_access(),
-            MountAccess::ReadOnly
+            M3WorkstreamKind::CompanyDeepResearch.recommended_fs_write_policy(),
+            crate::m3_fs::M3FsWritePolicy::LakeQueryOnly
         );
 
         let wl_before = fs::read_to_string(paths.watchlist_path()).unwrap();
