@@ -57,6 +57,20 @@ const VALUE_FLAGS: &[&str] = &[
     "--price",
     "--expires-at-ms",
     "--judgment-version",
+    "--origin",
+    "--understanding",
+    "--willing",
+    "--how-makes-money",
+    "--why-customers-stay",
+    "--why-competitors",
+    "--where-cash-goes",
+    "--management-trust",
+    "--missing-knowledge",
+    "--rejection-reason",
+    "--next-question",
+    "--review-at",
+    "--summary",
+    "--snapshot-id",
 ];
 
 /// Returns true when the CLI flag at `flag_idx` consumes the immediately following token as a value.
@@ -111,6 +125,7 @@ COMMANDS:
     briefing          Show, run, or list calm daily/weekly Circle briefings
     triage            Inspect or run L1.5 Circle Filing Watchdog signal triage
     falsification     List, add, or remove human falsification metrics on a dossier
+    understanding     Inspect, draft, confirm, or revoke versioned owner understanding (P2)
 
   Alan & Desktop Copilot:
     alan              Inspect/test Alan connection, ask scoped questions, manage sessions
@@ -700,6 +715,40 @@ EXAMPLES:
   m3 discovery
   m3 discovery --limit 5 --query retail
   m3 discovery --demo
+"
+        }
+        "understanding" => {
+            "m3 understanding — Versioned owner understanding & human sign-off (P2)
+
+USAGE:
+  m3 understanding show <TICKER>
+  m3 understanding draft <TICKER> --expected-version <N> [OPTIONS]
+  m3 understanding confirm <TICKER> --expected-version <N> [OPTIONS]
+  m3 understanding revoke <TICKER> --expected-version <N> --reason <TEXT>
+
+OPTIONS:
+  --expected-version <N>     Optimistic concurrency guard (required on all writes)
+  --origin <ORIGIN>          human_direct (default) | ai_draft | external_tool
+  --understanding <LEVEL>    unknown | not_yet | understood
+  --willing <WILLINGNESS>    undecided | no | yes
+  --how-makes-money <TEXT>   Q1: How the business makes money
+  --why-customers-stay <T>   Q2: Why customers keep returning
+  --why-competitors <TEXT>   Q3: Why competitors cannot easily replace it
+  --where-cash-goes <TEXT>   Q4: Capital allocation / where cash goes
+  --management-trust <TEXT>  Q5: Management alignment and trust
+  --falsification <TEXT>     Q6: Falsification fact (repeatable)
+  --missing-knowledge <T>    Open knowledge gap
+  --rejection-reason <TEXT>  Reason for not owning or revoking
+  --next-question <TEXT>     Next question to resume from on reopen
+  --review-at <TEXT>         Next review point hint
+  --summary <TEXT>           Short change summary for this version
+  --snapshot-id <ID>         Optional explicit evidence snapshot ID on confirm
+
+EXAMPLES:
+  m3 understanding show COST
+  m3 understanding draft COST --expected-version 0 --understanding not_yet --next-question \"Check renewal rate\"
+  m3 understanding confirm COST --expected-version 0 --understanding understood --willing yes --summary \"Initial confirmation\"
+  m3 understanding revoke COST --expected-version 1 --reason \"Moat thesis changed\"
 "
         }
         "help" => {
