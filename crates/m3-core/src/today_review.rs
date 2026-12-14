@@ -1041,57 +1041,62 @@ pub fn build_today_review_from_workspace(
         }
     }
 
+    const SEC_FILING_FORMS: &[&str] = &[
+        "10-K", "10-K/A", "10-Q", "10-Q/A", "8-K", "8-K/A", "20-F", "20-F/A", "6-K", "DEF 14A",
+    ];
     let mut corpus_filings: Vec<ReviewFilingSignal> = Vec::new();
     let filing_coverage = match crate::lake::LakeDb::open_read_only_if_exists(paths) {
         Ok(Some(db)) => {
             let mut query_err: Option<String> = None;
-            for ticker in &scoped_tickers {
-                match db.list_events(Some(ticker), None, false, 1_000) {
-                    Ok(events) => {
-                        for ev in events {
-                            let et = ev.event_type.trim().to_ascii_lowercase();
-                            let is_sec_filing = ev.source.eq_ignore_ascii_case("sec_edgar")
-                                && matches!(
-                                    et.as_str(),
-                                    "10-k"
-                                        | "10-k/a"
-                                        | "10-q"
-                                        | "10-q/a"
-                                        | "8-k"
-                                        | "8-k/a"
-                                        | "20-f"
-                                        | "20-f/a"
-                                        | "6-k"
-                                        | "def 14a"
-                                );
-                            if is_sec_filing {
-                                let rev = ev
-                                    .filing_date
-                                    .clone()
-                                    .filter(|d| !d.trim().is_empty())
-                                    .unwrap_or_else(|| ev.occurred_at_ms.to_string());
-                                corpus_filings.push(ReviewFilingSignal {
-                                    ticker: ticker.clone(),
-                                    source_id: ev.event_id,
-                                    source_revision: rev,
-                                    headline: ev.title,
-                                    new_evidence: ev.summary,
-                                    prior_assumption: None,
-                                    undermines_assumption: true,
-                                    missing_fields: Vec::new(),
-                                    global_rank: None,
-                                    published_at_ms: ev.occurred_at_ms,
-                                });
+            'outer: for ticker in &scoped_tickers {
+                for form in SEC_FILING_FORMS {
+                    match db.list_events(Some(ticker), Some(form), false, usize::MAX) {
+                        Ok(events) => {
+                            for ev in events {
+                                if ev.source.eq_ignore_ascii_case("sec_edgar") {
+                                    let rev = ev
+                                        .filing_date
+                                        .clone()
+                                        .filter(|d| !d.trim().is_empty())
+                                        .unwrap_or_else(|| ev.occurred_at_ms.to_string());
+                                    corpus_filings.push(ReviewFilingSignal {
+                                        ticker: ticker.clone(),
+                                        source_id: ev.event_id,
+                                        source_revision: rev,
+                                        headline: ev.title,
+                                        new_evidence: ev.summary,
+                                        prior_assumption: None,
+                                        undermines_assumption: true,
+                                        missing_fields: Vec::new(),
+                                        global_rank: None,
+                                        published_at_ms: ev.occurred_at_ms,
+                                    });
+                                }
                             }
                         }
-                    }
-                    Err(err) => {
-                        query_err = Some(format!("query events for {ticker}: {err}"));
-                        break;
+                        Err(err) => {
+                            query_err = Some(format!("query {form} events for {ticker}: {err}"));
+                            break 'outer;
+                        }
                     }
                 }
             }
-            let sec_sync_ts = db.l1_summary().ok().and_then(|s| s.last_sec_bootstrap_ms);
+            let bootstrap_ts = db
+                .read_watermark(crate::events::WM_L1_BOOTSTRAP)
+                .ok()
+                .flatten()
+                .map(|w| w.synced_at_ms);
+            let catchup_ts = db
+                .read_watermark(crate::events::WM_L1_CATCHUP)
+                .ok()
+                .flatten()
+                .map(|w| w.synced_at_ms);
+            let sec_sync_ts = match (bootstrap_ts, catchup_ts) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
             SourceCoverageStatus {
                 source_name: "sec_filing_events".to_owned(),
                 checked_scope: "L1 SEC EDGAR filing events for scoped tickers".to_owned(),
@@ -1134,7 +1139,28 @@ pub fn build_today_review_from_workspace(
         source_coverage,
         ..TodayReviewInput::default()
     };
-    build_today_review_queue(paths, &input)
+    let queue = build_today_review_queue(paths, &input)?;
+    // Durably persist `needs_review = true` on any active valuation plan affected by an open
+    // operating change so `m3 valuation show` enforces the exact same pause gate.
+    let mut paused_any = false;
+    for item in &queue.pending_items {
+        if item.category == ReviewCategory::OperatingChange && item.plan_paused_for_review {
+            let prior_ver = valuation_plan::load_valuation_history(paths, &item.ticker)?
+                .map(|h| h.current_version)
+                .unwrap_or(0);
+            if let Some(updated) =
+                pause_valuation_plan_for_review(paths, &item.ticker, &item.headline)?
+                && updated.version != prior_ver
+            {
+                paused_any = true;
+            }
+        }
+    }
+    if paused_any {
+        build_today_review_queue(paths, &input)
+    } else {
+        Ok(queue)
+    }
 }
 
 /// Parses a CLI resolution action string (`maintain|revise|reject|wait`).

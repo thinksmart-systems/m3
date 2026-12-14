@@ -385,7 +385,7 @@ fn workspace_adapter_surfaces_sec_edgar_10k_events_and_requires_sec_watermark() 
             && i.ticker == "QINGHE"
             && i.source_id == "sec:0000123456:0000123456-26-000001"
     }));
-    // And without `last_sec_bootstrap_ms`, `sec_filing_events` coverage MUST remain incomplete.
+    // And without `WM_L1_BOOTSTRAP`/`WM_L1_CATCHUP`, `sec_filing_events` coverage MUST remain incomplete.
     let sec_cov = queue
         .checked_sources
         .iter()
@@ -393,6 +393,15 @@ fn workspace_adapter_surfaces_sec_edgar_10k_events_and_requires_sec_watermark() 
         .context("expected sec_filing_events coverage entry")?;
     assert!(sec_cov.last_success_ms.is_none());
     assert!(sec_cov.gap_reason.is_some());
+
+    // And the valuation plan MUST be durably paused (`needs_review = true`) on disk so
+    // `valuation_plan::evaluate_plan_trigger` refuses to trigger even at price 39.
+    let plan = valuation_plan::load_valuation_history(&paths, "QINGHE")?
+        .context("expected QINGHE valuation history")?;
+    let latest_plan = plan.versions.last().context("expected latest version")?;
+    assert!(latest_plan.waiting_plan.needs_review);
+    let trigger = valuation_plan::evaluate_plan_trigger(latest_plan, Decimal::from(39), now)?;
+    assert!(matches!(trigger, WaitingTrigger::PausedNeedsReview { .. }));
 
     let _ = fs::remove_dir_all(&paths.repo_root);
     Ok(())
