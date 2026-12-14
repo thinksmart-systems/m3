@@ -501,9 +501,8 @@ impl AppStore {
         drop(db_opt);
         store.apply_primary_startup_snapshot(primary);
         store.hydrate_secondary_startup_async();
-        store
-            .m2
-            .hydrate_startup(primary_paths, store.selected_ticker.get_untracked());
+        let init_ticker = store.selected_ticker.get_untracked();
+        store.m2.hydrate_startup(primary_paths, init_ticker);
         #[cfg(not(test))]
         store.start_proactive_background_loop();
         store
@@ -533,7 +532,6 @@ impl AppStore {
             positions: Vec::new(),
             entries: Vec::new(),
         };
-
         Self {
             lang: signal(initial_lang),
             paths: signal_with(paths, SignalEquals::Never),
@@ -2504,7 +2502,6 @@ impl AppStore {
             )
             .to_owned(),
         );
-
         let root = self.paths.get_untracked().repo_root;
         run_blocking_result(
             move || {
@@ -2572,7 +2569,6 @@ impl AppStore {
             )
             .to_owned(),
         );
-
         let root = self.paths.get_untracked().repo_root;
         run_blocking_result(
             move || {
@@ -3550,7 +3546,6 @@ impl AppStore {
             )
             .to_owned(),
         );
-
         let root = self.paths.get_untracked().repo_root;
         run_streamed_blocking(
             move |tx| {
@@ -3577,6 +3572,8 @@ impl AppStore {
                     self.universe_sync_progress_detail.set(Some(prog));
                     if became_ready {
                         self.reload_universe_from_lake();
+                        self.m2
+                            .refresh_discovery(self.paths.get_untracked(), true, None);
                     }
                 }
                 UniverseSyncMsg::Finished(res) => {
@@ -3585,13 +3582,16 @@ impl AppStore {
                     self.universe_sync_progress.set(None);
                     self.universe_sync_progress_detail.set(None);
                     let l = self.lang.get_untracked();
+                    let paths = self.paths.get_untracked();
                     match res {
                         Ok(report) => {
                             self.reload_universe_from_lake();
+                            self.m2.refresh_discovery(paths, false, None);
                             self.notice
                                 .set(Some(Self::format_universe_sync_banner(&report, l)));
                         }
                         Err(err) => {
+                            self.m2.refresh_discovery(paths, false, Some(err.clone()));
                             self.set_error_notice(match l {
                                 UiLang::Zh => format!("全美股 L0 同步失败：{err}"),
                                 UiLang::En => format!("US Universe L0 sync failed: {err}"),
@@ -3607,7 +3607,6 @@ impl AppStore {
             },
         );
     }
-
     fn format_universe_sync_banner(report: &UniverseSyncReport, lang: UiLang) -> (String, bool) {
         let base = match lang {
             UiLang::Zh => format!(
@@ -3636,7 +3635,6 @@ impl AppStore {
             None => (base, false),
         }
     }
-
     /// Promotes a non-watchlist ticker (from Company Desk preview / external trigger)
     /// into `[WATCH]` and reloads deterministic reports so full Research Desk renders.
     pub fn promote_ticker_to_watch(
@@ -3793,7 +3791,6 @@ impl AppStore {
             )
             .to_owned(),
         );
-
         let root = self.paths.get_untracked().repo_root;
         run_blocking_result(
             move || {

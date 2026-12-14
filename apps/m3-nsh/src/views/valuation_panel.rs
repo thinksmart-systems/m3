@@ -31,39 +31,49 @@ pub fn valuation_panel(store: AppStore, current_price: Option<Decimal>) -> View 
     let trigger_badge = if loading {
         badge_pill(l.t("加载中…", "Loading…"), SKY_FG, SKY_BG, SKY_BORDER)
     } else if let Some(latest) = history.as_ref().and_then(|h| h.versions.last()) {
-        match current_price
-            .and_then(|p| valuation_plan::evaluate_plan_trigger(latest, p, now_ms()).ok())
-        {
-            Some(WaitingTrigger::NoWillingPrice) => badge_pill(
+        let now = now_ms();
+        // Evaluate quote-independent plan states first so paused/expired/no-willing-price
+        // plans are always surfaced accurately even when market quotes are unavailable.
+        if latest.waiting_plan.willing_price.is_none() {
+            badge_pill(
                 l.t("只研究·未设愿付价", "Research Only · No Willing Price"),
                 INK_SECONDARY,
                 BG_WELL,
                 BORDER_SUBTLE,
-            ),
-            Some(WaitingTrigger::PausedNeedsReview { .. }) => badge_pill(
+            )
+        } else if latest.waiting_plan.needs_review {
+            badge_pill(
                 l.t("待复查·已暂停", "Paused · Needs Review"),
                 CORAL_FG,
                 CORAL_BG,
                 CORAL_BORDER,
-            ),
-            Some(WaitingTrigger::Expired { .. }) => {
-                badge_pill(l.t("计划已过期", "Expired"), GOLD_FG, GOLD_BG, GOLD_BORDER)
+            )
+        } else if latest
+            .waiting_plan
+            .expires_at_ms
+            .is_some_and(|exp| now >= exp)
+        {
+            badge_pill(l.t("计划已过期", "Expired"), GOLD_FG, GOLD_BG, GOLD_BORDER)
+        } else {
+            match current_price
+                .and_then(|p| valuation_plan::evaluate_plan_trigger(latest, p, now).ok())
+            {
+                Some(WaitingTrigger::Triggered { .. }) => badge_pill(
+                    l.t("触及愿付价", "Willing Price Reached"),
+                    EMERALD_FG,
+                    EMERALD_BG,
+                    EMERALD_BORDER,
+                ),
+                Some(WaitingTrigger::Waiting { .. }) => {
+                    badge_pill(l.t("耐心等待中", "Waiting"), SKY_FG, SKY_BG, SKY_BORDER)
+                }
+                _ => badge_pill(
+                    l.t("已设愿付价·待行情", "Willing Price Set · Awaiting Quote"),
+                    SKY_FG,
+                    SKY_BG,
+                    SKY_BORDER,
+                ),
             }
-            Some(WaitingTrigger::Triggered { .. }) => badge_pill(
-                l.t("触及愿付价", "Willing Price Reached"),
-                EMERALD_FG,
-                EMERALD_BG,
-                EMERALD_BORDER,
-            ),
-            Some(WaitingTrigger::Waiting { .. }) => {
-                badge_pill(l.t("耐心等待中", "Waiting"), SKY_FG, SKY_BG, SKY_BORDER)
-            }
-            None => badge_pill(
-                l.t("已保存估价计划", "Valuation Plan Saved"),
-                SKY_FG,
-                SKY_BG,
-                SKY_BORDER,
-            ),
         }
     } else {
         badge_pill(
