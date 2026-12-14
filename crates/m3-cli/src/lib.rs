@@ -5,6 +5,7 @@ mod evidence_cmd;
 mod help;
 pub mod mcp;
 mod storage_cmd;
+mod today_cmd;
 mod understanding_cmd;
 mod valuation_plan_cmd;
 use anyhow::{Context, Result, ensure};
@@ -48,7 +49,6 @@ fn extract_global_format(args: &[String]) -> (OutputFormat, Vec<String>) {
     let mut format = OutputFormat::Auto;
     let mut cleaned = Vec::with_capacity(args.len());
     let mut skip_next = false;
-
     for (idx, arg) in args.iter().enumerate() {
         if skip_next {
             cleaned.push(arg.clone());
@@ -71,7 +71,6 @@ fn extract_global_format(args: &[String]) -> (OutputFormat, Vec<String>) {
         }
         cleaned.push(arg.clone());
     }
-
     (format, cleaned)
 }
 
@@ -224,6 +223,7 @@ pub fn run(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value>
         "evidence" => evidence_cmd::cmd_evidence(paths, rest),
         "understanding" => understanding_cmd::cmd_understanding(paths, rest),
         "valuation" => valuation_plan_cmd::cmd_valuation(paths, rest),
+        "today" => today_cmd::cmd_today(paths, rest),
         "start" => cmd_start(paths),
         _ => anyhow::bail!("unknown command `{sub}`; run 'm3 --help' to see available commands"),
     }

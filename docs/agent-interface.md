@@ -97,6 +97,10 @@ m3 mcp --read-only --workspace /path/to/m3-workbench
 m3 valuation show AAPL --price 180
 m3 valuation save AAPL --expected-version 0 --scenario conservative:6:15 --scenario base:7:18 --source "2025 10-K" --willing-price 90 --reason "等待安全边际"
 m3 valuation history AAPL
+
+# 15. P4 “今天”日常复查队列（经营变化先于价格提醒、去重、诚实平静态与本人处理留痕）
+m3 today status
+m3 today resolve <ITEM_KEY> --action maintain|revise|reject|wait --note "复查理由或等待下次披露说明"
 ```
 
 #### `m3 universe` 子命令契约

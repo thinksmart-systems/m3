@@ -107,6 +107,7 @@ COMMANDS:
     report            Deterministic Charlie Calculator report for a ticker
     dossier           Load human-agent interrogation dossier for a ticker
     valuation         Deterministic valuation scenarios, willing price, and waiting plans
+    today             Daily review queue: operating changes first, dedup, and honest quiet state
     add               Add or update a company in your Circle watchlist
     journal           List or record paper decision journal entries
     industry          List or inspect Industry Research Studio profiles
@@ -668,6 +669,24 @@ USAGE:
 
 EXAMPLES:
   m3 start
+"
+        }
+        "today" => {
+            "m3 today — Daily review queue: operating changes first, dedup, and honest quiet state (P4)
+
+USAGE:
+  m3 today [status]
+  m3 today resolve <ITEM_KEY> --action maintain|revise|reject|wait [--ticker <TICKER>] [--note <TEXT>]
+
+OPTIONS (resolve):
+  --action <ACTION>     Owner decision: maintain, revise, reject, or wait
+  --ticker <TICKER>     Explicit ticker (optional if inferable from <ITEM_KEY>)
+  --note <TEXT>         Resolution note (required when --action wait)
+
+EXAMPLES:
+  m3 today
+  m3 today status
+  m3 today resolve operating_change:QHMS:10-K-2026:rev1:jv1:pv1 --action wait --note \"Wait for Q2 footnote\"
 "
         }
         "valuation" => {
