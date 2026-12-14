@@ -554,7 +554,17 @@ pub fn record_briefing_summary_usage(
 ) -> Result<SettleOutcome> {
     with_store_write_lock(paths, || {
         let mut map = load_ledger_map(paths)?;
-        if map.contains_key(request_id) {
+        if let Some(existing) = map.get(request_id) {
+            durable_research::record_briefing_usage_entry_unlocked(
+                paths,
+                request_id,
+                briefing_id,
+                period,
+                period_key,
+                existing.settled_at_ms.unwrap_or(existing.reserved_at_ms),
+                existing.input_tokens,
+                existing.cost_usd,
+            )?;
             return Ok(SettleOutcome::DuplicateIgnored);
         }
         let cost = normalize_usd(cost_usd);

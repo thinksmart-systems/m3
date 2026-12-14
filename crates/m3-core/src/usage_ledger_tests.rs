@@ -539,5 +539,40 @@ fn crash_between_two_file_settlement_repairs_ledger_and_zero_token_failure_flags
         UsageStatus::UnknownPendingReconciliation
     );
 
+    // 3. Split-brain briefing usage (ledger saved, briefing_usage.json missing) is repaired on retry.
+    assert_eq!(
+        record_briefing_summary_usage(
+            &paths,
+            "req-brief-split",
+            "daily-2026-11-16",
+            BriefingPeriod::Daily,
+            "2026-11-16",
+            now + 500,
+            450,
+            Decimal::new(2, 2),
+            false,
+        )
+        .unwrap(),
+        SettleOutcome::Settled
+    );
+    fs::remove_file(durable_research::briefing_usage_path(&paths)).unwrap();
+    assert_eq!(db.count_briefing_summaries_today(now + 600).unwrap(), 0);
+    assert_eq!(
+        record_briefing_summary_usage(
+            &paths,
+            "req-brief-split",
+            "daily-2026-11-16",
+            BriefingPeriod::Daily,
+            "2026-11-16",
+            now + 600,
+            450,
+            Decimal::new(2, 2),
+            false,
+        )
+        .unwrap(),
+        SettleOutcome::DuplicateIgnored
+    );
+    assert_eq!(db.count_briefing_summaries_today(now + 600).unwrap(), 1);
+
     let _ = fs::remove_dir_all(&paths.repo_root);
 }
