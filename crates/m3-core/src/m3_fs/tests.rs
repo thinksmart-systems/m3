@@ -78,6 +78,7 @@ fn temp_workspace(label: &str) -> (PathBuf, WorkspacePaths) {
             weight_rationale: Some("10% max sleeve".to_string()),
             falsification_metrics: vec!["Services GM < 65%".to_string()],
             feynman_checked_at: Some("2026-12-01".to_string()),
+            evidence_snapshot_id: None,
         },
     };
     store::write_json_atomic(&paths.dossier_path("AAPL"), &dossier).unwrap();
