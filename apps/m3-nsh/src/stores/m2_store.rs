@@ -69,6 +69,15 @@ impl M2Store {
         }
     }
 
+    /// Runs initial read-only P1 discovery and, if a company is already selected at startup,
+    /// loads its P2 understanding and P3 valuation plan off-thread.
+    pub fn hydrate_startup(self, paths: WorkspacePaths, initial_ticker: String) {
+        self.refresh_discovery(paths.clone(), false, None);
+        if !initial_ticker.trim().is_empty() {
+            self.load_company_m2_state(paths, &initial_ticker);
+        }
+    }
+
     /// Loads the read-only P1 discovery feed off-thread without creating or mutating any
     /// personal workspace files (`watchlist.json`, `dossiers/`, `journal.json`, `m3.duckdb`).
     pub fn refresh_discovery(

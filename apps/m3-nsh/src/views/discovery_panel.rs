@@ -14,6 +14,18 @@ use m3_core::discovery::{
 use m3_core::i18n::UiLang;
 use nsh_core::prelude::*;
 
+/// Wraps the empty-inbox filter state with the P1 discovery panel so synced empty-watchlist
+/// workspaces immediately surface verified discovery candidates.
+pub fn discovery_with_empty_filter(store: AppStore, empty_filter_state: View) -> View {
+    view()
+        .p(px(16.0))
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(discovery_panel(store))
+        .child(empty_filter_state)
+}
+
 /// Renders the P1 First-Run Discovery card inside Today (`inbox.rs`).
 pub fn discovery_panel(store: AppStore) -> View {
     let l = store.lang.get();

@@ -1249,7 +1249,6 @@ fn render_stream_view(store: AppStore, l: UiLang) -> View {
             .flex_col()
             .child(scroll().flex_1().min_h(px(0.0)).child(content));
     }
-
     let triage_map: HashMap<&str, &SignalTriageRecord> = triages
         .iter()
         .map(|tr| (tr.signal_id.as_str(), tr))
@@ -1260,7 +1259,8 @@ fn render_stream_view(store: AppStore, l: UiLang) -> View {
         resolve_active_inbox_signal(&visible, st.selected_signal_id.as_deref(), st.cursor_index);
 
     let list_inner = if visible.is_empty() {
-        render_inbox_empty_filter_state(store, st.filter, l)
+        let empty_view = render_inbox_empty_filter_state(store, st.filter, l);
+        crate::views::discovery_panel::discovery_with_empty_filter(store, empty_view)
     } else {
         let active_id = active.map(|(_, a)| a.signal_id.clone());
         let mut alerts_material: Vec<(usize, &SignalInboxRow, &SignalTriageRecord)> = Vec::new();

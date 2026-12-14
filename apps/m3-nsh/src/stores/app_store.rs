@@ -72,7 +72,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
-
 mod secondary_startup;
 use secondary_startup::{SecondaryStartupSnapshot, load_secondary_startup_snapshot};
 const AUTO_CATCHUP_INTERVAL: Duration = Duration::from_secs(20 * 60);
@@ -84,7 +83,6 @@ enum UniverseSyncMsg {
     Progress(UniverseSyncProgress),
     Finished(Box<Result<UniverseSyncReport, String>>),
 }
-
 /// Complete reactive store for the M3 NSH application.
 #[derive(Clone, Copy)]
 pub struct AppStore {
@@ -503,7 +501,9 @@ impl AppStore {
         drop(db_opt);
         store.apply_primary_startup_snapshot(primary);
         store.hydrate_secondary_startup_async();
-        store.m2.refresh_discovery(primary_paths, false, None);
+        store
+            .m2
+            .hydrate_startup(primary_paths, store.selected_ticker.get_untracked());
         #[cfg(not(test))]
         store.start_proactive_background_loop();
         store
