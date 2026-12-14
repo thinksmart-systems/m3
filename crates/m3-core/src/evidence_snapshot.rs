@@ -5,7 +5,9 @@
 //! recorded. Stored under protected `workbench/evidence_snapshots/<snapshot_id>.json` so
 //! historical rationale survives cache cleanup, DuckDB rebuilds, and backup/restore cycles.
 
-use crate::model::{FieldProvenance, MungerReport, serde_decimal_opt};
+use crate::model::{
+    FieldProvenance, MungerReport, ValuationAssumptions, ValuationSnapshot, serde_decimal_opt,
+};
 use crate::store::{WorkspacePaths, now_ms, read_json, write_atomic, write_json_atomic};
 use anyhow::{Context, Result, bail, ensure};
 use rust_decimal::Decimal;
@@ -60,6 +62,11 @@ pub struct EvidenceReportSummary {
     #[serde(default, with = "serde_decimal_opt")]
     pub strict_fcf_yield_pct: Option<Decimal>,
     pub strike_status: String,
+    pub assumptions: ValuationAssumptions,
+    #[serde(default)]
+    pub fy_valuation: Option<ValuationSnapshot>,
+    #[serde(default)]
+    pub ttm_valuation: Option<ValuationSnapshot>,
     #[serde(default)]
     pub fiscal_periods: Vec<EvidenceFiscalPeriod>,
     #[serde(default)]
@@ -241,31 +248,53 @@ fn ensure_preserved_sec_ref(
         .filter(|s| s.len() >= 12 && s.bytes().all(|b| b.is_ascii_hexdigit()))
     {
         let sha_lower = sha.to_ascii_lowercase();
-        let file_name = format!("CIK{cik_raw}-{}.json", &sha_lower[..12]);
-        let preserved_path = preserved_dir.join(&file_name);
-        if let Ok(meta) = fs::symlink_metadata(&preserved_path) {
+        let canonical_file_name = format!("CIK{cik_raw}-{sha_lower}.json");
+        let canonical_path = preserved_dir.join(&canonical_file_name);
+
+        // 1. Check canonical full-SHA preserved filename (matching `universe::sec_staging::preserved_raw_issuer_path`).
+        if let Ok(meta) = fs::symlink_metadata(&canonical_path) {
             ensure!(
                 !meta.file_type().is_symlink() && meta.is_file(),
                 "existing preserved SEC path {} must be a regular file",
-                preserved_path.display()
+                canonical_path.display()
             );
-            let bytes = fs::read(&preserved_path)
-                .with_context(|| format!("read preserved SEC file {}", preserved_path.display()))?;
+            let bytes = fs::read(&canonical_path)
+                .with_context(|| format!("read preserved SEC file {}", canonical_path.display()))?;
             let actual_sha = sha256_hex(&bytes);
             ensure!(
                 actual_sha == sha_lower,
                 "existing preserved SEC file {} failed SHA-256 verification: expected {sha_lower}, actual {actual_sha}",
-                preserved_path.display()
+                canonical_path.display()
             );
             return Ok(Some(PreservedSecRef {
-                relative_path: format!("{PRESERVED_SEC_PREFIX}/{file_name}"),
+                relative_path: format!("{PRESERVED_SEC_PREFIX}/{canonical_file_name}"),
                 sha256: actual_sha,
                 byte_len: bytes.len() as u64,
             }));
         }
 
-        // If raw SEC JSON is still in the rebuildable cache, copy it into preserved/ so
-        // cache cleanup never removes the judgment's provenance source.
+        // 2. Check legacy unhashed preserved filename (`CIK{cik}.json`) if its digest matches.
+        let legacy_file_name = format!("CIK{cik_raw}.json");
+        let legacy_path = preserved_dir.join(&legacy_file_name);
+        if let Ok(meta) = fs::symlink_metadata(&legacy_path)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+        {
+            let bytes = fs::read(&legacy_path).with_context(|| {
+                format!("read legacy preserved SEC file {}", legacy_path.display())
+            })?;
+            let actual_sha = sha256_hex(&bytes);
+            if actual_sha == sha_lower {
+                return Ok(Some(PreservedSecRef {
+                    relative_path: format!("{PRESERVED_SEC_PREFIX}/{legacy_file_name}"),
+                    sha256: actual_sha,
+                    byte_len: bytes.len() as u64,
+                }));
+            }
+        }
+
+        // 3. If raw SEC JSON is still in the rebuildable cache, copy it into preserved/ under
+        // the canonical full-SHA filename so cache cleanup never removes the judgment's source.
         let raw_cache_path = paths.sec_raw_path(cik_raw);
         if let Ok(meta) = fs::symlink_metadata(&raw_cache_path)
             && !meta.file_type().is_symlink()
@@ -275,9 +304,9 @@ fn ensure_preserved_sec_ref(
                 .with_context(|| format!("read raw SEC cache {}", raw_cache_path.display()))?;
             let actual_sha = sha256_hex(&bytes);
             if actual_sha == sha_lower {
-                write_atomic(&preserved_path, &bytes)?;
+                write_atomic(&canonical_path, &bytes)?;
                 return Ok(Some(PreservedSecRef {
-                    relative_path: format!("{PRESERVED_SEC_PREFIX}/{file_name}"),
+                    relative_path: format!("{PRESERVED_SEC_PREFIX}/{canonical_file_name}"),
                     sha256: actual_sha,
                     byte_len: bytes.len() as u64,
                 }));
@@ -318,6 +347,9 @@ fn summarize_report(report: &MungerReport) -> EvidenceReportSummary {
         net_debt_to_owner_earnings: report.net_debt_to_owner_earnings,
         strict_fcf_yield_pct,
         strike_status: format!("{:?}", report.status),
+        assumptions: report.assumptions.clone(),
+        fy_valuation: report.fy_valuation.clone(),
+        ttm_valuation: report.ttm_valuation.clone(),
         fiscal_periods,
         provenance_summary: report.provenance_summary.clone(),
     }
@@ -395,12 +427,15 @@ pub fn capture_evidence_snapshot_for_ticker(
 ) -> Result<Option<EvidenceSnapshot>> {
     let upper = ticker.trim().to_ascii_uppercase();
     let report_path = paths.computed_report_path(&upper);
-    let Ok(report) = read_json::<MungerReport>(&report_path) else {
-        return Ok(None);
-    };
-    if !report.ticker.eq_ignore_ascii_case(&upper) {
+    if !report_path.exists() {
         return Ok(None);
     }
+    let report = crate::store::load_or_recompute_ticker(paths, &upper)
+        .ok()
+        .or_else(|| read_json::<MungerReport>(&report_path).ok());
+    let Some(report) = report.filter(|r| r.ticker.eq_ignore_ascii_case(&upper)) else {
+        return Ok(None);
+    };
     capture_evidence_snapshot(paths, &report).map(Some)
 }
 
@@ -848,7 +883,7 @@ mod tests {
         let preserved_sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
         let bad_preserved_path = paths
             .lake_preserved_raw_sec_dir()
-            .join(format!("CIK0000909832-{}.json", &preserved_sha[..12]));
+            .join(format!("CIK0000909832-{preserved_sha}.json"));
         write_atomic(&bad_preserved_path, b"corrupted sec payload")?;
         let report_with_corrupt_preserved = sample_report(
             "COST",
@@ -862,6 +897,44 @@ mod tests {
             .err()
             .context("corrupt existing preserved SEC file must be rejected")?;
         assert!(preserved_err.to_string().contains("SHA-256 verification"));
+
+        // Existing full-SHA preserved SEC file (universe importer naming) is resolved even when raw cache is absent.
+        let staged_bytes = br#"{"cik":"0000909832","staged":true}"#;
+        let staged_sha = sha256_hex(staged_bytes);
+        let staged_path = paths
+            .lake_preserved_raw_sec_dir()
+            .join(format!("CIK0000909832-{staged_sha}.json"));
+        write_atomic(&staged_path, staged_bytes)?;
+        let mut staged_report = sample_report(
+            "COST",
+            "0000909832",
+            &staged_sha,
+            "2025-08-31",
+            254_000_000_000,
+            900,
+        );
+        let snap_a = capture_evidence_snapshot(&paths, &staged_report)?;
+        assert!(snap_a.raw_sec_preserved_ref.is_some());
+        assert!(verify_evidence_snapshot(&paths, &snap_a.snapshot_id)?.preserved_sec_verified);
+
+        // Changing valuation assumptions must produce a distinct content-addressed snapshot ID.
+        staged_report.assumptions.strike_price_override = Some(Decimal::from(750));
+        let snap_b = capture_evidence_snapshot(&paths, &staged_report)?;
+        assert_ne!(snap_a.snapshot_id, snap_b.snapshot_id);
+        assert_eq!(
+            load_evidence_snapshot(&paths, &snap_a.snapshot_id)?
+                .report_summary
+                .assumptions
+                .strike_price_override,
+            None
+        );
+        assert_eq!(
+            load_evidence_snapshot(&paths, &snap_b.snapshot_id)?
+                .report_summary
+                .assumptions
+                .strike_price_override,
+            Some(Decimal::from(750))
+        );
 
         let _ = fs::remove_dir_all(&paths.repo_root);
         Ok(())

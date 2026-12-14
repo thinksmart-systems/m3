@@ -608,7 +608,7 @@ impl StrikeZoneStatus {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValuationSnapshot {
     pub basis_label: String,
     pub period_end: String,
