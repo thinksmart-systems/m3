@@ -1,0 +1,426 @@
+use super::*;
+use crate::valuation_plan::OwnerWaitingPlan;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_ws(label: &str) -> WorkspacePaths {
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "m3-today-review-{label}-{}-{}-{seq}",
+        std::process::id(),
+        now_ms()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let paths = WorkspacePaths::from_root(root);
+    let _ = fs::create_dir_all(&paths.workbench_dir);
+    paths
+}
+
+fn seed_qinghe_plan(paths: &WorkspacePaths) -> Result<ValuationPlanVersion> {
+    valuation_plan::save_valuation_plan(
+        paths,
+        &SaveValuationPlanRequest {
+            ticker: "QINGHE".to_owned(),
+            expected_version: 0,
+            scenarios: vec![ValuationScenarioInput {
+                label: "conservative".to_owned(),
+                per_share_owner_earnings: Some(Decimal::from(3)),
+                multiple: Some(Decimal::from(15)),
+                assumptions_source: "FY2025 10-K".to_owned(),
+                maintenance_capex_note: Some("Assumed new CapEx is expansion".to_owned()),
+            }],
+            waiting_plan: OwnerWaitingPlan {
+                willing_price: Some(Decimal::from(40)),
+                alert_price: Some(Decimal::from(40)),
+                waiting_reason: "Wait for 40".to_owned(),
+                ..OwnerWaitingPlan::default()
+            },
+            formula_description: None,
+        },
+    )
+}
+
+#[test]
+fn qinghe_operating_change_precedes_price_trigger_and_pauses_plan() -> Result<()> {
+    let paths = temp_ws("qinghe-order");
+    let _ = seed_qinghe_plan(&paths)?;
+
+    let mut prices = BTreeMap::new();
+    prices.insert("QINGHE".to_owned(), Decimal::from(39));
+
+    let now = 2_000_000_000_000u64;
+    let input = TodayReviewInput {
+        now_ms: now,
+        scoped_tickers: vec!["QINGHE".to_owned()],
+        corpus_filings: vec![ReviewFilingSignal {
+            ticker: "QINGHE".to_owned(),
+            source_id: "10-K-2026".to_owned(),
+            source_revision: "rev1".to_owned(),
+            headline: "Older store renovation CapEx sharply higher".to_owned(),
+            new_evidence: "Maintenance CapEx now consumes 40% of OCF".to_owned(),
+            prior_assumption: Some("Assumed new CapEx is mostly expansion".to_owned()),
+            undermines_assumption: true,
+            missing_fields: Vec::new(),
+            global_rank: Some(1),
+            published_at_ms: now - 1000,
+        }],
+        current_prices: prices,
+        source_coverage: vec![SourceCoverageStatus {
+            source_name: "sec_filings".to_owned(),
+            checked_scope: "watched tickers".to_owned(),
+            last_success_ms: Some(now - 500),
+            required: true,
+            stale_after_ms: Some(86_400_000),
+            gap_reason: None,
+        }],
+        ..TodayReviewInput::default()
+    };
+
+    let queue = build_today_review_queue(&paths, &input)?;
+    assert_eq!(queue.pending_items.len(), 2);
+    // OperatingChange MUST precede PlanDueOrPriceReached.
+    assert_eq!(
+        queue.pending_items[0].category,
+        ReviewCategory::OperatingChange
+    );
+    assert_eq!(
+        queue.pending_items[1].category,
+        ReviewCategory::PlanDueOrPriceReached
+    );
+    assert!(queue.pending_items[0].plan_paused_for_review);
+    assert!(queue.pending_items[1].plan_paused_for_review);
+
+    // Durable helper flags the valuation plan with needs_review = true without mutating v1.
+    let paused_ver = pause_valuation_plan_for_review(
+        &paths,
+        "QINGHE",
+        "Maintenance CapEx undermines conservative scenario",
+    )?
+    .context("expected paused plan version")?;
+    assert_eq!(paused_ver.version, 2);
+    assert!(paused_ver.waiting_plan.needs_review);
+    let trigger = valuation_plan::evaluate_plan_trigger(&paused_ver, Decimal::from(39), now)?;
+    assert!(matches!(trigger, WaitingTrigger::PausedNeedsReview { .. }));
+
+    let _ = fs::remove_dir_all(&paths.repo_root);
+    Ok(())
+}
+
+#[test]
+fn scoped_query_surfaces_rank_201_filing_and_dedups_until_revision_or_version_bump() -> Result<()> {
+    let paths = temp_ws("rank-201-dedup");
+    let _ = seed_qinghe_plan(&paths)?;
+    let now = 2_000_000_000_000u64;
+
+    // Build 250 global filings; the ONLY relevant QINGHE filing is at global index 200 (rank #201).
+    let mut filings = Vec::with_capacity(250);
+    for idx in 1..=250usize {
+        let is_target = idx == 201;
+        filings.push(ReviewFilingSignal {
+            ticker: if is_target {
+                "QINGHE".to_owned()
+            } else {
+                format!("OTH{idx}")
+            },
+            source_id: format!("8-K-{idx}"),
+            source_revision: "rev1".to_owned(),
+            headline: if is_target {
+                "Sole relevant QINGHE filing at global rank #201".to_owned()
+            } else {
+                format!("Unrelated filing #{idx}")
+            },
+            new_evidence: "Evidence body".to_owned(),
+            prior_assumption: Some("Prior assumption".to_owned()),
+            undermines_assumption: true,
+            missing_fields: Vec::new(),
+            global_rank: Some(idx),
+            published_at_ms: now - 1000,
+        });
+    }
+    // Duplicate the target filing to verify deduplication on repeated syncs.
+    let dup = filings[200].clone();
+    filings.push(dup);
+
+    let mut prices = BTreeMap::new();
+    prices.insert("QINGHE".to_owned(), Decimal::from(80));
+    let input = TodayReviewInput {
+        now_ms: now,
+        scoped_tickers: vec!["QINGHE".to_owned()],
+        corpus_filings: filings.clone(),
+        page_offset: 0,
+        page_limit: Some(20), // Small page limit AFTER scoping must still include rank #201!
+        current_prices: prices,
+        source_coverage: vec![SourceCoverageStatus {
+            source_name: "sec_filings".to_owned(),
+            checked_scope: "QINGHE".to_owned(),
+            last_success_ms: Some(now - 100),
+            required: true,
+            stale_after_ms: Some(86_400_000),
+            gap_reason: None,
+        }],
+        ..TodayReviewInput::default()
+    };
+
+    let q1 = build_today_review_queue(&paths, &input)?;
+    assert_eq!(q1.pending_items.len(), 1);
+    assert_eq!(q1.pending_items[0].ticker, "QINGHE");
+    assert_eq!(q1.pending_items[0].source_id, "8-K-201");
+    let first_key = q1.pending_items[0].item_key.clone();
+
+    // Resolve the item -> persists across reload; re-syncing same revision stays resolved.
+    let _ = resolve_today_review_item(
+        &paths,
+        &first_key,
+        "QINGHE",
+        ReviewResolution::WaitNextFiling {
+            reason: "Wait for Q2 footnote breakdown".to_owned(),
+        },
+        "Checked footnote 12",
+    )?;
+    let q2 = build_today_review_queue(&paths, &input)?;
+    assert!(q2.pending_items.is_empty());
+    assert_eq!(q2.resolved_items.len(), 1);
+    assert!(matches!(
+        q2.quiet_state,
+        TodayQuietState::AllQuietVerified { .. }
+    ));
+
+    // Amended filing (source_revision changes to rev2) MUST produce a fresh pending item.
+    let mut amended_input = input.clone();
+    amended_input.corpus_filings[200].source_revision = "rev2".to_owned();
+    amended_input.corpus_filings.pop();
+    let q3 = build_today_review_queue(&paths, &amended_input)?;
+    assert_eq!(q3.pending_items.len(), 1);
+    assert_ne!(q3.pending_items[0].item_key, first_key);
+    assert_eq!(q3.pending_items[0].source_revision, "rev2");
+
+    // Bumping valuation plan version on original revision ALSO produces a fresh pending item.
+    let _ = pause_valuation_plan_for_review(&paths, "QINGHE", "Re-check after revision")?;
+    let q4 = build_today_review_queue(&paths, &input)?;
+    assert!(
+        q4.pending_items
+            .iter()
+            .any(|i| i.source_id == "8-K-201" && i.plan_version == 2 && i.item_key != first_key)
+    );
+
+    let _ = fs::remove_dir_all(&paths.repo_root);
+    Ok(())
+}
+
+#[test]
+fn incomplete_or_stale_coverage_never_claims_all_quiet() -> Result<()> {
+    let paths = temp_ws("honest-quiet");
+    let now = 2_000_000_000_000u64;
+
+    let input = TodayReviewInput {
+        now_ms: now,
+        scoped_tickers: vec!["COST".to_owned()],
+        source_coverage: vec![
+            SourceCoverageStatus {
+                source_name: "sec_filings".to_owned(),
+                checked_scope: "COST".to_owned(),
+                last_success_ms: Some(now - 1_000),
+                required: true,
+                stale_after_ms: Some(86_400_000),
+                gap_reason: None,
+            },
+            SourceCoverageStatus {
+                source_name: "market_prices".to_owned(),
+                checked_scope: "COST".to_owned(),
+                last_success_ms: None,
+                required: true,
+                stale_after_ms: Some(86_400_000),
+                gap_reason: Some("Yahoo quote feed timed out".to_owned()),
+            },
+        ],
+        ..TodayReviewInput::default()
+    };
+
+    let queue = build_today_review_queue(&paths, &input)?;
+    match &queue.quiet_state {
+        TodayQuietState::CoverageIncomplete {
+            missing_or_stale_sources,
+        } => {
+            assert_eq!(missing_or_stale_sources.len(), 1);
+            assert!(missing_or_stale_sources[0].contains("market_prices"));
+        }
+        other => bail!("expected CoverageIncomplete, got {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&paths.repo_root);
+    Ok(())
+}
+
+#[test]
+fn enforces_immutable_resolutions_missing_quote_gap_and_per_ticker_sync_coverage() -> Result<()> {
+    let paths = temp_ws("codex-hardening");
+    let _ = seed_qinghe_plan(&paths)?;
+    let now = 2_000_000_000_000u64;
+
+    // 1. Active waiting plan without usable quote must emit DataGapOrStale and never AllQuietVerified.
+    let no_quote = build_today_review_queue(
+        &paths,
+        &TodayReviewInput {
+            now_ms: now,
+            scoped_tickers: vec!["QINGHE".to_owned()],
+            source_coverage: vec![SourceCoverageStatus {
+                source_name: "sec_filings".to_owned(),
+                checked_scope: "QINGHE".to_owned(),
+                last_success_ms: Some(now - 1_000),
+                required: true,
+                stale_after_ms: Some(86_400_000),
+                gap_reason: None,
+            }],
+            ..TodayReviewInput::default()
+        },
+    )?;
+    assert!(matches!(
+        no_quote.quiet_state,
+        TodayQuietState::CoverageIncomplete { .. }
+    ));
+    assert!(
+        no_quote
+            .pending_items
+            .iter()
+            .any(|i| i.category == ReviewCategory::DataGapOrStale && i.ticker == "QINGHE")
+    );
+
+    // 2. Resolutions are immutable: identical retry is idempotent, conflicting overwrite fails.
+    let key = "operating_change:QINGHE:10-K:rev1:jv0:pv1";
+    let first = resolve_today_review_item(
+        &paths,
+        key,
+        "QINGHE",
+        ReviewResolution::Reject,
+        "Moat broken",
+    )?;
+    let retry = resolve_today_review_item(
+        &paths,
+        key,
+        "QINGHE",
+        ReviewResolution::Reject,
+        "Moat broken",
+    )?;
+    assert_eq!(first.resolved_at_ms, retry.resolved_at_ms);
+    assert!(
+        resolve_today_review_item(&paths, key, "QINGHE", ReviewResolution::Maintain, "Changed")
+            .is_err()
+    );
+    let ledger = load_today_review_ledger(&paths)?;
+    assert_eq!(ledger.resolution_history.len(), 1);
+    assert_eq!(
+        ledger.resolution_history[0].resolution,
+        ReviewResolution::Reject
+    );
+
+    // 3. Per-ticker failed sync + missing L1 filing index never claims AllQuietVerified.
+    write_json_atomic(
+        &paths.sync_status_path(),
+        &SyncStatusFile {
+            schema_version: 1,
+            synced_at_ms: now - 1_000,
+            benchmark_ok: true,
+            benchmark_error: None,
+            tickers: vec![crate::model::SyncTickerStatus {
+                ticker: "QINGHE".to_owned(),
+                financials_ok: false,
+                price_ok: true,
+                error: Some("SEC 429 rate limited".to_owned()),
+            }],
+        },
+    )?;
+    let ws_queue = build_today_review_from_workspace(&paths, now)?;
+    match ws_queue.quiet_state {
+        TodayQuietState::CoverageIncomplete {
+            missing_or_stale_sources,
+        } => {
+            assert!(
+                missing_or_stale_sources
+                    .iter()
+                    .any(|s| s.contains("QINGHE"))
+            );
+            assert!(
+                missing_or_stale_sources
+                    .iter()
+                    .any(|s| s.contains("sec_filing_events"))
+            );
+        }
+        other => bail!("expected CoverageIncomplete, got {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&paths.repo_root);
+    Ok(())
+}
+
+#[test]
+fn workspace_adapter_surfaces_sec_edgar_10k_events_and_requires_sec_watermark() -> Result<()> {
+    let paths = temp_ws("l1-sec-events");
+    let plan_v1 = seed_qinghe_plan(&paths)?;
+    let now = plan_v1.created_at_ms + 10_000;
+
+    // Seed an L1 DuckDB with a real `sec_edgar` `10-K` filing event.
+    let db = crate::lake::LakeDb::open(&paths)?;
+    db.ensure_l1_schema(&paths)?;
+    db.upsert_events(&[crate::lake_l1::LakeEventRow {
+        event_id: "sec:0000123456:0000123456-26-000001".to_owned(),
+        source: "sec_edgar".to_owned(),
+        cik: Some("0000123456".to_owned()),
+        ticker: Some("QINGHE".to_owned()),
+        event_type: "10-K".to_owned(),
+        occurred_at_ms: plan_v1.created_at_ms + 5_000,
+        filing_date: Some("2026-03-01".to_owned()),
+        title: "QINGHE FY2025 10-K".to_owned(),
+        summary: "New annual report filed after plan creation".to_owned(),
+        url: "https://www.sec.gov/Archives/edgar/data/123456/10k-2025.htm".to_owned(),
+        metadata_json: "{}".to_owned(),
+        processed_mask: 0,
+    }])?;
+    drop(db);
+
+    let queue = build_today_review_from_workspace(&paths, now)?;
+    // Uncompared SEC filing MUST surface as NeedsVerification (not falsely auto-pausing).
+    let newer = queue
+        .pending_items
+        .iter()
+        .find(|i| i.source_id == "sec:0000123456:0000123456-26-000001")
+        .context("expected newer 10-K review item")?;
+    assert_eq!(newer.category, ReviewCategory::DataGapOrStale);
+    assert!(matches!(
+        newer.condition_outcome,
+        ConditionCheckOutcome::NeedsVerification { .. }
+    ));
+
+    // Ordinary plan edit (e.g., adjusting willing_price in v2) MUST NOT hide the unresolved filing.
+    let _ = valuation_plan::save_valuation_plan(
+        &paths,
+        &SaveValuationPlanRequest {
+            ticker: "QINGHE".to_owned(),
+            expected_version: 1,
+            scenarios: plan_v1.scenarios.iter().map(|s| s.input.clone()).collect(),
+            waiting_plan: OwnerWaitingPlan {
+                willing_price: Some(Decimal::from(38)),
+                ..plan_v1.waiting_plan.clone()
+            },
+            formula_description: None,
+        },
+    )?;
+    let queue_after_edit = build_today_review_from_workspace(&paths, now + 10_000)?;
+    assert!(
+        queue_after_edit
+            .pending_items
+            .iter()
+            .any(|i| i.source_id == "sec:0000123456:0000123456-26-000001")
+    );
+
+    // And without per-ticker SEC verification, `sec_filing_events` coverage MUST remain incomplete.
+    let sec_cov = queue_after_edit
+        .checked_sources
+        .iter()
+        .find(|s| s.source_name == "sec_filing_events")
+        .context("expected sec_filing_events coverage entry")?;
+    assert!(sec_cov.gap_reason.is_some());
+
+    let _ = fs::remove_dir_all(&paths.repo_root);
+    Ok(())
+}
