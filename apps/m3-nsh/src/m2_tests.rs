@@ -4,6 +4,7 @@ use crate::stores::{M2Store, PrimaryNavGroup, WorkspaceTab};
 use m3_core::discovery::DiscoveryScanState;
 use m3_core::i18n::UiLang;
 use m3_core::store::WorkspacePaths;
+use m3_core::today_review::{self, ReviewCategory, ReviewResolution, TodayQuietState};
 use m3_core::understanding::{
     self, ConfirmUnderstandingRequest, JudgmentOrigin, OwnershipWillingness, SixQuestionNotes,
     UnderstandingLevel,
@@ -356,4 +357,117 @@ fn m2_primary_nav_maps_cleanly_to_three_groups_preserving_all_workspace_tabs() {
         PrimaryNavGroup::PortfolioReview.default_tab(),
         WorkspaceTab::Journal
     );
+}
+
+#[test]
+fn m2_today_review_loads_honest_coverage_and_persists_owner_resolution() {
+    let paths = temp_empty_workspace("today_review_p4");
+    fs::create_dir_all(&paths.workbench_dir).unwrap();
+
+    // Seed an open P2 research question so the P4 Today queue surfaces an actionable item.
+    understanding::save_understanding_draft(
+        &paths,
+        &understanding::DraftUnderstandingRequest {
+            ticker: "QHMS".to_owned(),
+            expected_version: 0,
+            origin: JudgmentOrigin::HumanDirect,
+            understanding: UnderstandingLevel::NotYet,
+            willing_to_own: OwnershipWillingness::Undecided,
+            notes: SixQuestionNotes {
+                next_question: Some("Verify mature-store renewal rate in Q2 filing".to_owned()),
+                ..SixQuestionNotes::default()
+            },
+            change_summary: "seed open question".to_owned(),
+        },
+    )
+    .unwrap();
+
+    let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
+    let m2_slot: Rc<RefCell<Option<M2Store>>> = Rc::new(RefCell::new(None));
+
+    // 1. Trigger off-thread P4 Today review load.
+    let m2_init = m2_slot.clone();
+    let p1 = paths.clone();
+    run_in_core(&mut core, 20, move || {
+        let (_owner, m2) = create_root(M2Store::new);
+        m2.refresh_today_review(p1);
+        *m2_init.borrow_mut() = Some(m2);
+    });
+
+    let m2_poll = m2_slot.clone();
+    pump_until(&mut core, move |c| {
+        let ready = Rc::new(RefCell::new(false));
+        let r = ready.clone();
+        let m2 = m2_poll.borrow().unwrap();
+        run_in_core(c, 21, move || {
+            *r.borrow_mut() = !m2.today_review_loading.get_untracked()
+                && m2.today_review.get_untracked().is_some();
+        });
+        *ready.borrow()
+    });
+
+    // 2. Assert honest CoverageIncomplete/HasPendingItems (never AllQuietVerified) and resolve item.
+    let item_key_slot: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let m2_check = m2_slot.clone();
+    let key_out = item_key_slot.clone();
+    let p2 = paths.clone();
+    run_in_core(&mut core, 22, move || {
+        let m2 = m2_check.borrow().unwrap();
+        let queue = m2.today_review.get_untracked().unwrap();
+        assert!(!matches!(
+            queue.quiet_state,
+            TodayQuietState::AllQuietVerified { .. }
+        ));
+        let open_q = queue
+            .pending_items
+            .iter()
+            .find(|i| i.category == ReviewCategory::OpenResearchQuestion && i.ticker == "QHMS")
+            .expect("expected QHMS open research question in Today queue");
+        let key = open_q.item_key.clone();
+        *key_out.borrow_mut() = Some(key.clone());
+
+        m2.resolve_today_item(
+            p2,
+            key,
+            "QHMS".to_owned(),
+            ReviewResolution::WaitNextFiling {
+                reason: "Wait for Q2 10-Q renewal disclosure".to_owned(),
+            },
+            "Checked Q1 summary".to_owned(),
+            false,
+            false,
+        );
+    });
+
+    let target_key = item_key_slot.borrow().clone().unwrap();
+    let m2_poll2 = m2_slot.clone();
+    let key_poll = target_key.clone();
+    pump_until(&mut core, move |c| {
+        let ready = Rc::new(RefCell::new(false));
+        let r = ready.clone();
+        let m2 = m2_poll2.borrow().unwrap();
+        let k = key_poll.clone();
+        run_in_core(c, 23, move || {
+            *r.borrow_mut() = !m2.today_review_loading.get_untracked()
+                && m2.today_review.get_untracked().is_some_and(|q| {
+                    q.resolved_items.iter().any(|i| i.item_key == k)
+                        && !q.pending_items.iter().any(|i| i.item_key == k)
+                });
+        });
+        *ready.borrow()
+    });
+
+    // 3. Verify resolution durably persisted on disk and survives reload.
+    let ledger = today_review::load_today_review_ledger(&paths).unwrap();
+    assert!(ledger.resolutions.contains_key(&target_key));
+    assert_eq!(ledger.resolution_history.len(), 1);
+
+    // 4. Verify honest CoverageIncomplete when queue has no non-coverage pending items.
+    let reloaded = today_review::build_today_review_from_workspace(&paths, 0).unwrap();
+    assert!(matches!(
+        reloaded.quiet_state,
+        TodayQuietState::CoverageIncomplete { .. }
+    ));
+
+    let _ = fs::remove_dir_all(&paths.repo_root);
 }
