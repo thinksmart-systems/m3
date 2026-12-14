@@ -17,7 +17,7 @@ use m3_core::{
     industry,
     lake::{LakeDb, UniverseFilter, UniverseSortBy, UniverseSummary},
     lake_l1::{L1Summary, SignalKind, SignalStatus, SimilarSearchFilter},
-    lake_l2::{self, DEFAULT_STALE_RESEARCH_RUN_MS, ResearchRunStatus},
+    lake_l2::{self, DEFAULT_STALE_RESEARCH_RUN_MS},
     model::{Bucket, JournalAction, SyncStatusFile, parse_decimal_token},
     proactive::{self, BriefingPeriod, TriageVerdict},
     research::{self, DeepResearchRequest},
@@ -2955,30 +2955,28 @@ pub(crate) fn cmd_doctor_for_workspace_with_alan(
         let duckdb_exists = lake_db_path.exists();
         let (l0_companies, l1_signals, running_runs, stale_running_runs, lake_lock_note) =
             match LakeDb::open_read_only_if_exists(paths) {
-                Ok(Some(db)) => {
-                    let l0 = db
-                        .universe_summary()
-                        .map(|u| u.total_companies)
-                        .unwrap_or(0);
-                    let l1 = db.l1_summary().map(|s| s.total_signals).unwrap_or(0);
-                    let runs = db
-                        .list_research_runs(None, MAX_RESEARCH_STATUS_LIMIT)
-                        .unwrap_or_default();
-                    let running_all = runs
-                        .iter()
-                        .filter(|r| r.status == ResearchRunStatus::Running)
-                        .count();
-                    let stale = runs
-                        .iter()
-                        .filter(|r| {
-                            r.status == ResearchRunStatus::Running
-                                && now_ms.saturating_sub(r.started_at_ms)
-                                    >= DEFAULT_STALE_RESEARCH_RUN_MS
+                Ok(db_opt) => {
+                    let (l0, l1) = db_opt
+                        .as_ref()
+                        .map(|db| {
+                            (
+                                db.universe_summary()
+                                    .map(|u| u.total_companies)
+                                    .unwrap_or(0),
+                                db.l1_summary().map(|s| s.total_signals).unwrap_or(0),
+                            )
                         })
-                        .count();
+                        .unwrap_or((0, 0));
+                    let (running_all, stale) =
+                        m3_core::durable_research::count_running_and_stale_runs(
+                            paths,
+                            db_opt.as_ref(),
+                            MAX_RESEARCH_STATUS_LIMIT,
+                            now_ms,
+                            DEFAULT_STALE_RESEARCH_RUN_MS,
+                        );
                     (l0, l1, running_all, stale, None)
                 }
-                Ok(None) => (0, 0, 0, 0, None),
                 Err(err) => (0, 0, 0, 0, Some(format!("{err:#}"))),
             };
         let storage_report = storage::scan_workspace_storage(paths, updater_dir);
@@ -5481,7 +5479,7 @@ mod tests {
                 cost_usd: Decimal::ZERO,
                 started_at_ms: now.saturating_sub(DEFAULT_STALE_RESEARCH_RUN_MS + 60_000),
                 finished_at_ms: None,
-                status: ResearchRunStatus::Running,
+                status: lake_l2::ResearchRunStatus::Running,
                 error: None,
                 memo_path: None,
                 perspectives_json: "[]".into(),
@@ -5570,7 +5568,7 @@ mod tests {
                 cost_usd: Decimal::ZERO,
                 started_at_ms: fresh_now.saturating_sub(30_000),
                 finished_at_ms: None,
-                status: ResearchRunStatus::Running,
+                status: lake_l2::ResearchRunStatus::Running,
                 error: None,
                 memo_path: None,
                 perspectives_json: "[]".into(),

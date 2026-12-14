@@ -572,3 +572,64 @@ fn user_triaged_inbox_signals_including_too_hard_survive_duckdb_cleanup_and_rebu
 
     let _ = fs::remove_dir_all(&paths.repo_root);
 }
+
+#[test]
+fn alan_mount_and_briefing_context_survive_duckdb_cleanup_without_rebuilding_db() {
+    let paths = temp_paths("alan_context_survive");
+    let now = store::now_ms();
+
+    let db = LakeDb::open(&paths).unwrap();
+    db.upsert_signal_triage(&SignalTriageRecord {
+        signal_id: "sig-alan-1".to_owned(),
+        ticker: "COST".to_owned(),
+        verdict: TriageVerdict::Material,
+        headline: "Costco fee update".to_owned(),
+        rationale: "Positive moat check.".to_owned(),
+        matched_metrics: vec![],
+        suggested_metrics: vec![],
+        quotes: vec![],
+        fallback_no_metrics_warning: false,
+        model_used: "gpt-5.4".to_owned(),
+        tokens_used: 300,
+        cost_usd: Decimal::new(1, 2),
+        created_at_ms: now,
+    })
+    .unwrap();
+    db.upsert_circle_briefing(&CircleBriefing {
+        briefing_id: "brief-alan-1".to_owned(),
+        period: BriefingPeriod::Daily,
+        period_key: "2026-11-16".to_owned(),
+        generated_at_ms: now,
+        lang: UiLang::En,
+        is_quiet: false,
+        headline: "1 Watchdog Hit".to_owned(),
+        executive_summary: Some("COST fee update confirmed.".to_owned()),
+        summary_tokens_used: 150,
+        summary_cost_usd: Decimal::new(1, 2),
+        strike_radar: vec![],
+        filing_deltas: vec![],
+        watchdog_hits: vec![],
+    })
+    .unwrap();
+    drop(db);
+
+    // Clean DuckDB cache and DO NOT reopen it yet.
+    clean_storage_category(&paths, None, StorageCategory::DuckDbLakehouse).unwrap();
+    assert!(!paths.lake_db_path().exists());
+
+    let (briefing_payload, events_payload) = load_alan_mount_briefing_and_events(&paths, 25);
+    assert_eq!(briefing_payload["available"], true);
+    assert_eq!(briefing_payload["briefing"]["briefing_id"], "brief-alan-1");
+    assert_eq!(events_payload["available"], true);
+    assert_eq!(events_payload["triage_count"], 1);
+
+    let (ctx_briefing, _sig_count, triages_count) =
+        load_alan_briefing_context(&paths, "latest", 25);
+    assert_eq!(
+        ctx_briefing.map(|b| b.briefing_id),
+        Some("brief-alan-1".to_owned())
+    );
+    assert_eq!(triages_count, 1);
+
+    let _ = fs::remove_dir_all(&paths.repo_root);
+}
