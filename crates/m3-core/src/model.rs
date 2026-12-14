@@ -323,7 +323,7 @@ pub struct WatchlistFile {
     pub companies: Vec<CompanyEntry>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldProvenance {
     pub field: String,
     pub source_tag: String,
@@ -608,7 +608,7 @@ impl StrikeZoneStatus {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValuationSnapshot {
     pub basis_label: String,
     pub period_end: String,
@@ -747,6 +747,22 @@ pub struct HumanJudgment {
     pub falsification_metrics: Vec<String>,
     #[serde(default)]
     pub feynman_checked_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_snapshot_id: Option<String>,
+}
+
+impl HumanJudgment {
+    /// Returns a blank human judgment awaiting explicit owner review.
+    pub fn pending() -> Self {
+        Self {
+            pending_human_review: true,
+            my_stance: None,
+            weight_rationale: None,
+            falsification_metrics: Vec::new(),
+            feynman_checked_at: None,
+            evidence_snapshot_id: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -818,6 +834,8 @@ pub struct JournalEntry {
     pub benchmark_price: Option<Decimal>,
     pub rationale: String,
     pub falsification_trigger: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_snapshot_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

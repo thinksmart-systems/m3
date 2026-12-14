@@ -1118,6 +1118,7 @@ mod tests {
                 weight_rationale: None,
                 falsification_metrics: Vec::new(),
                 feynman_checked_at: checked_at.map(str::to_owned),
+                evidence_snapshot_id: None,
             },
         }
     }

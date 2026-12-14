@@ -1548,10 +1548,10 @@ mod tests {
                 weight_rationale: Some("核心能力圈保留".into()),
                 falsification_metrics: vec!["活跃设备增长转负".into()],
                 feynman_checked_at: Some("2026-11-18".into()),
+                evidence_snapshot_id: None,
             },
         };
         store::write_json_atomic(&paths.dossier_path("AAPL"), &dossier).unwrap();
-
         // Seed LakeDb with L0 universe_snapshot + L1 filings/events/doc_chunks for citations & peers.
         let db = LakeDb::open(&paths).unwrap();
         db.conn

@@ -232,13 +232,7 @@ pub fn apply_starter_pack(paths: &WorkspacePaths) -> Result<StarterPackReport> {
                 },
                 premortem: Vec::new(),
                 open_questions: Vec::new(),
-                human_judgment: HumanJudgment {
-                    pending_human_review: true,
-                    my_stance: None,
-                    weight_rationale: None,
-                    falsification_metrics: Vec::new(),
-                    feynman_checked_at: None,
-                },
+                human_judgment: HumanJudgment::pending(),
             };
             store::write_json_atomic(&dossier_path, &skeleton)?;
         }

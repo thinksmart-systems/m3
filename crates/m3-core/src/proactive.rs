@@ -2096,13 +2096,7 @@ mod tests {
             },
             premortem: vec!["ICANN removes .com price cap renewal".to_owned()],
             open_questions: vec![],
-            human_judgment: HumanJudgment {
-                pending_human_review: true,
-                my_stance: None,
-                weight_rationale: None,
-                falsification_metrics: vec![],
-                feynman_checked_at: None,
-            },
+            human_judgment: HumanJudgment::pending(),
         };
 
         let (prompt_fb, warn_fb) = compose_l15_triage_prompt(&sig, Some(&dossier), None);

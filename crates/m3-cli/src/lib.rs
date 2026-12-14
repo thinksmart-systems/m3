@@ -2,6 +2,7 @@
 
 mod backup_cmd;
 mod discovery_cmd;
+mod evidence_cmd;
 mod help;
 pub mod mcp;
 mod storage_cmd;
@@ -220,6 +221,7 @@ pub fn run(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value>
         "discovery" => discovery_cmd::cmd_discovery(paths, rest),
         "storage" => cmd_storage(paths, rest),
         "backup" => backup_cmd::cmd_backup(paths, rest),
+        "evidence" => evidence_cmd::cmd_evidence(paths, rest),
         "start" => cmd_start(paths),
         _ => anyhow::bail!("unknown command `{sub}`; run 'm3 --help' to see available commands"),
     }
@@ -4920,10 +4922,10 @@ mod tests {
                 weight_rationale: Some("Toll bridge".into()),
                 falsification_metrics: vec!["Operating margin < 35%".into()],
                 feynman_checked_at: Some("2026-11-20".into()),
+                evidence_snapshot_id: None,
             },
         };
         store::save_dossier(&paths, &initial_dossier).unwrap();
-
         let listed = run(&paths, &["falsification".into(), "mco".into()]).unwrap();
         assert_eq!(listed["ok"], true);
         assert_eq!(listed["data"]["ticker"], "MCO");
@@ -4932,7 +4934,6 @@ mod tests {
             listed["data"]["falsification_metrics"][0],
             "Operating margin < 35%"
         );
-
         let added = run(
             &paths,
             &[
@@ -4948,7 +4949,6 @@ mod tests {
             added["data"]["falsification_metrics"],
             json!(["Operating margin < 35%", "MIS revenue share < 45%"])
         );
-
         let removed = run(
             &paths,
             &[

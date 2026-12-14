@@ -1067,13 +1067,7 @@ impl Tool for M3UpdateDraftTool {
             let preserved_judgment = existing
                 .as_ref()
                 .map(|d| d.human_judgment.clone())
-                .unwrap_or(HumanJudgment {
-                    pending_human_review: true,
-                    my_stance: None,
-                    weight_rationale: None,
-                    falsification_metrics: Vec::new(),
-                    feynman_checked_at: None,
-                });
+                .unwrap_or_else(HumanJudgment::pending);
 
             let mut dossier = existing.unwrap_or_else(|| Dossier {
                 schema_version: 1,
@@ -3907,6 +3901,7 @@ mod tests {
                 weight_rationale: Some("核心能力圈保留".into()),
                 falsification_metrics: vec!["活跃设备增长转负".into()],
                 feynman_checked_at: Some("2026-11-18".into()),
+                evidence_snapshot_id: None,
             },
         };
         store::write_json_atomic(&paths.dossier_path("AAPL"), &dossier).unwrap();
@@ -5170,13 +5165,7 @@ mod tests {
             },
             premortem: Vec::new(),
             open_questions: Vec::new(),
-            human_judgment: HumanJudgment {
-                pending_human_review: true,
-                my_stance: None,
-                weight_rationale: None,
-                falsification_metrics: Vec::new(),
-                feynman_checked_at: None,
-            },
+            human_judgment: HumanJudgment::pending(),
         };
         store::write_json_atomic(&paths.dossier_path("MSFT"), &msft_dossier).unwrap();
 

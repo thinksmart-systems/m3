@@ -243,13 +243,7 @@ impl TreeSnapshot {
             let judgment = existing
                 .as_ref()
                 .map(|d| d.human_judgment.clone())
-                .unwrap_or(HumanJudgment {
-                    pending_human_review: true,
-                    my_stance: None,
-                    weight_rationale: None,
-                    falsification_metrics: Vec::new(),
-                    feynman_checked_at: None,
-                });
+                .unwrap_or_else(HumanJudgment::pending);
             if let Ok(bytes) = serde_json::to_vec_pretty(&judgment) {
                 files.insert(
                     format!("dossiers/{safe_ticker}/human_judgment.json"),
@@ -712,13 +706,7 @@ impl M3WorkbenchFs {
         let preserved_judgment = existing
             .as_ref()
             .map(|d| d.human_judgment.clone())
-            .unwrap_or(HumanJudgment {
-                pending_human_review: true,
-                my_stance: None,
-                weight_rationale: None,
-                falsification_metrics: Vec::new(),
-                feynman_checked_at: None,
-            });
+            .unwrap_or_else(HumanJudgment::pending);
 
         let mut dossier = existing.unwrap_or_else(|| Dossier {
             schema_version: 1,

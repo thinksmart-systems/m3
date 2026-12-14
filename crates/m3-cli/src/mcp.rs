@@ -2461,10 +2461,10 @@ mod tests {
                 weight_rationale: Some("Toll bridge remains intact".into()),
                 falsification_metrics: vec!["Operating margin < 35%".into()],
                 feynman_checked_at: Some("2026-11-01".into()),
+                evidence_snapshot_id: None,
             },
         };
         store::write_json_atomic(&paths.dossier_path("MCO"), &dossier).unwrap();
-
         save_budget_config(&paths, &BudgetConfig::default()).unwrap();
         save_themes(
             &paths,

@@ -586,13 +586,7 @@ impl DossierDraftUpdate {
         let preserved_human_judgment = existing
             .as_ref()
             .map(|d| d.human_judgment.clone())
-            .unwrap_or(HumanJudgment {
-                pending_human_review: true,
-                my_stance: None,
-                weight_rationale: None,
-                falsification_metrics: Vec::new(),
-                feynman_checked_at: None,
-            });
+            .unwrap_or_else(HumanJudgment::pending);
 
         let schema_version = existing.as_ref().map(|d| d.schema_version).unwrap_or(1);
 
@@ -669,6 +663,7 @@ impl HumanJudgmentConfirmation {
             weight_rationale,
             falsification_metrics,
             feynman_checked_at: Some(checked_at.clone()),
+            evidence_snapshot_id: None,
         };
         Self::confirm_by_human(judgment, checked_at)
     }
@@ -723,7 +718,14 @@ pub fn save_human_judgment(
     confirmation: &HumanJudgmentConfirmation,
 ) -> Result<Dossier> {
     let mut dossier = store::load_or_init_dossier(paths, ticker.as_str())?;
-    dossier.human_judgment = confirmation.judgment().clone();
+    let mut judgment = confirmation.judgment().clone();
+    if judgment.evidence_snapshot_id.is_none()
+        && let Some(snap) =
+            crate::evidence_snapshot::capture_evidence_snapshot_for_ticker(paths, ticker.as_str())?
+    {
+        judgment.evidence_snapshot_id = Some(snap.snapshot_id);
+    }
+    dossier.human_judgment = judgment;
     dossier.updated_at = store::civil_today_iso();
     store::save_dossier(paths, &dossier)?;
     Ok(dossier)
@@ -926,6 +928,7 @@ mod tests {
                 "Active installed base declines YoY".to_owned(),
             ],
             feynman_checked_at: Some("2026-12-11".to_owned()),
+            evidence_snapshot_id: None,
         };
         assert_eq!(after_human.human_judgment, expected_judgment);
         assert_eq!(after_human.three_sentence_business, "First AI summary");
