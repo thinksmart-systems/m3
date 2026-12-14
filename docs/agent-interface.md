@@ -92,6 +92,11 @@ m3 app screenshot /tmp/m3-window.png
 # 13. 启动 MCP stdio 服务器（默认 40 工具全能力；加 --read-only 限制为 24 个只读工具）
 m3 mcp
 m3 mcp --read-only --workspace /path/to/m3-workbench
+
+# 14. P3 确定性估价情形、愿付价与等候计划（纯 Decimal，版本不可变，零 LLM）
+m3 valuation show AAPL --price 180
+m3 valuation save AAPL --expected-version 0 --scenario conservative:6:15 --scenario base:7:18 --source "2025 10-K" --willing-price 90 --reason "等待安全边际"
+m3 valuation history AAPL
 ```
 
 #### `m3 universe` 子命令契约

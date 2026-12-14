@@ -48,6 +48,15 @@ const VALUE_FLAGS: &[&str] = &[
     "--target",
     "--exclude",
     "--offline",
+    "--expected-version",
+    "--scenario",
+    "--source",
+    "--maintenance-note",
+    "--willing-price",
+    "--alert-price",
+    "--price",
+    "--expires-at-ms",
+    "--judgment-version",
 ];
 
 /// Returns true when the CLI flag at `flag_idx` consumes the immediately following token as a value.
@@ -83,6 +92,7 @@ COMMANDS:
     sync              Sync SEC EDGAR XBRL financials and Yahoo daily prices
     report            Deterministic Charlie Calculator report for a ticker
     dossier           Load human-agent interrogation dossier for a ticker
+    valuation         Deterministic valuation scenarios, willing price, and waiting plans
     add               Add or update a company in your Circle watchlist
     journal           List or record paper decision journal entries
     industry          List or inspect Industry Research Studio profiles
@@ -643,6 +653,32 @@ USAGE:
 
 EXAMPLES:
   m3 start
+"
+        }
+        "valuation" => {
+            "m3 valuation — Deterministic valuation scenarios, willing price, and waiting plans (P3)
+
+USAGE:
+  m3 valuation show <TICKER> [--price <DECIMAL>]
+  m3 valuation history <TICKER>
+  m3 valuation save <TICKER> --expected-version <N> [OPTIONS]
+
+OPTIONS (save):
+  --expected-version <N>              Required optimistic lock version (0 for v1)
+  --scenario <LABEL>:<OE>:<MULT>      Repeatable Decimal scenario (empty OE/MULT => missing_input)
+  --source <TEXT>                     Assumptions source label (default: owner_input)
+  --maintenance-note <TEXT>           Optional maintenance CapEx note
+  --willing-price <DECIMAL>           Owner-supplied willing price (never auto-filled)
+  --alert-price <DECIMAL>             Optional price reminder (never creates an order)
+  --reason <TEXT>                     Waiting reason or note for deferring valuation
+  --expires-at-ms <U64>               Optional waiting plan expiration (epoch ms)
+  --judgment-version <U64>            Optional linked understanding judgment version
+  --needs-review                      Pause trigger until owner re-reviews changed premises
+
+EXAMPLES:
+  m3 valuation save QHMS --expected-version 0 --scenario conservative:3:15 --scenario base:4:18
+  m3 valuation show QHMS --price 39
+  m3 valuation history QHMS
 "
         }
         "discovery" => {
