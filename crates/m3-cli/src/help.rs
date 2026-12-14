@@ -458,11 +458,11 @@ SUBCOMMANDS:
 
 CATEGORIES:
   sec_bulk_archives   (alias: sec-bulk)           SEC bulk ZIP archives (keeps preserved/ snapshots & .sync.lock)
-  sec_filings_cache   (alias: sec-filings)        Cached raw 10-K / 10-Q / 8-K text files
+  sec_filings_cache   (alias: sec-filings)        Cached raw 10-K / 8-K / 10-Q text files
+  duck_db_lakehouse   (aliases: duckdb_lakehouse, duckdb)  m3.duckdb & Parquet cache (migrates legacy durable rows first)
   quotes_and_cache    (alias: quotes)             Raw quotes, computed reports, updater cache
-  all                                             Clean all safe rebuildable categories above
-  duck_db_lakehouse   (aliases: duckdb_lakehouse, duckdb)  DISABLED: shares m3.duckdb with research_runs/triage/briefings
-  personal_workbench                              PROTECTED: refused by cleanup (watchlist, dossiers, memos, journal)
+  all                                             Clean all 4 safe rebuildable categories above
+  personal_workbench                              PROTECTED: refused by cleanup (watchlist, dossiers, memos, journal, research_store)
 
 EXAMPLES:
   m3 storage status

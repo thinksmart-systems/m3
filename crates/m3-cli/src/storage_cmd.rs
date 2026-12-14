@@ -65,10 +65,11 @@ fn parse_storage_clean_targets(raw: &str) -> Result<Vec<StorageCategory>> {
         "all" => Ok(vec![
             StorageCategory::SecBulkArchives,
             StorageCategory::SecFilingsCache,
+            StorageCategory::DuckDbLakehouse,
             StorageCategory::QuotesAndCache,
         ]),
         _ => anyhow::bail!(
-            "unknown storage category `{raw}`; use sec_bulk_archives | sec_filings_cache | quotes_and_cache | all"
+            "unknown storage category `{raw}`; use sec_bulk_archives | sec_filings_cache | duckdb_lakehouse | quotes_and_cache | all"
         ),
     }
 }
@@ -222,8 +223,11 @@ mod tests {
         fs::write(&preserved_snap, vec![b'p'; 250]).unwrap();
         fs::write(paths.data_dir.join("raw/prices.json"), vec![b'q'; 400]).unwrap();
         let lake_db = paths.lake_db_path();
-        fs::create_dir_all(paths.lake_dir()).unwrap();
-        fs::write(&lake_db, vec![b'd'; 300]).unwrap();
+        {
+            let db = m3_core::lake::LakeDb::open(&paths).unwrap();
+            drop(db);
+        }
+        let db_len = fs::metadata(&lake_db).unwrap().len();
         let watchlist = paths.workbench_dir.join("watchlist.json");
         fs::write(&watchlist, br#"{"schema_version":1,"companies":[]}"#).unwrap();
         let wl_len = fs::metadata(&watchlist).unwrap().len();
@@ -231,20 +235,20 @@ mod tests {
         let status = cmd_storage_with_updater(&paths, &["status".into()], None).unwrap();
         assert_eq!(status["schema_version"], 1);
         assert_eq!(status["ok"], true);
-        assert_eq!(status["data"]["cleanable_bytes"].as_u64().unwrap(), 1900);
+        assert_eq!(
+            status["data"]["cleanable_bytes"].as_u64().unwrap(),
+            1900 + db_len
+        );
         assert_eq!(
             status["data"]["protected_bytes"].as_u64().unwrap(),
-            300 + 250 + wl_len
+            250 + wl_len
         );
 
         let audit = cmd_storage_with_updater(&paths, &["audit".into()], None).unwrap();
         assert_eq!(audit["ok"], true);
         assert_eq!(audit["data"]["preserved_sec_snapshot_files"], 1);
         assert_eq!(audit["data"]["preserved_sec_snapshot_bytes"], 250);
-        assert_eq!(
-            audit["data"]["blocked_categories"],
-            json!(["duck_db_lakehouse"])
-        );
+        assert_eq!(audit["data"]["blocked_categories"], json!([]));
 
         let dry_run = cmd_storage_with_updater(
             &paths,
@@ -254,7 +258,7 @@ mod tests {
         .unwrap();
         assert_eq!(dry_run["ok"], true);
         assert_eq!(dry_run["data"]["dry_run"], true);
-        assert_eq!(dry_run["data"]["would_free_bytes"], 1900);
+        assert_eq!(dry_run["data"]["would_free_bytes"], 1900 + db_len);
         assert!(paths.lake_raw_sec_dir().join("bulk.zip").exists());
 
         let via_run = run(&paths, &["storage".into(), "status".into()]).unwrap();
@@ -265,12 +269,6 @@ mod tests {
                 .unwrap_err();
         assert!(blocked_err.to_string().contains("protected"));
         assert!(watchlist.exists());
-
-        let blocked_db_err =
-            cmd_storage_with_updater(&paths, &["clean".into(), "duckdb_lakehouse".into()], None)
-                .unwrap_err();
-        assert!(blocked_db_err.to_string().contains("research_runs"));
-        assert!(lake_db.exists());
 
         let cleaned_sec =
             cmd_storage_with_updater(&paths, &["clean".into(), "sec_bulk_archives".into()], None)
@@ -283,10 +281,10 @@ mod tests {
         let cleaned_all =
             cmd_storage_with_updater(&paths, &["clean".into(), "all".into()], None).unwrap();
         assert_eq!(cleaned_all["ok"], true);
-        assert_eq!(cleaned_all["data"]["freed_bytes"], 400);
+        assert_eq!(cleaned_all["data"]["freed_bytes"], 400 + db_len);
         assert_eq!(cleaned_all["data"]["storage"]["cleanable_bytes"], 0);
         assert!(watchlist.exists());
-        assert!(lake_db.exists());
+        assert!(!lake_db.exists());
         assert!(preserved_snap.exists());
 
         let _ = fs::remove_dir_all(&dir);

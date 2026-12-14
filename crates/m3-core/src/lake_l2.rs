@@ -5,12 +5,11 @@ use std::fmt;
 use std::str::FromStr;
 
 use anyhow::{Context, Result};
-use chrono::{Datelike, NaiveDate, TimeZone, Utc};
-use duckdb::{OptionalExt, ToSql, params, params_from_iter};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::budget::{self, BudgetConfig, ThemesFile};
+use crate::durable_research;
 use crate::lake::{LakeDb, ReadSnapshotTx};
 use crate::model::serde_decimal;
 use crate::store::{self, WorkspacePaths};
@@ -138,6 +137,7 @@ impl LakeDb {
         Ok(())
     }
 
+    #[cfg(test)]
     fn l2_table_exists(&self, table_name: &str) -> Result<bool> {
         let count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
@@ -147,43 +147,9 @@ impl LakeDb {
         Ok(count > 0)
     }
 
-    /// Inserts a new `research_runs` audit row.
+    /// Inserts a new `research_runs` audit row into protected `workbench/research_store/`.
     pub fn insert_research_run(&self, row: &ResearchRunRow) -> Result<()> {
-        let input_i64 = i64::try_from(row.input_tokens).unwrap_or(i64::MAX);
-        let output_i64 = i64::try_from(row.output_tokens).unwrap_or(i64::MAX);
-        let started_i64 = i64::try_from(row.started_at_ms).unwrap_or(i64::MAX);
-        let finished_i64 = row
-            .finished_at_ms
-            .map(|v| i64::try_from(v).unwrap_or(i64::MAX));
-        let cost_str = row.cost_usd.normalize().to_string();
-
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO research_runs (
-                    run_id, ticker, trigger, focus, model, input_tokens, output_tokens,
-                    cost_usd, started_at_ms, finished_at_ms, status, error, memo_path,
-                    perspectives_json, citations_json
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![
-                    row.run_id,
-                    row.ticker.trim().to_ascii_uppercase(),
-                    row.trigger,
-                    row.focus,
-                    row.model,
-                    input_i64,
-                    output_i64,
-                    cost_str,
-                    started_i64,
-                    finished_i64,
-                    row.status.as_str(),
-                    row.error,
-                    row.memo_path,
-                    row.perspectives_json,
-                    row.citations_json,
-                ],
-            )
-            .with_context(|| format!("failed to insert research_run {}", row.run_id))?;
-        Ok(())
+        durable_research::insert_research_run(&self.paths, Some(&self.conn), row)
     }
 
     /// Updates a `research_runs` row with final execution metrics and outcome.
@@ -201,83 +167,32 @@ impl LakeDb {
         perspectives_json: &str,
         citations_json: &str,
     ) -> Result<bool> {
-        if !self.l2_table_exists("research_runs")? {
-            return Ok(false);
-        }
-        let input_i64 = i64::try_from(input_tokens).unwrap_or(i64::MAX);
-        let output_i64 = i64::try_from(output_tokens).unwrap_or(i64::MAX);
-        let finished_i64 = i64::try_from(finished_at_ms).unwrap_or(i64::MAX);
-        let cost_str = cost_usd.normalize().to_string();
-
-        let changed = self
-            .conn
-            .execute(
-                "UPDATE research_runs
-                 SET status = ?,
-                     input_tokens = ?,
-                     output_tokens = ?,
-                     cost_usd = ?,
-                     finished_at_ms = ?,
-                     error = ?,
-                     memo_path = ?,
-                     perspectives_json = ?,
-                     citations_json = ?
-                 WHERE run_id = ?",
-                params![
-                    status.as_str(),
-                    input_i64,
-                    output_i64,
-                    cost_str,
-                    finished_i64,
-                    error,
-                    memo_path,
-                    perspectives_json,
-                    citations_json,
-                    run_id,
-                ],
-            )
-            .with_context(|| format!("failed to finish research_run {run_id}"))?;
-        Ok(changed > 0)
+        durable_research::finish_research_run(
+            &self.paths,
+            Some(&self.conn),
+            run_id,
+            status,
+            input_tokens,
+            output_tokens,
+            cost_usd,
+            finished_at_ms,
+            error,
+            memo_path,
+            perspectives_json,
+            citations_json,
+        )
     }
 
     /// Marks stale `running` rows in `research_runs` (where
     /// `now_ms.saturating_sub(started_at_ms) >= stale_after_ms`) as `failed` with a clear
     /// interrupted note and `finished_at_ms = now_ms`.
     pub fn reclaim_stale_running_runs(&self, now_ms: u64, stale_after_ms: u64) -> Result<usize> {
-        if !self.l2_table_exists("research_runs")? {
-            return Ok(0);
-        }
-        if now_ms < stale_after_ms {
-            return Ok(0);
-        }
-        let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
-        let note = "Interrupted before completion (stale running run reclaimed).";
-        let updated = if stale_after_ms == 0 {
-            self.conn
-                .execute(
-                    "UPDATE research_runs
-                     SET status = 'failed',
-                         finished_at_ms = ?,
-                         error = COALESCE(NULLIF(TRIM(error), ''), ?)
-                     WHERE LOWER(status) = 'running'",
-                    params![now_i64, note],
-                )
-                .context("failed to reclaim stale running research_runs")?
-        } else {
-            let cutoff_ms = now_ms.saturating_sub(stale_after_ms);
-            let cutoff_i64 = i64::try_from(cutoff_ms).unwrap_or(i64::MAX);
-            self.conn
-                .execute(
-                    "UPDATE research_runs
-                     SET status = 'failed',
-                         finished_at_ms = ?,
-                         error = COALESCE(NULLIF(TRIM(error), ''), ?)
-                     WHERE LOWER(status) = 'running' AND started_at_ms <= ?",
-                    params![now_i64, note, cutoff_i64],
-                )
-                .context("failed to reclaim stale running research_runs")?
-        };
-        Ok(updated)
+        durable_research::reclaim_stale_running_runs(
+            &self.paths,
+            Some(&self.conn),
+            now_ms,
+            stale_after_ms,
+        )
     }
 
     /// Lists recent `research_runs` ordered newest first, optionally filtered by ticker.
@@ -286,140 +201,18 @@ impl LakeDb {
         ticker: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ResearchRunRow>> {
-        if limit == 0 || !self.l2_table_exists("research_runs")? {
-            return Ok(Vec::new());
-        }
-        let _tx = ReadSnapshotTx::begin(&self.conn)?;
-        let mut owned_params: Vec<Box<dyn ToSql>> = Vec::new();
-        let where_sql = if let Some(sym) = ticker.map(str::trim).filter(|s| !s.is_empty()) {
-            owned_params.push(Box::new(sym.to_ascii_uppercase()));
-            "WHERE UPPER(ticker) = ?"
-        } else {
-            ""
-        };
-        owned_params.push(Box::new(i64::try_from(limit).unwrap_or(i64::MAX)));
-
-        let sql = format!(
-            "SELECT run_id, ticker, trigger, focus, model, input_tokens, output_tokens,
-                    cost_usd, started_at_ms, finished_at_ms, status, error, memo_path,
-                    perspectives_json, citations_json
-             FROM research_runs
-             {where_sql}
-             ORDER BY started_at_ms DESC, run_id DESC
-             LIMIT ?"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let refs = owned_params.iter().map(|b| b.as_ref());
-        let rows = stmt.query_map(params_from_iter(refs), read_research_run_row)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .context("failed to list research_runs")
+        durable_research::list_research_runs(&self.paths, Some(&self.conn), ticker, limit)
     }
 
     /// Aggregates monthly UTC token/cost consumption and rolling 7-day auto-triggered run count.
     pub fn monthly_budget_usage(&self, as_of_ms: u64) -> Result<MonthlyBudgetUsage> {
-        let (month_utc, month_start_ms, next_month_start_ms) = utc_month_bounds_ms(as_of_ms);
-        let mut usage = MonthlyBudgetUsage {
-            month_utc,
-            total_runs: 0,
-            completed_runs: 0,
-            blocked_runs: 0,
-            failed_runs: 0,
-            total_input_tokens: 0,
-            total_output_tokens: 0,
-            total_cost_usd: Decimal::ZERO,
-            weekly_auto_runs: 0,
-        };
-
-        if !self.l2_table_exists("research_runs")? {
-            return Ok(usage);
-        }
-
-        let _tx = ReadSnapshotTx::begin(&self.conn)?;
-        let start_i64 = i64::try_from(month_start_ms).unwrap_or(i64::MAX);
-        let end_i64 = i64::try_from(next_month_start_ms).unwrap_or(i64::MAX);
-
-        let mut stmt = self.conn.prepare(
-            "SELECT status, input_tokens, output_tokens, cost_usd
-             FROM research_runs
-             WHERE started_at_ms >= ? AND started_at_ms < ?",
-        )?;
-        let rows = stmt.query_map(params![start_i64, end_i64], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?;
-
-        for item in rows {
-            let (raw_status, in_tok, out_tok, cost_str) = item?;
-            usage.total_runs += 1;
-            match ResearchRunStatus::from_str(&raw_status) {
-                Ok(ResearchRunStatus::Completed) => usage.completed_runs += 1,
-                Ok(ResearchRunStatus::BlockedBudget) => usage.blocked_runs += 1,
-                Ok(ResearchRunStatus::Failed) => usage.failed_runs += 1,
-                Ok(ResearchRunStatus::Running) | Err(_) => {}
-            }
-            usage.total_input_tokens = usage
-                .total_input_tokens
-                .saturating_add(u64::try_from(in_tok.max(0)).unwrap_or(0));
-            usage.total_output_tokens = usage
-                .total_output_tokens
-                .saturating_add(u64::try_from(out_tok.max(0)).unwrap_or(0));
-            if let Ok(cost) = Decimal::from_str(cost_str.trim()) {
-                usage.total_cost_usd += cost.max(Decimal::ZERO);
-            }
-        }
-        usage.total_cost_usd = usage.total_cost_usd.normalize();
-
-        let week_start_ms = as_of_ms.saturating_sub(7 * 86_400_000);
-        let week_start_i64 = i64::try_from(week_start_ms).unwrap_or(i64::MAX);
-        let as_of_i64 = i64::try_from(as_of_ms).unwrap_or(i64::MAX);
-        let auto_count: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*)
-                 FROM research_runs
-                 WHERE started_at_ms >= ?
-                   AND started_at_ms <= ?
-                   AND LOWER(trigger) = 'auto'
-                   AND LOWER(status) != 'blocked_budget'",
-                params![week_start_i64, as_of_i64],
-                |r| r.get(0),
-            )
-            .optional()?;
-        usage.weekly_auto_runs = usize::try_from(auto_count.unwrap_or(0).max(0)).unwrap_or(0);
-
-        Ok(usage)
+        durable_research::monthly_budget_usage(&self.paths, Some(&self.conn), as_of_ms)
     }
 
     /// Loads `workbench/budget.json` and computes current monthly usage & remaining headroom.
     pub fn budget_status_report(&self, paths: &WorkspacePaths) -> Result<BudgetStatusReport> {
-        let config = budget::load_budget_config(paths)?;
         let usage = self.monthly_budget_usage(store::now_ms())?;
-        let used_tokens = usage
-            .total_input_tokens
-            .saturating_add(usage.total_output_tokens);
-        let remaining_monthly_usd = (config.monthly_budget_usd - usage.total_cost_usd)
-            .max(Decimal::ZERO)
-            .normalize();
-        let remaining_monthly_tokens = config.monthly_token_limit.saturating_sub(used_tokens);
-        let auto_trigger_remaining_weekly = if config.auto_trigger_enabled {
-            config
-                .weekly_auto_quota
-                .saturating_sub(usage.weekly_auto_runs)
-        } else {
-            0
-        };
-
-        Ok(BudgetStatusReport {
-            config,
-            usage,
-            remaining_monthly_usd,
-            remaining_monthly_tokens,
-            auto_trigger_remaining_weekly,
-        })
+        build_budget_status_report(paths, usage)
     }
 
     /// Rebuilds and persists `workbench/themes.json` from the lakehouse while preserving `user_notes`.
@@ -429,43 +222,66 @@ impl LakeDb {
     }
 }
 
-/// Build a zero-usage [`BudgetStatusReport`] from `workbench/budget.json` when `m3.duckdb` does
-/// not yet exist.
-pub fn fallback_budget_status_report(paths: &WorkspacePaths) -> Result<BudgetStatusReport> {
+fn build_budget_status_report(
+    paths: &WorkspacePaths,
+    usage: MonthlyBudgetUsage,
+) -> Result<BudgetStatusReport> {
     let config = budget::load_budget_config(paths)?;
-    let month_utc = chrono::Utc::now().format("%Y-%m").to_string();
-    let remaining_monthly_usd = config.monthly_budget_usd.max(Decimal::ZERO).normalize();
-    let remaining_monthly_tokens = config.monthly_token_limit;
+    let used_tokens = usage
+        .total_input_tokens
+        .saturating_add(usage.total_output_tokens);
+    let remaining_monthly_usd = (config.monthly_budget_usd - usage.total_cost_usd)
+        .max(Decimal::ZERO)
+        .normalize();
+    let remaining_monthly_tokens = config.monthly_token_limit.saturating_sub(used_tokens);
     let auto_trigger_remaining_weekly = if config.auto_trigger_enabled {
-        config.weekly_auto_quota
+        config
+            .weekly_auto_quota
+            .saturating_sub(usage.weekly_auto_runs)
     } else {
         0
     };
+
     Ok(BudgetStatusReport {
         config,
-        usage: MonthlyBudgetUsage {
-            month_utc,
-            total_runs: 0,
-            completed_runs: 0,
-            blocked_runs: 0,
-            failed_runs: 0,
-            total_input_tokens: 0,
-            total_output_tokens: 0,
-            total_cost_usd: Decimal::ZERO,
-            weekly_auto_runs: 0,
-        },
+        usage,
         remaining_monthly_usd,
         remaining_monthly_tokens,
         auto_trigger_remaining_weekly,
     })
 }
 
-/// Load [`BudgetStatusReport`] from `m3.duckdb` if present, falling back to config-only defaults.
+/// Build a [`BudgetStatusReport`] from `workbench/budget.json` and protected durable research runs
+/// when `m3.duckdb` does not exist.
+pub fn fallback_budget_status_report(paths: &WorkspacePaths) -> Result<BudgetStatusReport> {
+    let usage = durable_research::monthly_budget_usage(paths, None, store::now_ms())?;
+    build_budget_status_report(paths, usage)
+}
+
+/// Load [`BudgetStatusReport`] from durable research storage (merging any unmigrated legacy
+/// `m3.duckdb` rows if present).
 pub fn load_budget_status_report(paths: &WorkspacePaths) -> Result<BudgetStatusReport> {
     match LakeDb::open_read_only_if_exists(paths)? {
         Some(db) => db.budget_status_report(paths),
         None => fallback_budget_status_report(paths),
     }
+}
+
+/// Reads legacy `research_runs` rows directly from a DuckDB connection for backfill migration.
+pub(crate) fn read_legacy_research_runs_from_conn(
+    conn: &duckdb::Connection,
+) -> Result<Vec<ResearchRunRow>> {
+    let _tx = ReadSnapshotTx::begin(conn)?;
+    let mut stmt = conn.prepare(
+        "SELECT run_id, ticker, trigger, focus, model, input_tokens, output_tokens,
+                cost_usd, started_at_ms, finished_at_ms, status, error, memo_path,
+                perspectives_json, citations_json
+         FROM research_runs
+         ORDER BY started_at_ms DESC, run_id DESC",
+    )?;
+    let rows = stmt.query_map([], read_research_run_row)?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .context("failed to read legacy research_runs from DuckDB")
 }
 
 fn read_research_run_row(row: &duckdb::Row<'_>) -> duckdb::Result<ResearchRunRow> {
@@ -507,35 +323,6 @@ fn read_research_run_row(row: &duckdb::Row<'_>) -> duckdb::Result<ResearchRunRow
         perspectives_json,
         citations_json,
     })
-}
-
-fn utc_month_bounds_ms(as_of_ms: u64) -> (String, u64, u64) {
-    let clamped = i64::try_from(as_of_ms).unwrap_or(i64::MAX);
-    let Some(dt) = Utc.timestamp_millis_opt(clamped).single() else {
-        return ("1970-01".to_owned(), 0, 2_678_400_000);
-    };
-    let year = dt.year();
-    let month = dt.month();
-    let month_utc = format!("{year:04}-{month:02}");
-
-    let start_date = NaiveDate::from_ymd_opt(year, month, 1);
-    let (next_year, next_month) = if month == 12 {
-        (year + 1, 1)
-    } else {
-        (year, month + 1)
-    };
-    let next_date = NaiveDate::from_ymd_opt(next_year, next_month, 1);
-
-    let start_ms = start_date
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .map(|ndt| Utc.from_utc_datetime(&ndt).timestamp_millis().max(0) as u64)
-        .unwrap_or(0);
-    let next_ms = next_date
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .map(|ndt| Utc.from_utc_datetime(&ndt).timestamp_millis().max(0) as u64)
-        .unwrap_or_else(|| start_ms.saturating_add(31 * 86_400_000));
-
-    (month_utc, start_ms, next_ms)
 }
 
 #[cfg(test)]

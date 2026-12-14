@@ -1326,34 +1326,13 @@ pub(crate) fn execute_research_status(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_uppercase);
-    let mut reclaimed_stale_runs: usize = 0;
-
-    // Opportunistically reclaim stale `running` rows when opening RW DuckDB safely;
-    // ignore harmless lock/RO conflicts gracefully if another process (e.g. desktop app) holds RW lock.
-    let (runs, budget) = if paths.lake_db_path().exists() {
-        match LakeDb::open(paths) {
-            Ok(db) => {
-                if let Ok(reclaimed) =
-                    db.reclaim_stale_running_runs(store::now_ms(), DEFAULT_STALE_RESEARCH_RUN_MS)
-                {
-                    reclaimed_stale_runs = reclaimed;
-                }
-                (
-                    db.list_research_runs(normalized_ticker.as_deref(), limit)?,
-                    db.budget_status_report(paths)?,
-                )
-            }
-            Err(_) => match LakeDb::open_read_only_if_exists(paths)? {
-                Some(db) => (
-                    db.list_research_runs(normalized_ticker.as_deref(), limit)?,
-                    db.budget_status_report(paths)?,
-                ),
-                None => (Vec::new(), lake_l2::fallback_budget_status_report(paths)?),
-            },
-        }
-    } else {
-        (Vec::new(), lake_l2::fallback_budget_status_report(paths)?)
-    };
+    let (runs, budget, reclaimed_stale_runs) =
+        m3_core::durable_research::load_research_status_for_workspace(
+            paths,
+            normalized_ticker.as_deref(),
+            limit,
+            DEFAULT_STALE_RESEARCH_RUN_MS,
+        )?;
 
     let memo_path = normalized_ticker.as_deref().and_then(|sym| {
         let p = research::memo_path_for(paths, sym);
@@ -1534,10 +1513,7 @@ pub(crate) fn execute_briefing_latest(
     paths: &WorkspacePaths,
     period: Option<BriefingPeriod>,
 ) -> Result<serde_json::Value> {
-    let briefing = match LakeDb::open_read_only_if_exists(paths)? {
-        Some(db) => db.latest_circle_briefing(period)?,
-        None => None,
-    };
+    let briefing = m3_core::durable_research::latest_circle_briefing_for_workspace(paths, period)?;
     Ok(json!({
         "schema_version": 1,
         "ok": true,
@@ -1553,10 +1529,8 @@ pub(crate) fn execute_briefing_list(
     period: Option<BriefingPeriod>,
     limit: usize,
 ) -> Result<serde_json::Value> {
-    let briefings = match LakeDb::open_read_only_if_exists(paths)? {
-        Some(db) => db.list_circle_briefings(period, limit)?,
-        None => Vec::new(),
-    };
+    let briefings =
+        m3_core::durable_research::list_circle_briefings_for_workspace(paths, period, limit)?;
     Ok(json!({
         "schema_version": 1,
         "ok": true,
@@ -1651,13 +1625,9 @@ pub(crate) fn execute_triage_list(
     limit: usize,
 ) -> Result<serde_json::Value> {
     let now_ms = store::now_ms();
-    let (triages, triages_today) = match LakeDb::open_read_only_if_exists(paths)? {
-        Some(db) => (
-            db.list_signal_triages(ticker, verdict, limit)?,
-            db.count_triages_today(now_ms)?,
-        ),
-        None => (Vec::new(), 0),
-    };
+    let (triages, triages_today) = m3_core::durable_research::list_triages_for_workspace(
+        paths, ticker, verdict, limit, now_ms,
+    )?;
     let budget_cfg = budget::load_budget_config(paths)?;
     Ok(json!({
         "schema_version": 1,

@@ -2130,8 +2130,8 @@ fn storage_category_meta(
             l.t("DuckDB 湖仓与索引", "DuckDB & Parquet"),
             EMERALD_FG,
             Some(l.t(
-                "当前 m3.duckdb 仍同时保存研究运行记录、分拣历史与简报用量；未与缓存分离前已禁用清理。",
-                "Cleanup is disabled because m3.duckdb currently stores research_runs, signal_triage, and circle_briefings alongside rebuildable L0/L1 indexes.",
+                "全市场 L0/L1 可重建索引；研究记录、分拣历史与简报用量已独立保存在受保护工作台，清理前自动迁移遗留数据。",
+                "Rebuildable L0/L1 DuckDB & Parquet index; research runs, triages, and briefings are stored in protected workbench/research_store/ and migrated before cleanup.",
             )),
         ),
         StorageCategory::QuotesAndCache => (

@@ -400,8 +400,7 @@ fn load_primary_startup_snapshot(
     let mut inbox_selected_details = None;
     let mut inbox_selected_business_chunks = Vec::new();
     let mut budget_report = None;
-    let mut briefings = Vec::new();
-    let mut signal_triages = Vec::new();
+    let (mut briefings, mut signal_triages) = (Vec::new(), Vec::new());
     let mut opened_db: Option<LakeDb> = None;
 
     match LakeDb::open_read_only_if_exists(paths) {
@@ -450,11 +449,9 @@ fn load_primary_startup_snapshot(
         }
     }
 
-    if budget_report.is_none()
-        && !lake_present
-        && let Ok(report) = lake_l2::load_budget_status_report(paths)
-    {
-        budget_report = Some(report);
+    if !lake_present {
+        budget_report = budget_report.or_else(|| lake_l2::load_budget_status_report(paths).ok());
+        (briefings, signal_triages) = m3_core::durable_research::load_proactive_snapshot(paths);
     }
 
     let snap = PrimaryStartupSnapshot {

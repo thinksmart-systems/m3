@@ -148,7 +148,7 @@ m3 mcp --read-only --workspace /path/to/m3-workbench
 #### `m3 industry`、`m3 storage`、`m3 mcp` 与 `m3 doctor` 子命令契约
 
 - `m3 industry list` / `m3 industry show <SLUG>`：列出或读取 `workbench/industries/` 中的行业研究档案（`IndustryProfile` JSON 与 `workbench/industries/<SLUG>.md` 行业 Primer 原文，保留 `## Human Notes`）。
-- `m3 storage status` / `m3 storage audit` / `m3 storage clean <CATEGORY|all> [--dry-run]`：扫描并审计本地 5 类存储占用与清理策略（`sec_bulk_archives`、`sec_filings_cache`、`quotes_and_cache` 为可安全重建缓存，清理 `sec_bulk_archives` 时保留 `preserved/` 原件快照；`duckdb_lakehouse` 因仍混存 `research_runs`/`signal_triage`/`circle_briefings` 暂禁清理；`personal_workbench` 永拒绝删除）。`all` 仅清理安全可重建项。
+- `m3 storage status` / `m3 storage audit` / `m3 storage clean <CATEGORY|all> [--dry-run]`：扫描并审计本地 5 类存储占用与清理策略（`sec_bulk_archives`、`sec_filings_cache`、`duckdb_lakehouse`、`quotes_and_cache` 为可安全重建缓存，清理 `sec_bulk_archives` 时保留 `preserved/` 原件快照，清理 `duckdb_lakehouse` 前自动迁移遗留的 `research_runs`/`signal_triage`/`circle_briefings` 到受保护的 `workbench/research_store/` 并在数据库损坏时拒绝删除；`personal_workbench` 永拒绝删除）。`all` 仅清理安全可重建项。
 - `m3 mcp [--workspace <PATH>] [--read-only]`：在 `stdin`/`stdout` 运行行分隔 JSON-RPC 2.0 MCP 服务。默认暴露全部 **40** 个工具（24 个只读 + 16 个受控动作/Alan/桌面控制工具，均标注准确 `readOnlyHint` 与 `destructiveHint: false`）；传入 `--read-only` 时仅向客户端暴露 24 个只读工具并拒绝一切非只读工具调用（返回 `-32602`）。详情见 [docs/mcp-server.md](mcp-server.md)。
 - `m3 doctor`：无需已初始化工作区即可执行，输出二进制版本/通道、配置文件、**`alan_connection` 健康检查**（`configured`、`default_profile`、`active_profile`、`profile_count`、`remediation`）、工作区计数、DuckDB 湖仓、**`stale_research_runs` 僵死任务检查**（`data.workspace.running_research_runs` 与 `stale_running_research_runs`）、存储占用与 `/Applications/M3.app` / `gh` / `alan` 可用性体检结果。
 

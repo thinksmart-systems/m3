@@ -1088,7 +1088,7 @@ pub async fn run_l15_circle_triage_with_llm(
             summary.skipped_outside_circle += 1;
             continue;
         }
-        if get_signal_triage(&lake.conn, &sig.signal_id)?.is_some() {
+        if lake.get_signal_triage(&sig.signal_id)?.is_some() {
             summary.skipped_already_triaged += 1;
             continue;
         }
@@ -1163,7 +1163,7 @@ pub async fn run_l15_circle_triage_with_llm(
 
         let now_ms = store::now_ms();
         let (monthly_tokens, monthly_usd) = combined_monthly_usage(lake, now_ms)?;
-        let triages_today = count_triages_since(&lake.conn, utc_day_start_ms(now_ms))?;
+        let triages_today = lake.count_triages_today(now_ms)?;
         let gate = budget::evaluate_proactive_triage_gate(
             &budget_cfg,
             monthly_tokens,
@@ -1213,7 +1213,7 @@ pub async fn run_l15_circle_triage_with_llm(
             cost_usd,
             store::now_ms(),
         );
-        upsert_signal_triage(&lake.conn, &record)?;
+        lake.upsert_signal_triage(&record)?;
         tally_record(&mut summary, &record);
     }
 
@@ -1367,7 +1367,8 @@ pub fn build_deterministic_briefing(
     });
 
     // Part 3: Alan L1.5 Watchdog Hits (`Material` and `FalsificationAlert` only; `Noise` excluded).
-    let mut watchdog_hits: Vec<WatchdogHitItem> = list_signal_triages(&lake.conn, None, None, 200)?
+    let mut watchdog_hits: Vec<WatchdogHitItem> = lake
+        .list_signal_triages(None, None, 200)?
         .into_iter()
         .filter(|rec| {
             rec.created_at_ms >= window_start_ms
@@ -1505,8 +1506,7 @@ pub async fn generate_and_save_briefing_with_llm(
             let now_ms = briefing.generated_at_ms;
             let budget_cfg = budget::load_budget_config(paths)?;
             let (monthly_tokens, monthly_usd) = combined_monthly_usage(lake, now_ms)?;
-            let summaries_today =
-                count_briefing_summaries_since(&lake.conn, utc_day_start_ms(now_ms))?;
+            let summaries_today = lake.count_briefing_summaries_today(now_ms)?;
             let gate = budget::evaluate_briefing_summary_gate(
                 &budget_cfg,
                 monthly_tokens,
@@ -1543,7 +1543,7 @@ pub async fn generate_and_save_briefing_with_llm(
         }
     }
 
-    upsert_circle_briefing(&lake.conn, &briefing)?;
+    lake.upsert_circle_briefing(&briefing)?;
     Ok(briefing)
 }
 
@@ -1743,7 +1743,7 @@ fn load_watchlist_bucket_map(paths: &WorkspacePaths) -> Result<HashMap<String, B
 fn combined_monthly_usage(lake: &LakeDb, now_ms: u64) -> Result<(u64, Decimal)> {
     let research = lake.monthly_budget_usage(now_ms)?;
     let (proactive_tokens, proactive_usd) =
-        monthly_proactive_usage(&lake.conn, utc_month_start_ms(now_ms))?;
+        lake.monthly_proactive_usage(utc_month_start_ms(now_ms))?;
     let total_tokens = research
         .total_input_tokens
         .saturating_add(research.total_output_tokens)
@@ -2343,10 +2343,7 @@ mod tests {
         assert_eq!(active_briefing.watchdog_hits.len(), 1);
         assert!(active_briefing.executive_summary.is_some());
         assert!(active_briefing.summary_tokens_used > 0);
-        assert_eq!(
-            count_briefing_summaries_since(&lake.conn, utc_day_start_ms(now)).unwrap(),
-            1
-        );
+        assert_eq!(lake.count_briefing_summaries_today(now).unwrap(), 1);
 
         // Second run same day hits daily_briefing_summary_quota = 1 and uses 0 extra LLM tokens.
         let quota_limited = generate_and_save_briefing_with_llm(
