@@ -491,3 +491,84 @@ fn concurrent_finish_research_runs_preserve_all_updates_without_lost_writes() {
 
     let _ = fs::remove_dir_all(&paths.repo_root);
 }
+
+#[test]
+fn user_triaged_inbox_signals_including_too_hard_survive_duckdb_cleanup_and_rebuild() {
+    use crate::lake_l1::{SignalInboxRow, SignalKind, SignalStatus};
+
+    let paths = temp_paths("inbox_triage_survive");
+    let now = store::now_ms();
+
+    let mk_sig = |id: &str, ticker: &str, title: &str| SignalInboxRow {
+        signal_id: id.to_owned(),
+        kind: SignalKind::RedFlag,
+        score: 80.0,
+        primary_ticker: ticker.to_owned(),
+        tickers: vec![ticker.to_owned()],
+        title: title.to_owned(),
+        summary: format!("Summary for {ticker}"),
+        evidence: vec![],
+        status: SignalStatus::Unread,
+        event_id: None,
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+
+    let sig_too_hard = mk_sig("sig-th-1", "NVDA", "Complex supply chain risk");
+    let sig_watch = mk_sig("sig-watch-1", "COST", "Warehouse expansion");
+    let sig_legacy_th = mk_sig("sig-legacy-th", "META", "Legacy too-hard rejection");
+
+    let db = LakeDb::open(&paths).unwrap();
+    db.upsert_signals(&[
+        sig_too_hard.clone(),
+        sig_watch.clone(),
+        sig_legacy_th.clone(),
+    ])
+    .unwrap();
+    assert!(
+        db.triage_signal("sig-th-1", SignalStatus::TooHard, now + 100)
+            .unwrap()
+    );
+    assert!(
+        db.triage_signal("sig-watch-1", SignalStatus::Watch, now + 200)
+            .unwrap()
+    );
+    // Simulate a pre-P0-02 legacy triaged row written only to DuckDB without inbox_triage.json.
+    db.conn
+        .execute(
+            "UPDATE signal_inbox SET status = 'too_hard', updated_at_ms = ? WHERE signal_id = 'sig-legacy-th'",
+            duckdb::params![now + 300],
+        )
+        .unwrap();
+    drop(db);
+
+    clean_storage_category(&paths, None, StorageCategory::DuckDbLakehouse).unwrap();
+    assert!(!paths.lake_db_path().exists());
+    assert!(inbox_triage_path(&paths).exists());
+
+    // Reopen fresh LakeDb: all 3 user-triaged inbox signals (including legacy TooHard) are restored.
+    let rebuilt = LakeDb::open(&paths).unwrap();
+    let too_hard = rebuilt
+        .list_inbox_signals(Some(SignalStatus::TooHard), None, 20)
+        .unwrap();
+    assert_eq!(too_hard.len(), 2);
+    assert!(too_hard.iter().any(|s| s.signal_id == "sig-th-1"));
+    assert!(too_hard.iter().any(|s| s.signal_id == "sig-legacy-th"));
+
+    let watched = rebuilt
+        .list_inbox_signals(Some(SignalStatus::Watch), None, 20)
+        .unwrap();
+    assert_eq!(watched.len(), 1);
+    assert_eq!(watched[0].signal_id, "sig-watch-1");
+
+    // Re-upserting the same signals with Unread defaults preserves all user triage decisions.
+    rebuilt
+        .upsert_signals(&[sig_too_hard, sig_watch, sig_legacy_th])
+        .unwrap();
+    let too_hard_after = rebuilt
+        .list_inbox_signals(Some(SignalStatus::TooHard), None, 20)
+        .unwrap();
+    assert_eq!(too_hard_after.len(), 2);
+
+    let _ = fs::remove_dir_all(&paths.repo_root);
+}

@@ -808,14 +808,13 @@ impl LakeDb {
         status: SignalStatus,
         updated_at_ms: u64,
     ) -> Result<bool> {
-        if !self.table_exists("signal_inbox")? {
-            return Ok(false);
-        }
-        let changed = self.conn.execute(
-            "UPDATE signal_inbox SET status = ?, updated_at_ms = ? WHERE signal_id = ?",
-            params![status.as_str(), updated_at_ms, signal_id],
-        )?;
-        Ok(changed > 0)
+        crate::durable_research::triage_inbox_signal(
+            &self.paths,
+            &self.conn,
+            signal_id,
+            status,
+            updated_at_ms,
+        )
     }
 
     /// Removes stale `unread` Strike/Discovery rows no longer emitted by the current rules and
@@ -1581,7 +1580,7 @@ fn load_existing_signal_states(
     Ok(out)
 }
 
-fn read_signal_inbox_row(row: &duckdb::Row<'_>) -> duckdb::Result<SignalInboxRow> {
+pub(crate) fn read_signal_inbox_row(row: &duckdb::Row<'_>) -> duckdb::Result<SignalInboxRow> {
     let signal_id: String = row.get(0)?;
     let kind_raw: String = row.get(1)?;
     let score: f64 = row.get(2)?;

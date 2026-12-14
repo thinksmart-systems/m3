@@ -12,11 +12,12 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use chrono::{Datelike, NaiveDate, TimeZone, Utc};
-use duckdb::Connection;
+use duckdb::{Connection, OptionalExt, params};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::lake::LakeDb;
+use crate::lake_l1::{SignalInboxRow, SignalStatus, read_signal_inbox_row};
 use crate::lake_l2::{MonthlyBudgetUsage, ResearchRunRow, ResearchRunStatus};
 use crate::proactive::{self, BriefingPeriod, CircleBriefing, SignalTriageRecord, TriageVerdict};
 use crate::store::{self, WorkspacePaths};
@@ -83,17 +84,27 @@ struct BriefingSummaryUsageFile {
     entries: BTreeMap<String, BriefingSummaryUsageEntry>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InboxTriageFile {
+    schema_version: u32,
+    signals: BTreeMap<String, SignalInboxRow>,
+}
+
 /// Counts of legacy rows backfilled from `m3.duckdb` into `workbench/research_store/`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MigrationSummary {
     pub research_runs_migrated: usize,
     pub signal_triages_migrated: usize,
     pub circle_briefings_migrated: usize,
+    pub inbox_triages_migrated: usize,
 }
 
 impl MigrationSummary {
     pub fn total_migrated(&self) -> usize {
-        self.research_runs_migrated + self.signal_triages_migrated + self.circle_briefings_migrated
+        self.research_runs_migrated
+            + self.signal_triages_migrated
+            + self.circle_briefings_migrated
+            + self.inbox_triages_migrated
     }
 }
 
@@ -120,6 +131,11 @@ pub fn circle_briefings_path(paths: &WorkspacePaths) -> PathBuf {
 /// Durable append-only JSON path for briefing summary usage ledger.
 pub fn briefing_usage_path(paths: &WorkspacePaths) -> PathBuf {
     research_store_dir(paths).join("briefing_usage.json")
+}
+
+/// Durable JSON path for user-triaged `signal_inbox` decisions (`too_hard`, `watch`, `archived`, etc.).
+pub fn inbox_triage_path(paths: &WorkspacePaths) -> PathBuf {
+    research_store_dir(paths).join("inbox_triage.json")
 }
 
 fn normalize_usd_cost(value: Decimal) -> Decimal {
@@ -211,6 +227,159 @@ fn save_briefing_usage_map(
     store::write_json_atomic(&briefing_usage_path(paths), &file)
 }
 
+fn load_inbox_triage_map(paths: &WorkspacePaths) -> Result<BTreeMap<String, SignalInboxRow>> {
+    let path = inbox_triage_path(paths);
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let file: InboxTriageFile = store::read_json(&path)?;
+    Ok(file.signals)
+}
+
+fn save_inbox_triage_map(
+    paths: &WorkspacePaths,
+    signals: &BTreeMap<String, SignalInboxRow>,
+) -> Result<()> {
+    let file = InboxTriageFile {
+        schema_version: DURABLE_RESEARCH_SCHEMA_VERSION,
+        signals: signals.clone(),
+    };
+    store::write_json_atomic(&inbox_triage_path(paths), &file)
+}
+
+fn table_exists_in_conn(conn: &Connection, table_name: &str) -> Result<bool> {
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
+        [table_name],
+        |r| r.get(0),
+    )?;
+    Ok(exists > 0)
+}
+
+fn read_triaged_inbox_rows_from_conn(conn: &Connection) -> Result<Vec<SignalInboxRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT signal_id, kind, score, primary_ticker, tickers_json,
+                title, summary, evidence_json, status, event_id,
+                created_at_ms, updated_at_ms
+         FROM signal_inbox
+         WHERE LOWER(status) != 'unread'
+         ORDER BY updated_at_ms DESC, signal_id ASC",
+    )?;
+    let rows = stmt.query_map([], read_signal_inbox_row)?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .context("failed to read user-triaged signal_inbox rows from DuckDB")
+}
+
+/// Updates a `signal_inbox` row status in DuckDB and mirrors non-`unread` decisions
+/// (`too_hard`, `watch`, `researching`, `archived`) into protected `workbench/research_store/inbox_triage.json`.
+pub fn triage_inbox_signal(
+    paths: &WorkspacePaths,
+    conn: &Connection,
+    signal_id: &str,
+    status: SignalStatus,
+    updated_at_ms: u64,
+) -> Result<bool> {
+    if !table_exists_in_conn(conn, "signal_inbox")? {
+        return Ok(false);
+    }
+    let changed = conn.execute(
+        "UPDATE signal_inbox SET status = ?, updated_at_ms = ? WHERE signal_id = ?",
+        params![status.as_str(), updated_at_ms, signal_id],
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    let row_opt: Option<SignalInboxRow> = conn
+        .query_row(
+            "SELECT signal_id, kind, score, primary_ticker, tickers_json,
+                    title, summary, evidence_json, status, event_id,
+                    created_at_ms, updated_at_ms
+             FROM signal_inbox
+             WHERE signal_id = ?
+             LIMIT 1",
+            [signal_id],
+            read_signal_inbox_row,
+        )
+        .optional()
+        .context("failed to read triaged signal_inbox row for durable sync")?;
+    if let Some(row) = row_opt {
+        with_store_write_lock(paths, || {
+            let mut map = load_inbox_triage_map(paths)?;
+            if row.status == SignalStatus::Unread {
+                if map.remove(signal_id).is_some() {
+                    save_inbox_triage_map(paths, &map)?;
+                }
+            } else {
+                map.insert(row.signal_id.clone(), row);
+                save_inbox_triage_map(paths, &map)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(true)
+}
+
+/// Restores durable user-triaged `signal_inbox` rows (`too_hard`, `watch`, `archived`, etc.)
+/// into a freshly reopened/rebuilt DuckDB `signal_inbox` table.
+pub fn restore_triaged_inbox_signals(paths: &WorkspacePaths, conn: &Connection) -> Result<usize> {
+    if !table_exists_in_conn(conn, "signal_inbox")? {
+        return Ok(0);
+    }
+    let map = load_inbox_triage_map(paths)?;
+    if map.is_empty() {
+        return Ok(0);
+    }
+    let mut restored = 0usize;
+    let mut stmt = conn.prepare(
+        "INSERT OR REPLACE INTO signal_inbox (
+            signal_id, kind, score, primary_ticker, tickers_json,
+            title, summary, evidence_json, status, event_id,
+            created_at_ms, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )?;
+    for row in map.values() {
+        let existing_status: Option<String> = conn
+            .query_row(
+                "SELECT status FROM signal_inbox WHERE signal_id = ? LIMIT 1",
+                [&row.signal_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing_status
+            .as_deref()
+            .is_some_and(|s| !s.eq_ignore_ascii_case("unread"))
+        {
+            continue;
+        }
+        let tickers_json = serde_json::to_string(&row.tickers)?;
+        let evidence_json = serde_json::to_string(&row.evidence)?;
+        stmt.execute(params![
+            row.signal_id,
+            row.kind.as_str(),
+            row.score,
+            row.primary_ticker,
+            tickers_json,
+            row.title,
+            row.summary,
+            evidence_json,
+            row.status.as_str(),
+            row.event_id,
+            row.created_at_ms,
+            row.updated_at_ms,
+        ])?;
+        restored += 1;
+    }
+    Ok(restored)
+}
+
+/// Called on `LakeDb::open`: migrates any legacy DuckDB rows into `workbench/research_store/`
+/// and restores durable user-triaged `signal_inbox` rows into the reopened DuckDB table.
+pub fn sync_on_lake_open(paths: &WorkspacePaths, conn: &Connection) -> Result<()> {
+    migrate_from_conn(paths, conn)?;
+    restore_triaged_inbox_signals(paths, conn)?;
+    Ok(())
+}
+
 fn usage_entry_from_briefing(b: &CircleBriefing) -> Option<BriefingSummaryUsageEntry> {
     let has_summary = b
         .executive_summary
@@ -252,7 +421,8 @@ pub fn migrate_from_conn(paths: &WorkspacePaths, conn: &Connection) -> Result<Mi
     // Fast-path check before acquiring the write lock when all legacy tables are absent or empty.
     let has_legacy = table_row_count(conn, "research_runs")? > 0
         || table_row_count(conn, "signal_triage")? > 0
-        || table_row_count(conn, "circle_briefings")? > 0;
+        || table_row_count(conn, "circle_briefings")? > 0
+        || table_row_count(conn, "signal_inbox")? > 0;
     if !has_legacy {
         return Ok(MigrationSummary::default());
     }
@@ -320,6 +490,22 @@ fn migrate_from_conn_unlocked(
             }
             if usage_added > 0 {
                 save_briefing_usage_map(paths, &usage_map)?;
+            }
+        }
+    }
+
+    if table_row_count(conn, "signal_inbox")? > 0 {
+        let legacy = read_triaged_inbox_rows_from_conn(conn)?;
+        if !legacy.is_empty() {
+            let mut map = load_inbox_triage_map(paths)?;
+            for row in legacy {
+                if !map.contains_key(&row.signal_id) {
+                    map.insert(row.signal_id.clone(), row);
+                    summary.inbox_triages_migrated += 1;
+                }
+            }
+            if summary.inbox_triages_migrated > 0 {
+                save_inbox_triage_map(paths, &map)?;
             }
         }
     }

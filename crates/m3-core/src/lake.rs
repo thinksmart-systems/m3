@@ -716,7 +716,7 @@ impl LakeDb {
             paths: paths.clone(),
         };
         db.ensure_schema(paths)?;
-        crate::durable_research::migrate_from_conn(paths, &db.conn)?;
+        crate::durable_research::sync_on_lake_open(paths, &db.conn)?;
         Ok(db)
     }
 
