@@ -208,12 +208,31 @@ fn compute_content_sha256(snapshot: &EvidenceSnapshot) -> Result<String> {
     Ok(sha256_hex(&bytes))
 }
 
+fn check_no_symlink_components(base: &Path, rel: &Path) -> Result<fs::Metadata> {
+    let mut cursor = base.to_path_buf();
+    for component in rel.components() {
+        cursor.push(component);
+        let meta = fs::symlink_metadata(&cursor)
+            .with_context(|| format!("missing or unreadable path {}", cursor.display()))?;
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "refusing to follow symlink at {}",
+            cursor.display()
+        );
+    }
+    fs::symlink_metadata(&cursor)
+        .with_context(|| format!("missing or unreadable path {}", cursor.display()))
+}
+
 fn ensure_preserved_sec_ref(
     paths: &WorkspacePaths,
     cik: Option<&str>,
     expected_sha: Option<&str>,
 ) -> Result<Option<PreservedSecRef>> {
-    let Some(cik_raw) = cik.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(cik_raw) = cik
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    else {
         return Ok(None);
     };
     let preserved_dir = paths.lake_preserved_raw_sec_dir();
@@ -221,17 +240,26 @@ fn ensure_preserved_sec_ref(
         .map(str::trim)
         .filter(|s| s.len() >= 12 && s.bytes().all(|b| b.is_ascii_hexdigit()))
     {
-        let file_name = format!("CIK{cik_raw}-{}.json", &sha[..12]);
+        let sha_lower = sha.to_ascii_lowercase();
+        let file_name = format!("CIK{cik_raw}-{}.json", &sha_lower[..12]);
         let preserved_path = preserved_dir.join(&file_name);
-        if let Ok(meta) = fs::symlink_metadata(&preserved_path)
-            && !meta.file_type().is_symlink()
-            && meta.is_file()
-        {
+        if let Ok(meta) = fs::symlink_metadata(&preserved_path) {
+            ensure!(
+                !meta.file_type().is_symlink() && meta.is_file(),
+                "existing preserved SEC path {} must be a regular file",
+                preserved_path.display()
+            );
             let bytes = fs::read(&preserved_path)
                 .with_context(|| format!("read preserved SEC file {}", preserved_path.display()))?;
+            let actual_sha = sha256_hex(&bytes);
+            ensure!(
+                actual_sha == sha_lower,
+                "existing preserved SEC file {} failed SHA-256 verification: expected {sha_lower}, actual {actual_sha}",
+                preserved_path.display()
+            );
             return Ok(Some(PreservedSecRef {
                 relative_path: format!("{PRESERVED_SEC_PREFIX}/{file_name}"),
-                sha256: sha256_hex(&bytes),
+                sha256: actual_sha,
                 byte_len: bytes.len() as u64,
             }));
         }
@@ -246,7 +274,7 @@ fn ensure_preserved_sec_ref(
             let bytes = fs::read(&raw_cache_path)
                 .with_context(|| format!("read raw SEC cache {}", raw_cache_path.display()))?;
             let actual_sha = sha256_hex(&bytes);
-            if actual_sha.eq_ignore_ascii_case(sha) {
+            if actual_sha == sha_lower {
                 write_atomic(&preserved_path, &bytes)?;
                 return Ok(Some(PreservedSecRef {
                     relative_path: format!("{PRESERVED_SEC_PREFIX}/{file_name}"),
@@ -382,10 +410,13 @@ pub fn load_evidence_snapshot(
     snapshot_id: &str,
 ) -> Result<EvidenceSnapshot> {
     let path = evidence_snapshot_path(paths, snapshot_id)?;
-    let meta = fs::symlink_metadata(&path)
-        .with_context(|| format!("evidence snapshot `{snapshot_id}` not found"))?;
+    let rel = PathBuf::from("workbench")
+        .join(EVIDENCE_SNAPSHOTS_SUBDIR)
+        .join(format!("{}.json", snapshot_id.trim()));
+    let meta = check_no_symlink_components(&paths.repo_root, &rel)
+        .with_context(|| format!("evidence snapshot `{snapshot_id}` not found or invalid"))?;
     ensure!(
-        !meta.file_type().is_symlink() && meta.is_file(),
+        meta.is_file(),
         "evidence snapshot {} must be a regular file",
         path.display()
     );
@@ -422,14 +453,14 @@ pub fn verify_evidence_snapshot(
     if let Some(ref preserved) = snapshot.raw_sec_preserved_ref {
         let clean_rel = validate_preserved_rel_path(&preserved.relative_path)?;
         let full_path = paths.repo_root.join(&clean_rel);
-        let meta = fs::symlink_metadata(&full_path).with_context(|| {
+        let meta = check_no_symlink_components(&paths.repo_root, &clean_rel).with_context(|| {
             format!(
-                "missing preserved SEC provenance file `{}` referenced by `{snapshot_id}`",
+                "missing or invalid preserved SEC provenance file `{}` referenced by `{snapshot_id}`",
                 preserved.relative_path
             )
         })?;
         ensure!(
-            !meta.file_type().is_symlink() && meta.is_file(),
+            meta.is_file(),
             "preserved SEC provenance path {} must be a regular file",
             full_path.display()
         );
@@ -812,6 +843,25 @@ mod tests {
             .err()
             .context("tampered snapshot must fail verification")?;
         assert!(err.to_string().contains("SHA-256 mismatch"));
+
+        // Corrupt existing preserved SEC file must be rejected instead of silently blessed.
+        let preserved_sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let bad_preserved_path = paths
+            .lake_preserved_raw_sec_dir()
+            .join(format!("CIK0000909832-{}.json", &preserved_sha[..12]));
+        write_atomic(&bad_preserved_path, b"corrupted sec payload")?;
+        let report_with_corrupt_preserved = sample_report(
+            "COST",
+            "0000909832",
+            preserved_sha,
+            "2025-08-31",
+            254_000_000_000,
+            900,
+        );
+        let preserved_err = capture_evidence_snapshot(&paths, &report_with_corrupt_preserved)
+            .err()
+            .context("corrupt existing preserved SEC file must be rejected")?;
+        assert!(preserved_err.to_string().contains("SHA-256 verification"));
 
         let _ = fs::remove_dir_all(&paths.repo_root);
         Ok(())
