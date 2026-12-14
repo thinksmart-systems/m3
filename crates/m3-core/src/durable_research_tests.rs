@@ -546,6 +546,15 @@ fn user_triaged_inbox_signals_including_too_hard_survive_duckdb_cleanup_and_rebu
     assert!(!paths.lake_db_path().exists());
     assert!(inbox_triage_path(&paths).exists());
 
+    // Even BEFORE reopening DuckDB, standalone filtered inbox reader retains all user decisions.
+    let (pre_summary, pre_too_hard) =
+        list_triaged_inbox_filtered(&paths, Some(SignalStatus::TooHard), None, 20);
+    assert_eq!(pre_summary.total_signals, 3);
+    assert_eq!(pre_too_hard.len(), 2);
+    let (_, pre_watch) = list_triaged_inbox_filtered(&paths, Some(SignalStatus::Watch), None, 20);
+    assert_eq!(pre_watch.len(), 1);
+    assert_eq!(pre_watch[0].signal_id, "sig-watch-1");
+
     // Reopen fresh LakeDb: all 3 user-triaged inbox signals (including legacy TooHard) are restored.
     let rebuilt = LakeDb::open(&paths).unwrap();
     let too_hard = rebuilt

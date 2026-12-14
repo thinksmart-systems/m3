@@ -16,7 +16,7 @@ use m3_core::{
     events::{self, EventCatchupOptions},
     industry,
     lake::{LakeDb, UniverseFilter, UniverseSortBy, UniverseSummary},
-    lake_l1::{L1Summary, SignalKind, SignalStatus, SimilarSearchFilter},
+    lake_l1::{SignalKind, SignalStatus, SimilarSearchFilter},
     lake_l2::{self, DEFAULT_STALE_RESEARCH_RUN_MS},
     model::{Bucket, JournalAction, SyncStatusFile, parse_decimal_token},
     proactive::{self, BriefingPeriod, TriageVerdict},
@@ -1064,7 +1064,7 @@ pub(crate) fn execute_inbox_list(
             db.l1_summary()?,
             db.list_inbox_signals(status, kind, limit)?,
         ),
-        None => (L1Summary::default(), Vec::new()),
+        None => m3_core::durable_research::list_triaged_inbox_filtered(paths, status, kind, limit),
     };
 
     Ok(json!({

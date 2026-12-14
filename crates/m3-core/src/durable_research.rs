@@ -17,7 +17,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::lake::LakeDb;
-use crate::lake_l1::{SignalInboxRow, SignalStatus, read_signal_inbox_row};
+use crate::lake_l1::{L1Summary, SignalInboxRow, SignalKind, SignalStatus, read_signal_inbox_row};
 use crate::lake_l2::{MonthlyBudgetUsage, ResearchRunRow, ResearchRunStatus};
 use crate::proactive::{self, BriefingPeriod, CircleBriefing, SignalTriageRecord, TriageVerdict};
 use crate::store::{self, WorkspacePaths};
@@ -977,6 +977,30 @@ pub fn load_proactive_snapshot(
     (briefings, triages)
 }
 
+/// Retained durable startup state loaded when `m3.duckdb` is absent after cache cleanup.
+pub struct StartupDurableSnapshot {
+    pub budget_report: Option<crate::lake_l2::BudgetStatusReport>,
+    pub briefings: Vec<CircleBriefing>,
+    pub signal_triages: Vec<SignalTriageRecord>,
+    pub inbox_summary: Option<L1Summary>,
+    pub inbox_signals: Vec<SignalInboxRow>,
+}
+
+/// Loads all retained durable startup state when `m3.duckdb` is absent after cleanup.
+pub fn load_startup_durable_snapshot(paths: &WorkspacePaths) -> StartupDurableSnapshot {
+    let budget_report = crate::lake_l2::load_budget_status_report(paths).ok();
+    let (briefings, signal_triages) = load_proactive_snapshot(paths);
+    let (sum, inbox_signals) = list_triaged_inbox_filtered(paths, None, None, 500);
+    let inbox_summary = (!inbox_signals.is_empty()).then_some(sum);
+    StartupDurableSnapshot {
+        budget_report,
+        briefings,
+        signal_triages,
+        inbox_summary,
+        inbox_signals,
+    }
+}
+
 /// Loads durable research runs for a ticker and budget status when `m3.duckdb` is absent.
 pub fn load_research_desk_fallback(
     paths: &WorkspacePaths,
@@ -1019,20 +1043,37 @@ pub fn count_running_and_stale_runs(
 
 /// Lists durable user-triaged `signal_inbox` rows newest-first (up to `limit`).
 pub fn list_triaged_inbox_signals(paths: &WorkspacePaths, limit: usize) -> Vec<SignalInboxRow> {
+    list_triaged_inbox_filtered(paths, None, None, limit).1
+}
+
+/// Lists durable user-triaged `signal_inbox` rows with optional status/kind filters and summary,
+/// used when `m3.duckdb` is absent after cache cleanup.
+pub fn list_triaged_inbox_filtered(
+    paths: &WorkspacePaths,
+    status: Option<SignalStatus>,
+    kind: Option<SignalKind>,
+    limit: usize,
+) -> (L1Summary, Vec<SignalInboxRow>) {
+    let map = load_inbox_triage_map(paths).unwrap_or_default();
+    let summary = L1Summary {
+        total_signals: map.len(),
+        ..L1Summary::default()
+    };
     if limit == 0 {
-        return Vec::new();
+        return (summary, Vec::new());
     }
-    let mut rows: Vec<SignalInboxRow> = load_inbox_triage_map(paths)
-        .unwrap_or_default()
+    let mut rows: Vec<SignalInboxRow> = map
         .into_values()
+        .filter(|s| status.is_none_or(|st| s.status == st) && kind.is_none_or(|k| s.kind == k))
         .collect();
     rows.sort_by(|a, b| {
-        b.updated_at_ms
-            .cmp(&a.updated_at_ms)
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
             .then_with(|| a.signal_id.cmp(&b.signal_id))
     });
     rows.truncate(limit);
-    rows
+    (summary, rows)
 }
 
 /// Builds Alan's read-only `/mnt/m3/briefings/latest.json` and `/mnt/m3/events/recent.json`
