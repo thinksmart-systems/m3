@@ -308,6 +308,10 @@ pub fn create_workspace_backup(
     ensure_not_inside_protected_root(dest_dir, &paths.workbench_dir)?;
     ensure_not_inside_protected_root(dest_dir, &paths.lake_preserved_raw_sec_dir())?;
 
+    crate::durable_research::export_before_duckdb_cleanup(paths).context(
+        "failed to export durable research/usage records from m3.duckdb before backup; refusing to create an incomplete backup",
+    )?;
+
     let mut discovered = Vec::new();
     let mut skipped_symlinks = 0usize;
     collect_protected_files(
@@ -1096,6 +1100,111 @@ mod tests {
                     .is_symlink()
             );
         }
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_duckdb_and_research_store_survive_backup_verify_and_restore_copy() -> Result<()> {
+        use crate::UiLang;
+        use crate::durable_research;
+        use crate::lake::LakeDb;
+        use crate::proactive::{self, BriefingPeriod, CircleBriefing};
+        use rust_decimal::Decimal;
+
+        let base = temp_test_dir("durable-research");
+        let src_root = base.join("src-ws");
+        let backup_dir = base.join("backup-durable");
+        let copy_root = base.join("restored-copy");
+
+        let src_paths = seed_sample_workspace(&src_root)?;
+        let now = now_ms();
+        {
+            let db = LakeDb::open(&src_paths)?;
+            // Seed legacy pre-P0-02 rows directly into DuckDB tables (not workbench/research_store/).
+            db.conn.execute(
+                "INSERT INTO research_runs (
+                    run_id, ticker, trigger, focus, model, input_tokens, output_tokens,
+                    cost_usd, started_at_ms, finished_at_ms, status, error, memo_path,
+                    perspectives_json, citations_json
+                 ) VALUES ('run-cost-backup-1', 'COST', 'cli', 'Membership moat', 'test-model',
+                           4000, 1000, '0.25', ?, ?, 'completed', NULL,
+                           'workbench/memos/COST.md', '[]', '[]')",
+                duckdb::params![i64::try_from(now)?, i64::try_from(now + 1_000)?],
+            )?;
+
+            let briefing = CircleBriefing {
+                briefing_id: "daily-2026-12-14".to_owned(),
+                period: BriefingPeriod::Daily,
+                period_key: "2026-12-14".to_owned(),
+                generated_at_ms: now,
+                lang: UiLang::En,
+                is_quiet: false,
+                headline: "1 Watchdog Item".to_owned(),
+                executive_summary: Some("COST renewal rate intact.".to_owned()),
+                summary_tokens_used: 320,
+                summary_cost_usd: Decimal::new(4, 2),
+                strike_radar: Vec::new(),
+                filing_deltas: Vec::new(),
+                watchdog_hits: Vec::new(),
+            };
+            proactive::upsert_circle_briefing(&db.conn, &briefing)?;
+        }
+
+        let store_dir = durable_research::research_store_dir(&src_paths);
+        if store_dir.exists() {
+            fs::remove_dir_all(&store_dir)?;
+        }
+        assert!(!store_dir.exists());
+
+        let created = create_workspace_backup(&src_paths, &backup_dir)?;
+        assert!(
+            created
+                .manifest
+                .files
+                .iter()
+                .any(|f| f.relative_path == "workbench/research_store/research_runs.json")
+        );
+        verify_workspace_backup(&backup_dir)?;
+
+        restore_workspace_backup(&backup_dir, &copy_root, RestoreMode::IntoCopy)?;
+        let copy_paths = WorkspacePaths::from_root(copy_root.clone());
+        assert!(!copy_paths.lake_db_path().exists());
+
+        let runs = durable_research::list_research_runs(&copy_paths, None, Some("COST"), 10)?;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].run_id, "run-cost-backup-1");
+        assert_eq!(runs[0].cost_usd, Decimal::new(25, 2));
+
+        let usage = durable_research::monthly_budget_usage(&copy_paths, None, now)?;
+        assert_eq!(usage.total_input_tokens, 4_000);
+        assert_eq!(usage.total_output_tokens, 1_000);
+        assert_eq!(usage.total_cost_usd, Decimal::new(25, 2));
+
+        let restored_briefing = durable_research::latest_circle_briefing(
+            &copy_paths,
+            None,
+            Some(BriefingPeriod::Daily),
+        )?
+        .context("expected restored daily briefing")?;
+        assert_eq!(restored_briefing.briefing_id, "daily-2026-12-14");
+        assert_eq!(
+            durable_research::count_briefing_summaries_since(&copy_paths, None, 0)?,
+            1
+        );
+
+        // Corrupt m3.duckdb must abort backup rather than silently creating an incomplete bundle.
+        let corrupt_root = base.join("corrupt-ws");
+        let corrupt_paths = seed_sample_workspace(&corrupt_root)?;
+        fs::create_dir_all(corrupt_paths.lake_dir())?;
+        fs::write(corrupt_paths.lake_db_path(), b"not-a-valid-duckdb-file")?;
+        let corrupt_dest = base.join("corrupt-backup");
+        let corrupt_err = create_workspace_backup(&corrupt_paths, &corrupt_dest)
+            .err()
+            .context("corrupt m3.duckdb must fail backup")?;
+        assert!(corrupt_err.to_string().contains("incomplete backup"));
+        assert!(!corrupt_dest.exists());
 
         let _ = fs::remove_dir_all(&base);
         Ok(())
