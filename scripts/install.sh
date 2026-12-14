@@ -227,234 +227,116 @@ if [ "$USE_LOCAL" -eq 1 ]; then
 else
   TOKEN="$(resolve_token)"
 
-  META_JSON="$STAGE_ROOT/resolved.json"
-  M3_INSTALL_TOKEN="$TOKEN" python3 - "$REPO" "$CHANNEL" "$REQUESTED_VERSION" "$TARGET" "$META_JSON" <<'PY'
-import json
-import os
-import sys
-import urllib.error
-import urllib.request
+  fail() { echo "error: $*" >&2; exit 1; }
+  [[ "$REPO" =~ ^[a-zA-Z0-9_-]+/[a-zA-Z0-9._-]+$ ]] || fail "invalid repository"
+  PIN="${REQUESTED_VERSION#v}"
+  version_pattern='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9a-zA-Z.-]+)?$'
+  [[ -z "$REQUESTED_VERSION" || "$PIN" =~ $version_pattern ]] || fail "invalid version"
+  [[ "$TOKEN" != *[!A-Za-z0-9_.-]* ]] || fail "invalid GitHub token"
 
-repo, channel, req_ver, target, out_meta = sys.argv[1:]
-token = os.environ.get("M3_INSTALL_TOKEN", "").strip()
+  # Read typed JSON with macOS system tools, including nullable GitHub API responses.
+  field() { /usr/bin/plutil -extract "$2" raw -expect "$3" -o - "$1"; }
+  download() {
+    curl -q -gfsSL --proto '=https' --proto-redir '=https' --retry 2 \
+      --connect-timeout 20 --max-time 300 -o "$2" -- "$1"
+  }
+  api() {
+    local status
+    # Never hand authorization to a redirect or place the token in argv.
+    status="$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" |
+      curl -q -gfsS --config - --proto '=https' --connect-timeout 20 --max-time 300 \
+        -H "Accept: $2" -o "$3" -w '%{http_code} %{redirect_url}' \
+        -- "https://api.github.com/repos/$REPO/releases/$1")" || fail "GitHub API request failed"
+    case "$status" in
+      "200 "*) ;;
+      30[12378]" https://"*) download "${status#* }" "$3" ;;
+      *) fail "unexpected GitHub response" ;;
+    esac
+  }
+  asset_id() {
+    local n i name id
+    n="$(field "$RELEASE" assets array)" || fail "missing GitHub assets"
+    for ((i=0; i<n; i++)); do
+      name="$(field "$RELEASE" "assets.$i.name" string)" || fail "invalid release asset"
+      if [[ "$name" == "$1" ]]; then
+        id="$(field "$RELEASE" "assets.$i.id" integer)" || fail "invalid asset ID"
+        [[ "$id" =~ ^[0-9]+$ ]] || fail "invalid asset ID"
+        printf '%s' "$id"
+        return
+      fi
+    done
+    fail "missing release asset $1"
+  }
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+  RELEASE="$STAGE_ROOT/release.json"
+  MANIFEST="$STAGE_ROOT/latest.json"
+  BASE="https://github.com/$REPO/releases"
+  SELECTOR=latest
+  PUBLIC=latest/download
+  if [ -n "$PIN" ]; then
+    SELECTOR="tags/v$PIN"
+    PUBLIC="download/v$PIN"
+  elif [ "$CHANNEL" = beta ]; then
+    SELECTOR=tags/beta
+    PUBLIC=download/beta
+  fi
+  if [ -n "$TOKEN" ]; then
+    api "$SELECTOR" application/vnd.github+json "$RELEASE"
+    ID="$(asset_id latest.json)"
+    api "assets/$ID" application/octet-stream "$MANIFEST"
+  else
+    download "$BASE/$PUBLIC/latest.json" "$MANIFEST"
+  fi
 
-def github_headers(accept: str, with_auth: bool = True) -> dict[str, str]:
-    headers = {
-        "Accept": accept,
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "m3-installer",
-    }
-    if with_auth and token:
-        headers["Authorization"] = f"Bearer {token}"
-    return headers
-
-def api_get_json(url: str) -> dict:
-    req = urllib.request.Request(url, headers=github_headers("application/vnd.github+json"))
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-def download_bytes(url: str, accept: str = "application/octet-stream", send_auth: bool = True) -> bytes:
-    opener = urllib.request.build_opener(NoRedirect())
-    req = urllib.request.Request(url, headers=github_headers(accept, with_auth=send_auth))
-    try:
-        with opener.open(req, timeout=30) as resp:
-            return resp.read()
-    except urllib.error.HTTPError as err:
-        if err.code in (301, 302, 303, 307, 308):
-            location = err.headers.get("Location")
-            if not location:
-                raise
-            # Follow signed object URL WITHOUT Authorization header.
-            with urllib.request.urlopen(urllib.request.Request(location, headers={"User-Agent": "m3-installer"}), timeout=60) as resp2:
-                return resp2.read()
-        raise
-
-if not token and not req_ver:
-    if channel == "beta":
-        manifest_url = f"https://github.com/{repo}/releases/download/beta/latest.json"
-    else:
-        manifest_url = f"https://github.com/{repo}/releases/latest/download/latest.json"
-    try:
-        manifest = json.loads(download_bytes(manifest_url, accept="application/json", send_auth=False).decode("utf-8"))
-    except urllib.error.HTTPError as err:
-        raise SystemExit(f"error: public release manifest fetch {manifest_url} failed with HTTP {err.code}")
-    t_info = manifest.get("targets", {}).get(target)
-    if not t_info:
-        raise SystemExit(f"error: release manifest missing target {target}")
-    asset_name = t_info.get("asset") or f"m3-{manifest['version']}-{target}.tar.gz"
-    asset_url = t_info.get("url") or f"https://github.com/{repo}/releases/download/{manifest['tag']}/{asset_name}"
-    out = {
-        "version": manifest["version"],
-        "tag": manifest["tag"],
-        "channel": manifest.get("channel", channel),
-        "asset": asset_name,
-        "asset_download_url": asset_url,
-        "use_token": False,
-        "sha256": t_info["sha256"].lower(),
-        "size": int(t_info.get("size") or 0),
-    }
-else:
-    if req_ver:
-        tag = req_ver if req_ver.startswith("v") else f"v{req_ver}"
-        rel_url = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
-    elif channel == "beta":
-        rel_url = f"https://api.github.com/repos/{repo}/releases/tags/beta"
-    else:
-        rel_url = f"https://api.github.com/repos/{repo}/releases/latest"
-
-    try:
-        release = api_get_json(rel_url)
-    except urllib.error.HTTPError as err:
-        raise SystemExit(f"error: GitHub Release API {rel_url} failed with HTTP {err.code}")
-
-    assets = {a["name"]: a for a in release.get("assets", [])}
-    if "latest.json" not in assets:
-        raise SystemExit(f"error: release {release.get('tag_name')} missing latest.json")
-
-    manifest = json.loads(download_bytes(assets["latest.json"]["url"]).decode("utf-8"))
-    t_info = manifest.get("targets", {}).get(target)
-    if not t_info:
-        raise SystemExit(f"error: release manifest missing target {target}")
-
-    asset_name = t_info.get("asset") or f"m3-{manifest['version']}-{target}.tar.gz"
-    if asset_name not in assets:
-        raise SystemExit(f"error: release missing asset {asset_name}")
-
-    out = {
-        "version": manifest["version"],
-        "tag": manifest["tag"],
-        "channel": manifest.get("channel", channel),
-        "asset": asset_name,
-        "asset_download_url": assets[asset_name]["url"],
-        "use_token": bool(token),
-        "sha256": t_info["sha256"].lower(),
-        "size": int(t_info.get("size") or assets[asset_name].get("size") or 0),
-    }
-with open(out_meta, "w", encoding="utf-8") as fh:
-    json.dump(out, fh)
-PY
-
-  INSTALLED_VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$META_JSON")"
-  ASSET_NAME="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["asset"])' "$META_JSON")"
-  EXPECTED_SHA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"])' "$META_JSON")"
+  meta() { field "$MANIFEST" "$1" "$2"; }
+  [[ "$(meta schema_version integer)" == 1 && "$(meta product string)" == m3 &&
+     "$(meta channel string)" == "$CHANNEL" ]] || fail "release identity or channel mismatch"
+  INSTALLED_VERSION="$(meta version string)"
+  [[ "$INSTALLED_VERSION" =~ $version_pattern && ( -z "$PIN" || "$PIN" == "$INSTALLED_VERSION" ) ]] ||
+    fail "release version mismatch"
+  TAG="$(meta tag string)"
+  [[ "$TAG" == "v$INSTALLED_VERSION" || ( "$CHANNEL" == beta && "$TAG" == beta && -z "$PIN" ) ]] ||
+    fail "release tag mismatch"
+  ASSET_NAME="m3-$INSTALLED_VERSION-$TARGET.tar.gz"
+  ITEM="targets.$TARGET"
+  [[ "$(meta "$ITEM.signed" bool)" == true && "$(meta "$ITEM.notarized" bool)" == true ]] ||
+    fail "release must be signed and notarized"
+  [[ "$(meta "$ITEM.asset" string)" == "$ASSET_NAME" ]] || fail "missing or unexpected asset for $TARGET"
+  EXPECTED_SHA="$(meta "$ITEM.sha256" string)"
+  SIZE="$(meta "$ITEM.size" integer)"
+  [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{64}$ && "$SIZE" =~ ^[1-9][0-9]*$ ]] || fail "invalid digest or size"
+  if [ -n "$TOKEN" ]; then
+    ID="$(asset_id "$ASSET_NAME")"
+  else
+    URL="$BASE/download/$TAG/$ASSET_NAME"
+    [[ "$(meta "$ITEM.url" string)" == "$URL" ]] || fail "asset URL mismatch"
+  fi
 
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "Dry run: version=$INSTALLED_VERSION channel=$CHANNEL asset=$ASSET_NAME sha256=$EXPECTED_SHA target_app=$TARGET_APP cli_link=$CLI_LINK workspace=${WORKSPACE_DIR:-<unchanged>}"
     exit 0
   fi
-
   ARCHIVE_PATH="$STAGE_ROOT/$ASSET_NAME"
   echo "Downloading $ASSET_NAME (version $INSTALLED_VERSION)..."
-  DOWNLOAD_URL="$(python3 - "$META_JSON" <<'PY'
-import json, sys
-print(json.load(open(sys.argv[1])).get("asset_download_url", ""))
-PY
-)"
-  USE_AUTH_HEADER="$(python3 - "$META_JSON" <<'PY'
-import json, sys
-print("1" if json.load(open(sys.argv[1])).get("use_token") else "0")
-PY
-)"
-
-  if command -v curl >/dev/null 2>&1 && [ -n "$DOWNLOAD_URL" ]; then
-    CURL_CFG="$STAGE_ROOT/curl-headers.cfg"
-    {
-      echo "header = \"Accept: application/octet-stream\""
-      echo "header = \"X-GitHub-Api-Version: 2022-11-28\""
-      if [ "$USE_AUTH_HEADER" = "1" ] && [ -n "$TOKEN" ]; then
-        echo "header = \"Authorization: Bearer $TOKEN\""
-      fi
-    } > "$CURL_CFG"
-    chmod 600 "$CURL_CFG"
-    curl -fsSL --retry 3 --connect-timeout 20 --max-time 300 -A "m3-installer" -K "$CURL_CFG" -o "$ARCHIVE_PATH" "$DOWNLOAD_URL"
-    rm -f "$CURL_CFG"
-    python3 - "$META_JSON" "$ARCHIVE_PATH" <<'PY'
-import hashlib, json, os, sys
-meta = json.load(open(sys.argv[1]))
-dest_path = sys.argv[2]
-actual_size = os.path.getsize(dest_path)
-h = hashlib.sha256()
-with open(dest_path, "rb") as f:
-    for chunk in iter(lambda: f.read(1048576), b""):
-        h.update(chunk)
-actual_sha = h.hexdigest()
-if meta["size"] > 0 and actual_size != meta["size"]:
-    raise SystemExit(f"error: size mismatch ({actual_size} != {meta['size']})")
-if actual_sha != meta["sha256"]:
-    raise SystemExit(f"error: SHA-256 mismatch ({actual_sha} != {meta['sha256']})")
-PY
+  if [ -n "$TOKEN" ]; then
+    api "assets/$ID" application/octet-stream "$ARCHIVE_PATH"
   else
-    M3_INSTALL_TOKEN="$TOKEN" python3 - "$META_JSON" "$ARCHIVE_PATH" <<'PY'
-import hashlib
-import json
-import os
-import sys
-import urllib.error
-import urllib.request
-
-meta_path, dest_path = sys.argv[1:]
-meta = json.load(open(meta_path))
-token = os.environ.get("M3_INSTALL_TOKEN", "").strip()
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-opener = urllib.request.build_opener(NoRedirect())
-headers = {
-    "Accept": "application/octet-stream",
-    "X-GitHub-Api-Version": "2022-11-28",
-    "User-Agent": "m3-installer",
-}
-if meta.get("use_token") and token:
-    headers["Authorization"] = f"Bearer {token}"
-
-req = urllib.request.Request(meta["asset_download_url"], headers=headers)
-
-def stream_to_file(resp):
-    h = hashlib.sha256()
-    total = 0
-    with open(dest_path, "wb") as out:
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            out.write(chunk)
-            h.update(chunk)
-            total += len(chunk)
-    return h.hexdigest(), total
-
-try:
-    with opener.open(req, timeout=60) as resp:
-        actual_sha, actual_size = stream_to_file(resp)
-except urllib.error.HTTPError as err:
-    if err.code in (301, 302, 303, 307, 308):
-        location = err.headers.get("Location")
-        if not location:
-            raise
-        with urllib.request.urlopen(urllib.request.Request(location, headers={"User-Agent": "m3-installer"}), timeout=300) as resp2:
-            actual_sha, actual_size = stream_to_file(resp2)
-    else:
-        raise
-
-if meta["size"] > 0 and actual_size != meta["size"]:
-    raise SystemExit(f"error: size mismatch ({actual_size} != {meta['size']})")
-if actual_sha != meta["sha256"]:
-    raise SystemExit(f"error: SHA-256 mismatch ({actual_sha} != {meta['sha256']})")
-PY
+    download "$URL" "$ARCHIVE_PATH"
   fi
-
+  [[ "$(stat -f %z "$ARCHIVE_PATH")" == "$SIZE" ]] || fail "archive size mismatch"
+  [[ "$(shasum -a 256 "$ARCHIVE_PATH" | awk '{print $1}')" == "$EXPECTED_SHA" ]] ||
+    fail "archive SHA-256 mismatch"
+  tar -tzf "$ARCHIVE_PATH" | awk '/^\// || /(^|\/)\.\.(\/|$)/ {exit 1}' || fail "unsafe archive path"
   tar -xzf "$ARCHIVE_PATH" -C "$STAGE_ROOT"
   STAGED_APP="$STAGE_ROOT/M3.app"
+  [[ -d "$STAGED_APP" && ! -L "$STAGED_APP" ]] || fail "invalid app bundle"
   STAGED_BIN="$(resolve_bundle_primary_bin "$STAGED_APP" || true)"
   if [ -z "$STAGED_BIN" ]; then
     echo "error: extracted archive missing M3.app/Contents/MacOS/{m3-nsh|m3-desktop}" >&2
     exit 1
   fi
+  codesign --verify --deep --strict "$STAGED_APP"
+  spctl --assess --type execute "$STAGED_APP"
   smoke_out="$("$STAGED_BIN" -V)"
   if [ "$smoke_out" != "m3 $INSTALLED_VERSION" ]; then
     echo "error: extracted binary verification failed: got '$smoke_out', expected 'm3 $INSTALLED_VERSION'" >&2
