@@ -344,26 +344,51 @@ async fn lake_query_surface_executes_deterministic_ro_queries_and_rejects_arbitr
 async fn lake_query_only_policy_allows_queries_and_denies_draft_mutations() {
     let (dir, paths) = temp_workspace("lake_query_only_policy");
     {
-        let _lake = crate::lake::LakeDb::open(&paths).unwrap();
+        let lake = crate::lake::LakeDb::open(&paths).unwrap();
+        lake.conn
+            .execute(
+                "INSERT INTO doc_chunks (
+                    chunk_id, cik, ticker, doc_type, source_id, period_end,
+                    filing_date, section, title, content, content_sha256,
+                    source_url, embedding_model, embedding_dim, embedding_json
+                ) VALUES (
+                    'aapl-10k-item1-0', '0000320193', 'AAPL', 'sec_10k', '0000320193-25-000001',
+                    '2025-09-27', '2025-11-01', 'item_1', 'Item 1. Business',
+                    'Apple designs smartphones, personal computers, and services with high switching costs.',
+                    'sha256-test', 'https://www.sec.gov/Archives/edgar/data/320193/aapl-10k.htm',
+                    'test-model', 0, '[]'
+                )",
+                [],
+            )
+            .unwrap();
     }
     let fs = M3WorkbenchFs::new_with_policy(paths, M3FsWritePolicy::LakeQueryOnly);
     assert_eq!(fs.write_policy(), M3FsWritePolicy::LakeQueryOnly);
 
-    // 1. lake/query open(ReadWrite) -> write(JSON) -> read(result) succeeds.
+    // 1. lake/query open(ReadWrite) -> write(JSON) -> read(result) succeeds and returns SEC doc_chunks.
     let qfid = Fid(601);
     fs.walk(Fid::ROOT, qfid, &["lake".into(), "query".into()])
         .await
         .unwrap();
     fs.open(qfid, OpenMode::ReadWrite).await.unwrap();
     let req = serde_json::to_vec(&json!({
-        "kind": "universe_screen",
-        "limit": 5
+        "kind": "events_for_ticker",
+        "ticker": "AAPL",
+        "chunks_limit": 4
     }))
     .unwrap();
     fs.write(qfid, 0, &req).await.unwrap();
     let resp_bytes = fs.read(qfid, 0, 65536).await.unwrap();
     let resp: Value = serde_json::from_slice(&resp_bytes).unwrap();
     assert_eq!(resp["ok"], true);
+    assert_eq!(resp["doc_chunks"].as_array().unwrap().len(), 1);
+    assert_eq!(resp["doc_chunks"][0]["section"], "item_1");
+    assert!(
+        resp["doc_chunks"][0]["excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("high switching costs")
+    );
     fs.clunk(qfid).await.unwrap();
 
     // 2. Dossier draft writes are physically denied under LakeQueryOnly.

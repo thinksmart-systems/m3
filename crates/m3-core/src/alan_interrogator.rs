@@ -660,25 +660,17 @@ impl M3InterrogatorHandle {
                                                 runtime_fs.refresh();
                                             }
                                             InterrogatorCommand::Submit { ticker, name, bucket, question } => {
-                                                fs_worker.refresh();
-                                                runtime_fs.refresh();
                                                 let prompt = compose_interrogation_turn(&ticker, &name, bucket, &question);
-                                                submit_live_turn(&runtime.client(), &events_worker, &prompt, question).await;
+                                                submit_live_turn(&fs_worker, &runtime_fs, &runtime.client(), &events_worker, &prompt, question).await;
                                             }
                                             InterrogatorCommand::SubmitScoped { scope, lang, question } => {
-                                                fs_worker.refresh();
-                                                runtime_fs.refresh();
                                                 let prompt = scope.compose_interrogation_turn(&worker_paths, lang, &question);
-                                                submit_live_turn(&runtime.client(), &events_worker, &prompt, question).await;
+                                                submit_live_turn(&fs_worker, &runtime_fs, &runtime.client(), &events_worker, &prompt, question).await;
                                             }
                                             InterrogatorCommand::SubmitPrompt { display_prompt, full_prompt } => {
-                                                fs_worker.refresh();
-                                                runtime_fs.refresh();
-                                                submit_live_turn(&runtime.client(), &events_worker, &full_prompt, display_prompt).await;
+                                                submit_live_turn(&fs_worker, &runtime_fs, &runtime.client(), &events_worker, &full_prompt, display_prompt).await;
                                             }
-                                            InterrogatorCommand::Interrupt => {
-                                                let _ = runtime.client().interrupt(None).await;
-                                            }
+                                            InterrogatorCommand::Interrupt => { let _ = runtime.client().interrupt(None).await; }
                                             InterrogatorCommand::Reset => {
                                                 let _ = runtime.client().write_ctl("reset").await;
                                                 push_event(&events_worker, InterrogatorEvent::ResetDone);
@@ -687,13 +679,18 @@ impl M3InterrogatorHandle {
                                         }
                                     }
                                     ev_res = stream.next_event() => {
-                                        let Ok(ev) = ev_res else {
-                                            break;
+                                        let ev = match ev_res {
+                                            Ok(ev) => ev,
+                                            Err(err) => {
+                                                push_event(&events_worker, InterrogatorEvent::Error {
+                                                    message: format!("Alan 事件流中断: {err:#}"),
+                                                });
+                                                break;
+                                            }
                                         };
                                         if matches!(
                                             ev,
-                                            AppEvent::TurnFinished { .. }
-                                                | AppEvent::AgentSettled { .. }
+                                            AppEvent::TurnFinished { .. } | AppEvent::AgentSettled { .. }
                                         ) && let Some((in_tok, out_tok)) =
                                             read_agent_usage(&runtime.client()).await
                                             && let Ok(mut guard) = usage_worker.lock()
@@ -704,8 +701,7 @@ impl M3InterrogatorHandle {
                                         if matches!(ev, AppEvent::AgentSettled { .. }) {
                                             continue;
                                         }
-                                        let (_, maybe_iev) = translate_app_event(&ev, &mut seq);
-                                        if let Some(iev) = maybe_iev {
+                                        if let (_, Some(iev)) = translate_app_event(&ev, &mut seq) {
                                             push_event(&events_worker, iev);
                                         }
                                     }
@@ -837,11 +833,15 @@ fn push_event(sink: &EventSink, event: InterrogatorEvent) {
 }
 
 async fn submit_live_turn(
+    fs_worker: &crate::m3_fs::M3WorkbenchFs,
+    runtime_fs: &crate::m3_fs::M3WorkbenchFs,
     client: &crate::alan_client::AlanAppClient,
     sink: &EventSink,
     full_prompt: &str,
     display_prompt: String,
 ) {
+    fs_worker.refresh();
+    runtime_fs.refresh();
     match client.submit_text(full_prompt).await {
         Ok(sub_id) => push_event(
             sink,

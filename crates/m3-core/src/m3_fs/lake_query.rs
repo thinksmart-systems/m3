@@ -64,8 +64,14 @@ pub enum LakeQueryRequest {
     },
     EventsForTicker {
         ticker: String,
+        #[serde(default = "default_filings_limit")]
+        filings_limit: usize,
         #[serde(default = "default_events_limit")]
         events_limit: usize,
+        #[serde(default = "default_chunks_limit")]
+        chunks_limit: usize,
+        #[serde(default = "default_max_chunk_chars")]
+        max_chunk_chars: usize,
     },
     IndustryMatrix {
         industry_slug: Option<String>,
@@ -86,8 +92,39 @@ fn default_peer_limit() -> usize {
     10
 }
 
+fn default_filings_limit() -> usize {
+    8
+}
+
 fn default_events_limit() -> usize {
     20
+}
+
+fn default_chunks_limit() -> usize {
+    6
+}
+
+fn default_max_chunk_chars() -> usize {
+    600
+}
+
+fn truncate_excerpt(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let out: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{out}…")
+    } else {
+        out
+    }
+}
+
+fn lake_table_exists(db: &LakeDb, table: &str) -> Result<bool> {
+    let count: i64 = db.conn.query_row(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
+        [table],
+        |r| r.get(0),
+    )?;
+    Ok(count > 0)
 }
 
 pub(super) fn lake_query_capabilities_bytes() -> Vec<u8> {
@@ -305,25 +342,149 @@ pub(super) fn execute_lake_query(
         }
         LakeQueryRequest::EventsForTicker {
             ticker,
+            filings_limit,
             events_limit,
+            chunks_limit,
+            max_chunk_chars,
         } => {
             let norm = ticker.trim().to_ascii_uppercase();
             if norm.is_empty() {
                 return Err(ErrorCode::BadRequest);
             }
-            let capped = events_limit.clamp(1, 50);
+            let filings_cap = filings_limit.min(20);
+            let events_cap = events_limit.clamp(1, 50);
+            let chunks_cap = chunks_limit.min(15);
+            let chars_cap = max_chunk_chars.clamp(100, 1500);
             match LakeDb::open_read_only_if_exists(paths).map_err(|_| ErrorCode::Io)? {
                 Some(db) => {
+                    let mut filings = Vec::new();
+                    if filings_cap > 0 && lake_table_exists(&db, "filings").unwrap_or(false) {
+                        let cik_opt: Option<String> = if lake_table_exists(&db, "universe_snapshot")
+                            .unwrap_or(false)
+                        {
+                            db.conn
+                                    .query_row(
+                                        "SELECT cik FROM universe_snapshot WHERE UPPER(ticker) = ? LIMIT 1",
+                                        [&norm],
+                                        |r| r.get(0),
+                                    )
+                                    .ok()
+                        } else {
+                            None
+                        };
+                        if let Some(cik) = cik_opt {
+                            filings = db
+                                .list_filings_for_cik(&cik, filings_cap)
+                                .map_err(|_| ErrorCode::Io)?;
+                        } else if let Ok(mut stmt) = db.conn.prepare(
+                            "SELECT accession_no, cik, ticker, form, filing_date, report_date,
+                                    primary_document, primary_doc_description, items_json,
+                                    filing_url, ingested_at_ms
+                             FROM filings
+                             WHERE UPPER(ticker) = UPPER(?)
+                             ORDER BY filing_date DESC, accession_no DESC
+                             LIMIT ?",
+                        ) {
+                            let sql_limit = i64::try_from(filings_cap).unwrap_or(20);
+                            if let Ok(rows) =
+                                stmt.query_map(duckdb::params![norm.as_str(), sql_limit], |r| {
+                                    Ok(crate::lake_l1::LakeFilingRow {
+                                        accession_no: r.get(0)?,
+                                        cik: r.get(1)?,
+                                        ticker: r.get(2)?,
+                                        form: r.get(3)?,
+                                        filing_date: r.get(4)?,
+                                        report_date: r.get(5)?,
+                                        primary_document: r.get(6)?,
+                                        primary_doc_description: r.get(7)?,
+                                        items_json: r.get(8)?,
+                                        filing_url: r.get(9)?,
+                                        ingested_at_ms: r.get(10)?,
+                                    })
+                                })
+                            {
+                                for row in rows.flatten() {
+                                    filings.push(row);
+                                }
+                            }
+                        }
+                    }
+
                     let events = db
-                        .list_events(Some(&norm), None, false, capped)
+                        .list_events(Some(&norm), None, false, events_cap)
                         .map_err(|_| ErrorCode::Io)?;
+
+                    let mut doc_chunks: Vec<Value> = Vec::new();
+                    if chunks_cap > 0 && lake_table_exists(&db, "doc_chunks").unwrap_or(false) {
+                        let sql_limit = i64::try_from(chunks_cap).unwrap_or(15);
+                        if let Ok(mut stmt) = db.conn.prepare(
+                            "SELECT chunk_id, doc_type, source_id, period_end, filing_date,
+                                    section, title, content, source_url
+                             FROM doc_chunks
+                             WHERE UPPER(ticker) = UPPER(?)
+                             ORDER BY
+                                CASE section
+                                    WHEN 'item_1' THEN 0
+                                    WHEN 'company_profile' THEN 1
+                                    WHEN 'item_1a' THEN 2
+                                    WHEN 'item_7' THEN 3
+                                    WHEN 'item_8k' THEN 4
+                                    ELSE 5
+                                END ASC,
+                                COALESCE(filing_date, '') DESC,
+                                chunk_id ASC
+                             LIMIT ?",
+                        ) && let Ok(rows) =
+                            stmt.query_map(duckdb::params![norm.as_str(), sql_limit], |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, String>(2)?,
+                                    r.get::<_, Option<String>>(3)?,
+                                    r.get::<_, Option<String>>(4)?,
+                                    r.get::<_, String>(5)?,
+                                    r.get::<_, String>(6)?,
+                                    r.get::<_, String>(7)?,
+                                    r.get::<_, String>(8)?,
+                                ))
+                            })
+                        {
+                            for (
+                                chunk_id,
+                                doc_type,
+                                source_id,
+                                period_end,
+                                filing_date,
+                                section,
+                                title,
+                                content,
+                                source_url,
+                            ) in rows.flatten()
+                            {
+                                doc_chunks.push(json!({
+                                    "chunk_id": chunk_id,
+                                    "doc_type": doc_type,
+                                    "source_id": source_id,
+                                    "period_end": period_end,
+                                    "filing_date": filing_date,
+                                    "section": section,
+                                    "title": title,
+                                    "excerpt": truncate_excerpt(&content, chars_cap),
+                                    "source_url": source_url,
+                                }));
+                            }
+                        }
+                    }
+
                     json!({
                         "ok": true,
                         "kind": "events_for_ticker",
                         "lake_available": true,
                         "ticker": norm,
                         "count": events.len(),
+                        "filings": filings,
                         "events": events,
+                        "doc_chunks": doc_chunks,
                     })
                 }
                 None => json!({
@@ -332,7 +493,9 @@ pub(super) fn execute_lake_query(
                     "lake_available": false,
                     "ticker": norm,
                     "count": 0,
+                    "filings": [],
                     "events": [],
+                    "doc_chunks": [],
                 }),
             }
         }
