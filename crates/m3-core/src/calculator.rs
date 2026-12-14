@@ -1451,7 +1451,8 @@ mod tests {
 
     #[test]
     fn non_consecutive_fiscal_years_and_share_magnitude_mismatch_suppress_metrics() {
-        let company = sample_company();
+        let mut company = sample_company();
+        company.ticker = "GTEC".into();
         let mut gapped = vec![
             annual_row(2018, 100, 300, 50, 10),
             annual_row(2019, 100, 310, 50, 10),
@@ -1493,12 +1494,9 @@ mod tests {
         let fy = report.fy_valuation.unwrap();
         assert!(fy.strike_price.is_none());
         assert!(fy.strict_fcf_yield_mcap_pct.is_none());
-        assert!(
-            report
-                .warnings
-                .iter()
-                .any(|w| w.code == "SHARE_BASIS_MISMATCH")
-        );
+        assert!(report.warnings.iter().any(|w| {
+            w.code == "SHARE_BASIS_MISMATCH" && w.title == "财报稀释股本与流通股本口径异常"
+        }));
     }
 
     #[test]
@@ -1702,11 +1700,9 @@ mod tests {
             latest_summary_filing_end(&facts),
             rep.latest_filing_end.as_deref()
         );
-        assert!(
-            rep.warnings
-                .iter()
-                .any(|w| w.code == "SHARE_BASIS_MISMATCH")
-        );
+        assert!(rep.warnings.iter().any(|w| {
+            w.code == "SHARE_BASIS_MISMATCH" && w.title == "股本口径与报价类别不一致"
+        }));
         assert!(rep.warnings.iter().any(|w| w.code == "DATA_UNAVAILABLE"));
         assert_eq!(rep.fy_valuation.as_ref().unwrap().strike_price, None);
         assert_eq!(rep.ttm_valuation.as_ref().unwrap().strike_price, None);
@@ -1799,11 +1795,9 @@ mod tests {
             source_url: "https://test".into(),
         };
         let rep = build_report(&ccz, Some(&facts), Some(&snap), 10);
-        assert!(
-            rep.warnings
-                .iter()
-                .any(|w| w.code == "SHARE_BASIS_MISMATCH")
-        );
+        assert!(rep.warnings.iter().any(|w| {
+            w.code == "SHARE_BASIS_MISMATCH" && w.title == "股本口径与报价类别不一致"
+        }));
         assert_eq!(rep.fy_valuation.as_ref().unwrap().strike_price, None);
         assert_eq!(
             rep.fy_valuation.as_ref().unwrap().strict_fcf_yield_mcap_pct,
