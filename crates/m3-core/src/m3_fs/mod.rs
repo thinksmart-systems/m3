@@ -88,17 +88,17 @@ pub struct M3FsReadOutput {
     pub content: String,
 }
 
-/// Read-only view of the AI-editable draft portion of a [`Dossier`].
-/// Deliberately excludes `human_judgment`.
+/// Read/write view of the AI-editable draft portion of a [`Dossier`].
+/// Conforms strictly to [`DossierDraftPatch`] so clients can perform
+/// read-modify-write on `dossiers/<TICKER>/draft/patch.json` without
+/// stripping metadata fields; deliberately excludes `human_judgment`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DossierDraftView {
-    pub ticker: String,
-    pub updated_at: String,
-    pub draft_source: String,
     pub three_sentence_business: String,
     pub latticework: Latticework,
     pub premortem: Vec<String>,
     pub open_questions: Vec<String>,
+    pub draft_source: String,
 }
 
 /// Schema-validated latticework patch accepted on `/mnt/m3/dossiers/<TICKER>/draft/*`.
@@ -262,18 +262,13 @@ impl TreeSnapshot {
 
             let draft_view = match existing {
                 Some(d) => DossierDraftView {
-                    ticker: d.ticker,
-                    updated_at: d.updated_at,
-                    draft_source: d.draft_source,
                     three_sentence_business: d.three_sentence_business,
                     latticework: d.latticework,
                     premortem: d.premortem,
                     open_questions: d.open_questions,
+                    draft_source: d.draft_source,
                 },
                 None => DossierDraftView {
-                    ticker: canonical_ticker.clone(),
-                    updated_at: String::new(),
-                    draft_source: String::new(),
                     three_sentence_business: String::new(),
                     latticework: Latticework {
                         microeconomics: String::new(),
@@ -283,6 +278,7 @@ impl TreeSnapshot {
                     },
                     premortem: Vec::new(),
                     open_questions: Vec::new(),
+                    draft_source: String::new(),
                 },
             };
 
@@ -856,13 +852,11 @@ impl M3WorkbenchFs {
         let new_bytes = match field {
             DraftFieldTarget::PatchJson => {
                 let view = DossierDraftView {
-                    ticker: updated.ticker,
-                    updated_at: updated.updated_at,
-                    draft_source: updated.draft_source,
                     three_sentence_business: updated.three_sentence_business,
                     latticework: updated.latticework,
                     premortem: updated.premortem,
                     open_questions: updated.open_questions,
+                    draft_source: updated.draft_source,
                 };
                 serde_json::to_vec_pretty(&view).map_err(|_| ErrorCode::Io)?
             }

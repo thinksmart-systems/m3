@@ -1,4 +1,5 @@
 use super::*;
+use crate::lake::LakeDb;
 use crate::model::{
     Bucket, CompanyEntry, DataSource, DecisionJournal, ValuationAssumptions, WatchlistFile,
 };
@@ -150,7 +151,8 @@ async fn controlled_draft_writes_are_atomic_and_preserve_human_judgment() {
     let (dir, paths) = temp_workspace("draft_write");
     let fs = M3WorkbenchFs::new(paths.clone());
 
-    // 1. Write valid patch to dossiers/AAPL/draft/patch.json
+    // 0. Initial read-modify-write roundtrip: reading draft/patch.json and writing
+    //    it back with an edit must succeed without stripping undocumented fields.
     let fid = Fid(401);
     fs.walk(
         Fid::ROOT,
@@ -167,6 +169,16 @@ async fn controlled_draft_writes_are_atomic_and_preserve_human_judgment() {
     let st = fs.stat(fid).await.unwrap();
     assert!(st.writable);
     fs.open(fid, OpenMode::ReadWrite).await.unwrap();
+    let initial_bytes = fs.read(fid, 0, 65536).await.unwrap();
+    let mut initial_view: DossierDraftView = serde_json::from_slice(&initial_bytes).unwrap();
+    initial_view.three_sentence_business = "Initial RMW roundtrip.".to_string();
+    let initial_rmw = serde_json::to_vec(&initial_view).unwrap();
+    assert_eq!(
+        fs.write(fid, 0, &initial_rmw).await.unwrap() as usize,
+        initial_rmw.len()
+    );
+
+    // 1. Write partial patch to dossiers/AAPL/draft/patch.json
     let payload = serde_json::to_vec(&json!({
         "three_sentence_business": "Updated via /mnt/m3 draft patch.",
         "open_questions": ["AI hardware cycle?", "China mix?"],
@@ -176,7 +188,7 @@ async fn controlled_draft_writes_are_atomic_and_preserve_human_judgment() {
     let written = fs.write(fid, 0, &payload).await.unwrap();
     assert_eq!(written as usize, payload.len());
     let read_back = fs.read(fid, 0, 65536).await.unwrap();
-    let view: DossierDraftView = serde_json::from_slice(&read_back).unwrap();
+    let mut view: DossierDraftView = serde_json::from_slice(&read_back).unwrap();
     assert_eq!(
         view.three_sentence_business,
         "Updated via /mnt/m3 draft patch."
@@ -185,14 +197,22 @@ async fn controlled_draft_writes_are_atomic_and_preserve_human_judgment() {
         view.open_questions,
         vec!["AI hardware cycle?", "China mix?"]
     );
+
+    // 1b. Subsequent read-modify-write from the post-write response buffer.
+    view.three_sentence_business = "Post-write RMW roundtrip.".to_string();
+    let post_rmw = serde_json::to_vec(&view).unwrap();
+    assert_eq!(
+        fs.write(fid, 0, &post_rmw).await.unwrap() as usize,
+        post_rmw.len()
+    );
+    let read_back_2 = fs.read(fid, 0, 65536).await.unwrap();
+    let view_2: DossierDraftView = serde_json::from_slice(&read_back_2).unwrap();
+    assert_eq!(view_2.three_sentence_business, "Post-write RMW roundtrip.");
     fs.clunk(fid).await.unwrap();
 
     // 2. Verify disk dossier preserved human_judgment verbatim.
     let on_disk = store::load_dossier(&paths, "AAPL").unwrap().unwrap();
-    assert_eq!(
-        on_disk.three_sentence_business,
-        "Updated via /mnt/m3 draft patch."
-    );
+    assert_eq!(on_disk.three_sentence_business, "Post-write RMW roundtrip.");
     assert_eq!(
         on_disk.human_judgment.my_stance.as_deref(),
         Some("Core compounder at <= 20x strict OE")
@@ -240,7 +260,7 @@ async fn controlled_draft_writes_are_atomic_and_preserve_human_judgment() {
     let on_disk_after = store::load_dossier(&paths, "AAPL").unwrap().unwrap();
     assert_eq!(
         on_disk_after.three_sentence_business,
-        "Updated via /mnt/m3 draft patch."
+        "Post-write RMW roundtrip."
     );
     assert_eq!(
         on_disk_after.human_judgment.my_stance.as_deref(),
