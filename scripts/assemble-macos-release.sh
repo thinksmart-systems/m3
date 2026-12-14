@@ -57,7 +57,7 @@ trap cleanup EXIT
 
 BUNDLE_DIR="$STAGE_ROOT/M3.app"
 CONTENTS_DIR="$BUNDLE_DIR/Contents"
-mkdir -p "$CONTENTS_DIR/MacOS" "$CONTENTS_DIR/Resources/nsh"
+mkdir -p "$CONTENTS_DIR/MacOS" "$CONTENTS_DIR/Resources/nsh" "$CONTENTS_DIR/Resources/bin"
 
 cp "$APP_CRATE_DIR/Info.plist" "$CONTENTS_DIR/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $M3_RELEASE_VERSION" "$CONTENTS_DIR/Info.plist"
@@ -66,6 +66,13 @@ cp "$APP_CRATE_DIR/Info.plist" "$CONTENTS_DIR/Info.plist"
 
 cp "$APP_BINARY_PATH" "$CONTENTS_DIR/MacOS/m3-desktop"
 chmod 755 "$CONTENTS_DIR/MacOS/m3-desktop"
+
+ALAN_BUNDLE_TARGET="${ALAN_BUNDLE_TARGET:-$M3_TARGET}" \
+  "$ROOT_DIR/scripts/fetch-alan-bundle.sh" --dest "$CONTENTS_DIR/Resources/bin/alan"
+if [ ! -x "$CONTENTS_DIR/Resources/bin/alan" ]; then
+  echo "error: bundled alan binary missing or not executable at $CONTENTS_DIR/Resources/bin/alan" >&2
+  exit 1
+fi
 
 if [ -f "$APP_CRATE_DIR/assets/AppIcon.icns" ]; then
   cp "$APP_CRATE_DIR/assets/AppIcon.icns" "$CONTENTS_DIR/Resources/AppIcon.icns"
@@ -112,6 +119,7 @@ if [ -n "${M3_SIGN_IDENTITY:-}" ]; then
   if [ -n "${M3_SIGN_KEYCHAIN:-}" ]; then
     sign_args+=(--keychain "$M3_SIGN_KEYCHAIN")
   fi
+  codesign_with_retry "$CONTENTS_DIR/Resources/bin/alan" "${sign_args[@]}"
   codesign_with_retry "$CONTENTS_DIR/MacOS/m3-desktop" "${sign_args[@]}"
   codesign_with_retry "$BUNDLE_DIR" "${sign_args[@]}"
   codesign --verify --deep --strict --verbose=2 "$BUNDLE_DIR"
@@ -152,6 +160,7 @@ else
     exit 1
   fi
   echo "Applying ad-hoc signature to M3.app (Apple Developer ID secrets not configured)"
+  codesign --force --sign - "$CONTENTS_DIR/Resources/bin/alan"
   codesign --force --sign - "$CONTENTS_DIR/MacOS/m3-desktop"
   codesign --force --sign - "$BUNDLE_DIR"
   codesign --verify --deep --strict "$BUNDLE_DIR"
@@ -169,6 +178,7 @@ if [ -n "${M3_SIGN_PROOF_OUT:-}" ]; then
 fi
 
 BINARY_SHA256="$(shasum -a 256 "$CONTENTS_DIR/MacOS/m3-desktop" | awk '{print $1}')"
+ALAN_SHA256="$(shasum -a 256 "$CONTENTS_DIR/Resources/bin/alan" | awk '{print $1}')"
 
 # Native smoke test on matching host arch before archiving.
 host_arch="$(uname -m)"
@@ -180,11 +190,13 @@ if { [ "$host_arch" = "arm64" ] && [ "$M3_TARGET" = "aarch64-apple-darwin" ]; } 
     exit 1
   fi
   "$CONTENTS_DIR/MacOS/m3-desktop" --version
+  test -x "$CONTENTS_DIR/Resources/bin/alan"
+  "$CONTENTS_DIR/Resources/bin/alan" --version
 fi
 
-python3 - "$STAGE_ROOT/manifest.json" "$M3_RELEASE_VERSION" "$M3_BUILD_CHANNEL" "$M3_TARGET" "$M3_BUILD_COMMIT" "$BINARY_SHA256" "$SIGNED" "$NOTARIZED" <<'PY'
+python3 - "$STAGE_ROOT/manifest.json" "$M3_RELEASE_VERSION" "$M3_BUILD_CHANNEL" "$M3_TARGET" "$M3_BUILD_COMMIT" "$BINARY_SHA256" "$ALAN_SHA256" "$SIGNED" "$NOTARIZED" <<'PY'
 import json, pathlib, sys
-out_path, version, channel, target, commit, bin_sha, signed, notarized = sys.argv[1:]
+out_path, version, channel, target, commit, bin_sha, alan_sha, signed, notarized = sys.argv[1:]
 doc = {
     "schema_version": 1,
     "version": version,
@@ -193,6 +205,7 @@ doc = {
     "commit": commit,
     "bundle_id": "systems.thinksmart.m3",
     "binary_sha256": bin_sha,
+    "alan_sha256": alan_sha,
     "signed": signed == "true",
     "notarized": notarized == "true",
 }

@@ -34,6 +34,16 @@ on:
         type: boolean
         required: false
         default: false
+      alan_bundle_version:
+        description: "Pinned thinksmart-systems/alan host bundle version without leading 'v'"
+        type: string
+        required: false
+        default: "0.1.11"
+      alan_bundle_sha256:
+        description: "Optional pinned 64-hex SHA-256 of alan-host-<version>-<target>.tar.gz"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -130,6 +140,9 @@ jobs:
           M3_BUILD_CHANNEL: ${{ inputs.channel }}
           M3_BUILD_COMMIT: ${{ inputs.commit_sha }}
           M3_RELEASE_OUT_DIR: ${{ github.workspace }}/dist
+          ALAN_BUNDLE_VERSION: ${{ inputs.alan_bundle_version }}
+          ALAN_BUNDLE_TARGET: ${{ matrix.target }}
+          ALAN_BUNDLE_SHA256: ${{ inputs.alan_bundle_sha256 }}
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/m3-signing"
@@ -212,6 +225,9 @@ jobs:
           M3_BUILD_COMMIT: ${{ inputs.commit_sha }}
           M3_RELEASE_OUT_DIR: ${{ github.workspace }}/dist
           M3_SIGN_PROOF_OUT: ${{ github.workspace }}/dist/signing-proof-${{ matrix.target }}.txt
+          ALAN_BUNDLE_VERSION: ${{ inputs.alan_bundle_version }}
+          ALAN_BUNDLE_TARGET: ${{ matrix.target }}
+          ALAN_BUNDLE_SHA256: ${{ inputs.alan_bundle_sha256 }}
         run: ./scripts/assemble-macos-release.sh
 
       - name: Verify Developer ID and notarization from packaged archive
@@ -224,6 +240,8 @@ jobs:
           unpacked="$(mktemp -d)"
           trap 'rm -rf "$unpacked"' EXIT
           tar -xzf "dist/m3-${M3_RELEASE_VERSION}-${M3_TARGET}.tar.gz" -C "$unpacked"
+          test -x "$unpacked/M3.app/Contents/Resources/bin/alan"
+          codesign --verify --strict --verbose=2 "$unpacked/M3.app/Contents/Resources/bin/alan"
           codesign --verify --deep --strict --verbose=2 "$unpacked/M3.app"
           xcrun stapler validate "$unpacked/M3.app"
           spctl --assess --type execute --verbose=4 "$unpacked/M3.app"

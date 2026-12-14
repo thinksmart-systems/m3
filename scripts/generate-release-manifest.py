@@ -61,6 +61,7 @@ def verify_archive_contents(
     archive_path: Path, version: str, channel: str, target: str
 ) -> dict:
     has_binary = False
+    has_alan = False
     has_plist = False
     manifest_bytes: bytes | None = None
 
@@ -95,6 +96,12 @@ def verify_archive_contents(
                         raise ManifestError(
                             f"Archive {archive_path} CLI binary {raw_name!r} must be non-empty regular file"
                         )
+                elif normalized == "M3.app/Contents/Resources/bin/alan":
+                    if not member.isreg() or member.size <= 0:
+                        raise ManifestError(
+                            f"Archive {archive_path} bundled alan binary {raw_name!r} must be non-empty regular file"
+                        )
+                    has_alan = True
                 elif normalized == "M3.app/Contents/Info.plist":
                     if not member.isreg() or member.size <= 0:
                         raise ManifestError(
@@ -114,6 +121,10 @@ def verify_archive_contents(
     if not has_binary:
         raise ManifestError(
             f"Archive {archive_path} missing M3.app/Contents/MacOS/{{m3-desktop,m3-nsh}}"
+        )
+    if not has_alan:
+        raise ManifestError(
+            f"Archive {archive_path} missing M3.app/Contents/Resources/bin/alan"
         )
     if not has_plist:
         raise ManifestError(f"Archive {archive_path} missing M3.app/Contents/Info.plist")

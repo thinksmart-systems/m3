@@ -126,8 +126,9 @@ jobs:
 
       - name: Check release scripts and Python manifest generator
         run: |
-          bash -n scripts/assemble-macos-release.sh scripts/install.sh scripts/release.sh scripts/check-rust-source-size.sh scripts/check-rust-architecture.sh scripts/test-governance-scripts.sh apps/m3-nsh/build.sh apps/m3-nsh/m3
+          bash -n scripts/assemble-macos-release.sh scripts/fetch-alan-bundle.sh scripts/test-alan-bundle.sh scripts/install.sh scripts/release.sh scripts/check-rust-source-size.sh scripts/check-rust-architecture.sh scripts/test-governance-scripts.sh apps/m3-nsh/build.sh apps/m3-nsh/m3
           bash scripts/test-installer.sh
+          bash scripts/test-alan-bundle.sh
           /usr/bin/plutil -lint apps/m3-nsh/Info.plist
           python3 scripts/generate-release-manifest.py --help >/dev/null
           python3 scripts/verify-xbrl-decimal.py
