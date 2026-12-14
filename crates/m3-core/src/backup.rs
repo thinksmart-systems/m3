@@ -752,8 +752,15 @@ pub fn restore_workspace_backup(
                 let snap_dir = atomic_temp_path(
                     &canon_target.with_file_name(format!("{target_name}.pre-restore-{}", now_ms())),
                 );
-                create_workspace_backup(&target_paths, &snap_dir)
+                let snap_report = create_workspace_backup(&target_paths, &snap_dir)
                     .context("create pre-restore safety snapshot")?;
+                if snap_report.skipped_symlinks > 0 {
+                    let _ = fs::remove_dir_all(&snap_dir);
+                    bail!(
+                        "refusing in-place restore: target workspace contains {} symlink(s) inside protected directories that cannot be captured in the pre-restore safety snapshot",
+                        snap_report.skipped_symlinks
+                    );
+                }
                 Some(snap_dir)
             } else {
                 None
@@ -1058,6 +1065,36 @@ mod tests {
             .err()
             .context("broken symlink at workbench must be rejected")?;
             assert!(sym_err.to_string().contains("symlink"));
+
+            // 4. Target workspace containing a nested symlink inside workbench/ must be rejected
+            // by ReplaceExisting because the pre-restore safety snapshot would be incomplete.
+            let nested_sym_target = base.join("nested-symlink-ws");
+            fs::create_dir_all(nested_sym_target.join("workbench"))?;
+            let sentinel = br#"{"sentinel":"nested-symlink-intact"}"#;
+            fs::write(nested_sym_target.join("workbench/watchlist.json"), sentinel)?;
+            let external_note = base.join("external-note.md");
+            fs::write(&external_note, b"# external note")?;
+            std::os::unix::fs::symlink(
+                &external_note,
+                nested_sym_target.join("workbench/linked-note.md"),
+            )?;
+            let incomplete_err = restore_workspace_backup(
+                &clean_backup,
+                &nested_sym_target,
+                RestoreMode::ReplaceExisting,
+            )
+            .err()
+            .context("incomplete safety snapshot with nested symlink must be rejected")?;
+            assert!(incomplete_err.to_string().contains("symlink"));
+            assert_eq!(
+                fs::read(nested_sym_target.join("workbench/watchlist.json"))?,
+                sentinel
+            );
+            assert!(
+                fs::symlink_metadata(nested_sym_target.join("workbench/linked-note.md"))?
+                    .file_type()
+                    .is_symlink()
+            );
         }
 
         let _ = fs::remove_dir_all(&base);
