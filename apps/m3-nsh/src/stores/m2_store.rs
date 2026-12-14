@@ -4,7 +4,7 @@
 //! by monotonic generation counters + canonical ticker matching so rapid company switching
 //! never suffers cross-company state bleed.
 
-use crate::stores::async_bridge::run_blocking_result;
+use crate::stores::async_bridge::{can_open_duckdb_read_only, run_blocking_result};
 use m3_core::discovery::{self, DiscoveryFeed, DiscoveryOptions};
 use m3_core::store::WorkspacePaths;
 use m3_core::understanding::{self, CompanyUnderstandingRecord};
@@ -78,6 +78,38 @@ impl M2Store {
         }
     }
 
+    /// Resets workspace-scoped P1 discovery and P2/P3 company state when switching workspaces,
+    /// invalidating any in-flight reads from the previous workspace before reloading.
+    pub fn reset_for_workspace(self, paths: WorkspacePaths, initial_ticker: String) {
+        self.discovery_gen
+            .set(self.discovery_gen.get_untracked().wrapping_add(1));
+        self.discovery_feed.set(None);
+        self.discovery_error.set(None);
+        self.discovery_loading.set(false);
+        self.discovery_excluded.set(Vec::new());
+        self.clear_company_m2_state();
+        self.hydrate_startup(paths, initial_ticker);
+    }
+
+    /// Coordinates P1 discovery reads with exclusive DuckDB writers (`universe_syncing` /
+    /// `inbox_catching_up`): defers DuckDB opens while a writer holds the database so neither
+    /// the reader nor the writer fails with a lock conflict.
+    pub fn refresh_discovery_guarded(
+        self,
+        paths: WorkspacePaths,
+        universe_syncing: bool,
+        inbox_catching_up: bool,
+        offline_reason: Option<String>,
+    ) {
+        if !self.discovery_demo_mode.get_untracked()
+            && !can_open_duckdb_read_only(universe_syncing, inbox_catching_up)
+        {
+            self.discovery_loading.set(false);
+            return;
+        }
+        self.refresh_discovery(paths, universe_syncing, offline_reason);
+    }
+
     /// Loads the read-only P1 discovery feed off-thread without creating or mutating any
     /// personal workspace files (`watchlist.json`, `dossiers/`, `journal.json`, `m3.duckdb`).
     pub fn refresh_discovery(
@@ -134,6 +166,17 @@ impl M2Store {
 
     /// Hides a discovery candidate in-memory (strictly read-only; never mutates `watchlist.json`).
     pub fn exclude_discovery_ticker(self, paths: WorkspacePaths, ticker: &str) {
+        self.exclude_discovery_ticker_guarded(paths, ticker, false, false);
+    }
+
+    /// Guarded variant of [`Self::exclude_discovery_ticker`] that coordinates with active DuckDB writers.
+    pub fn exclude_discovery_ticker_guarded(
+        self,
+        paths: WorkspacePaths,
+        ticker: &str,
+        universe_syncing: bool,
+        inbox_catching_up: bool,
+    ) {
         let upper = ticker.trim().to_ascii_uppercase();
         if upper.is_empty() {
             return;
@@ -143,7 +186,7 @@ impl M2Store {
                 list.push(upper);
             }
         });
-        self.refresh_discovery(paths, false, None);
+        self.refresh_discovery_guarded(paths, universe_syncing, inbox_catching_up, None);
     }
 
     /// Loads P2 owner understanding and P3 valuation history for `ticker` off-thread.

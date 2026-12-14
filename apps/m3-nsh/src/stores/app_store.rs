@@ -1621,9 +1621,7 @@ impl AppStore {
             },
         );
     }
-
     // ── Workspace Switch & Settings ──────────────────────────────────────────
-
     pub fn switch_workspace_to(self, dir: &Path) {
         let l = self.lang.get_untracked();
         match app_config::ensure_initialized_workspace(dir)
@@ -1641,6 +1639,8 @@ impl AppStore {
                 self.company_open.set(false);
                 self.onboarding_dismissed.set(false);
                 self.reload_all();
+                let p = self.paths.get_untracked();
+                self.m2.reset_for_workspace(p, String::new());
                 self.refresh_storage_report();
                 self.set_info_notice(format!(
                     "{}: {}",
@@ -1656,7 +1656,6 @@ impl AppStore {
             }
         }
     }
-
     pub fn reset_workspace_to_default(self) {
         let l = self.lang.get_untracked();
         let res = app_config::clear_workspace_root()
@@ -1675,6 +1674,8 @@ impl AppStore {
                 self.company_open.set(false);
                 self.onboarding_dismissed.set(false);
                 self.reload_all();
+                let p = self.paths.get_untracked();
+                self.m2.reset_for_workspace(p, String::new());
                 self.refresh_storage_report();
                 self.set_info_notice(format!(
                     "{}: {}",
@@ -3572,8 +3573,6 @@ impl AppStore {
                     self.universe_sync_progress_detail.set(Some(prog));
                     if became_ready {
                         self.reload_universe_from_lake();
-                        self.m2
-                            .refresh_discovery(self.paths.get_untracked(), true, None);
                     }
                 }
                 UniverseSyncMsg::Finished(res) => {
@@ -3582,16 +3581,17 @@ impl AppStore {
                     self.universe_sync_progress.set(None);
                     self.universe_sync_progress_detail.set(None);
                     let l = self.lang.get_untracked();
-                    let paths = self.paths.get_untracked();
+                    let p = self.paths.get_untracked();
+                    let c = self.inbox_catching_up.get_untracked();
+                    self.m2
+                        .refresh_discovery_guarded(p, false, c, res.as_ref().err().cloned());
                     match res {
                         Ok(report) => {
                             self.reload_universe_from_lake();
-                            self.m2.refresh_discovery(paths, false, None);
                             self.notice
                                 .set(Some(Self::format_universe_sync_banner(&report, l)));
                         }
                         Err(err) => {
-                            self.m2.refresh_discovery(paths, false, Some(err.clone()));
                             self.set_error_notice(match l {
                                 UiLang::Zh => format!("全美股 L0 同步失败：{err}"),
                                 UiLang::En => format!("US Universe L0 sync failed: {err}"),

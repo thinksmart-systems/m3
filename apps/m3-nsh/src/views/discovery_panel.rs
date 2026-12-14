@@ -123,8 +123,11 @@ pub fn discovery_panel(store: AppStore) -> View {
                     ))
                     .child(action_button(l.t("刷新", "Refresh"), false, move || {
                         let paths = store.paths.get_untracked();
-                        let scanning = store.sync_running.get_untracked();
-                        store.m2.refresh_discovery(paths, scanning, None);
+                        let u_sync = store.universe_syncing.get_untracked();
+                        let l1_sync = store.inbox_catching_up.get_untracked();
+                        store
+                            .m2
+                            .refresh_discovery_guarded(paths, u_sync, l1_sync, None);
                     })),
             ),
     );
@@ -326,7 +329,14 @@ fn render_candidate_row(
                         ))
                         .child(action_button(l.t("忽略", "Dismiss"), false, move || {
                             let paths = store.paths.get_untracked();
-                            store.m2.exclude_discovery_ticker(paths, &ticker_ignore);
+                            let u_sync = store.universe_syncing.get_untracked();
+                            let l1_sync = store.inbox_catching_up.get_untracked();
+                            store.m2.exclude_discovery_ticker_guarded(
+                                paths,
+                                &ticker_ignore,
+                                u_sync,
+                                l1_sync,
+                            );
                         })),
                 ),
         )
