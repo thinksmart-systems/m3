@@ -29,7 +29,6 @@ use std::collections::HashMap;
 /// Renders the Event-Driven L1 Briefing Inbox (`⌘1`).
 pub fn inbox_view(store: AppStore) -> impl IntoElement {
     use nsh_ui_sdk::{AgentScope, TabsPartsConfig, use_tabs_parts, with_agent_scope};
-
     let filter_tabs = with_agent_scope(
         AgentScope::section("Workspace")
             .reveal_by(crate::agent_bridge::ids::WORKSPACE_TABS, "inbox"),
@@ -52,7 +51,6 @@ pub fn inbox_view(store: AppStore) -> impl IntoElement {
             ))
         },
     );
-
     view()
         .flex_1()
         .min_h(px(0.0))
@@ -1241,7 +1239,9 @@ fn render_stream_view(store: AppStore, l: UiLang) -> View {
         if show_onboarding {
             content = content.child(onboarding_card(store));
         }
-        content = content.child(render_inbox_empty_lake_state(store, l));
+        content = content
+            .child(crate::views::discovery_panel::discovery_panel(store))
+            .child(render_inbox_empty_lake_state(store, l));
         return view()
             .flex_1()
             .min_h(px(0.0))

@@ -1,0 +1,359 @@
+//! Headless reactive tests for M2 desktop 3-entry convergence and P1–P3 integration.
+
+use crate::stores::{M2Store, PrimaryNavGroup, WorkspaceTab};
+use m3_core::discovery::DiscoveryScanState;
+use m3_core::i18n::UiLang;
+use m3_core::store::WorkspacePaths;
+use m3_core::understanding::{
+    self, ConfirmUnderstandingRequest, JudgmentOrigin, OwnershipWillingness, SixQuestionNotes,
+    UnderstandingLevel,
+};
+use m3_core::valuation_plan::{
+    self, OwnerWaitingPlan, SaveValuationPlanRequest, ValuationScenarioInput,
+};
+use nsh_core::element::{RustCall, RustOp, ToJs, create_root};
+use nsh_core::prelude::{px, size};
+use nsh_core::{ApproxTextEngine, Core, Op};
+use rust_decimal::Decimal;
+use std::cell::RefCell;
+use std::fs;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_empty_workspace(label: &str) -> WorkspacePaths {
+    let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "m3_nsh_m2_test_{label}_{}_{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    WorkspacePaths::from_root(root)
+}
+
+fn run_in_core(core: &mut Core<ApproxTextEngine>, call: u32, f: impl FnOnce() + 'static) {
+    let slot = RefCell::new(Some(f));
+    core.apply(Op::Rust(RustOp {
+        call,
+        run: RustCall::Op(Box::new(move |_| {
+            if let Some(cb) = slot.borrow_mut().take() {
+                cb();
+            }
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .unwrap();
+}
+
+fn pump_until(
+    core: &mut Core<ApproxTextEngine>,
+    pred: impl Fn(&mut Core<ApproxTextEngine>) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pred(core) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for off-thread M2 reactive state"
+        );
+        core.run_component_tasks();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn m2_empty_workspace_discovery_loads_off_thread_without_mutating_watchlist() {
+    let paths = temp_empty_workspace("discovery_readonly");
+    let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
+    let m2_slot: Rc<RefCell<Option<M2Store>>> = Rc::new(RefCell::new(None));
+
+    // 1. Initialize M2Store inside NSH runtime and trigger off-thread P1 discovery.
+    let m2_init = m2_slot.clone();
+    let p1 = paths.clone();
+    run_in_core(&mut core, 1, move || {
+        let (_owner, m2) = create_root(M2Store::new);
+        m2.refresh_discovery(p1, false, None);
+        *m2_init.borrow_mut() = Some(m2);
+    });
+
+    let m2_poll = m2_slot.clone();
+    pump_until(&mut core, move |c| {
+        let ready = Rc::new(RefCell::new(false));
+        let r = ready.clone();
+        let m2 = m2_poll.borrow().unwrap();
+        run_in_core(c, 2, move || {
+            *r.borrow_mut() = !m2.discovery_loading.get_untracked()
+                && m2.discovery_feed.get_untracked().is_some();
+        });
+        *ready.borrow()
+    });
+
+    let m2_check = m2_slot.clone();
+    let p2 = paths.clone();
+    run_in_core(&mut core, 3, move || {
+        let m2 = m2_check.borrow().unwrap();
+        let feed = m2.discovery_feed.get_untracked().unwrap();
+        assert!(matches!(feed.state, DiscoveryScanState::Scanning { .. }));
+        assert!(!feed.llm_required);
+        assert!(!feed.mutates_personal_watchlist);
+        // Toggle isolated read-only demo fixture.
+        m2.set_discovery_demo(p2, true);
+    });
+
+    let m2_poll2 = m2_slot.clone();
+    pump_until(&mut core, move |c| {
+        let ready = Rc::new(RefCell::new(false));
+        let r = ready.clone();
+        let m2 = m2_poll2.borrow().unwrap();
+        run_in_core(c, 4, move || {
+            *r.borrow_mut() = !m2.discovery_loading.get_untracked()
+                && m2
+                    .discovery_feed
+                    .get_untracked()
+                    .is_some_and(|f| f.demo_mode);
+        });
+        *ready.borrow()
+    });
+
+    let m2_check2 = m2_slot.clone();
+    let p3 = paths.clone();
+    run_in_core(&mut core, 5, move || {
+        let m2 = m2_check2.borrow().unwrap();
+        let demo = m2.discovery_feed.get_untracked().unwrap();
+        assert_eq!(demo.state, DiscoveryScanState::Ready);
+        assert_eq!(demo.candidates.len(), 1);
+        assert!(demo.candidates[0].is_expensive);
+        assert_eq!(demo.incomplete_skipped.len(), 1);
+        m2.exclude_discovery_ticker(p3, "QHMS");
+    });
+
+    let m2_poll3 = m2_slot.clone();
+    pump_until(&mut core, move |c| {
+        let ready = Rc::new(RefCell::new(false));
+        let r = ready.clone();
+        let m2 = m2_poll3.borrow().unwrap();
+        run_in_core(c, 6, move || {
+            *r.borrow_mut() = !m2.discovery_loading.get_untracked()
+                && m2
+                    .discovery_feed
+                    .get_untracked()
+                    .is_some_and(|f| f.candidates.is_empty());
+        });
+        *ready.borrow()
+    });
+
+    // Personal workbench files must NEVER be created by discovery, demo, or dismiss.
+    assert!(!paths.watchlist_path().exists());
+    assert!(!paths.dossiers_dir().exists());
+    assert!(!paths.journal_path().exists());
+    assert!(!paths.lake_db_path().exists());
+
+    let _ = fs::remove_dir_all(&paths.repo_root);
+}
+
+#[test]
+fn m2_switching_companies_loads_exact_p2_and_p3_records_without_cross_company_bleed() {
+    let paths = temp_empty_workspace("company_isolation");
+
+    // Seed COST with P2 confirmed + P3 waiting plan ($40 willing price).
+    understanding::confirm_understanding(
+        &paths,
+        &ConfirmUnderstandingRequest {
+            ticker: "COST".to_owned(),
+            expected_version: 0,
+            origin: JudgmentOrigin::HumanDirect,
+            understanding: UnderstandingLevel::Understood,
+            willing_to_own: OwnershipWillingness::Yes,
+            notes: SixQuestionNotes {
+                how_it_makes_money: "Membership fees".to_owned(),
+                next_question: Some("Check renewal cohort".to_owned()),
+                ..SixQuestionNotes::default()
+            },
+            change_summary: "COST v1".to_owned(),
+            evidence_snapshot_id: None,
+        },
+    )
+    .unwrap();
+    valuation_plan::save_valuation_plan(
+        &paths,
+        &SaveValuationPlanRequest {
+            ticker: "COST".to_owned(),
+            expected_version: 0,
+            scenarios: vec![ValuationScenarioInput {
+                label: "conservative".to_owned(),
+                per_share_owner_earnings: Some(Decimal::from(3)),
+                multiple: Some(Decimal::from(15)),
+                assumptions_source: "owner".to_owned(),
+                maintenance_capex_note: None,
+            }],
+            waiting_plan: OwnerWaitingPlan {
+                willing_price: Some(Decimal::from(40)),
+                alert_price: Some(Decimal::from(42)),
+                waiting_reason: "Wait for 40".to_owned(),
+                expires_at_ms: None,
+                linked_judgment_version: Some(1),
+                evidence_snapshot_id: None,
+                needs_review: false,
+            },
+            formula_description: None,
+        },
+    )
+    .unwrap();
+
+    // Seed MCO with P2 Understood+No (ineligible) and NO P3 valuation plan.
+    understanding::confirm_understanding(
+        &paths,
+        &ConfirmUnderstandingRequest {
+            ticker: "MCO".to_owned(),
+            expected_version: 0,
+            origin: JudgmentOrigin::HumanDirect,
+            understanding: UnderstandingLevel::Understood,
+            willing_to_own: OwnershipWillingness::No,
+            notes: SixQuestionNotes {
+                rejection_reason: Some("Too cyclical for now".to_owned()),
+                ..SixQuestionNotes::default()
+            },
+            change_summary: "MCO v1".to_owned(),
+            evidence_snapshot_id: None,
+        },
+    )
+    .unwrap();
+
+    let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
+    let m2_slot: Rc<RefCell<Option<M2Store>>> = Rc::new(RefCell::new(None));
+
+    // 1. Load COST off-thread.
+    let m2_init = m2_slot.clone();
+    let p1 = paths.clone();
+    run_in_core(&mut core, 10, move || {
+        let (_owner, m2) = create_root(M2Store::new);
+        m2.load_company_m2_state(p1, "COST");
+        *m2_init.borrow_mut() = Some(m2);
+    });
+
+    let m2_poll = m2_slot.clone();
+    pump_until(&mut core, move |c| {
+        let ready = Rc::new(RefCell::new(false));
+        let r = ready.clone();
+        let m2 = m2_poll.borrow().unwrap();
+        run_in_core(c, 11, move || {
+            *r.borrow_mut() =
+                !m2.understanding_loading.get_untracked() && !m2.valuation_loading.get_untracked();
+        });
+        *ready.borrow()
+    });
+
+    // Assert COST P2+P3 loaded, then immediately switch to MCO.
+    let m2_switch = m2_slot.clone();
+    let p2 = paths.clone();
+    run_in_core(&mut core, 12, move || {
+        let m2 = m2_switch.borrow().unwrap();
+        assert_eq!(
+            m2.understanding_ticker.get_untracked().as_deref(),
+            Some("COST")
+        );
+        let cost_u = m2.understanding_record.get_untracked().unwrap();
+        assert_eq!(cost_u.ticker, "COST");
+        assert!(understanding::is_owner_eligible(&cost_u));
+        let cost_v = m2.valuation_history.get_untracked().unwrap();
+        assert_eq!(cost_v.ticker, "COST");
+        assert_eq!(
+            cost_v.versions.last().unwrap().waiting_plan.willing_price,
+            Some(Decimal::from(40))
+        );
+
+        m2.load_company_m2_state(p2, "MCO");
+        // Immediately cleared on switch so COST never bleeds into MCO while loading.
+        assert!(m2.understanding_record.get_untracked().is_none());
+        assert!(m2.valuation_history.get_untracked().is_none());
+    });
+
+    let m2_poll2 = m2_slot.clone();
+    pump_until(&mut core, move |c| {
+        let ready = Rc::new(RefCell::new(false));
+        let r = ready.clone();
+        let m2 = m2_poll2.borrow().unwrap();
+        run_in_core(c, 13, move || {
+            *r.borrow_mut() =
+                !m2.understanding_loading.get_untracked() && !m2.valuation_loading.get_untracked();
+        });
+        *ready.borrow()
+    });
+
+    let m2_verify = m2_slot.clone();
+    run_in_core(&mut core, 14, move || {
+        let m2 = m2_verify.borrow().unwrap();
+        assert_eq!(
+            m2.understanding_ticker.get_untracked().as_deref(),
+            Some("MCO")
+        );
+        let mco_u = m2.understanding_record.get_untracked().unwrap();
+        assert_eq!(mco_u.ticker, "MCO");
+        assert!(!understanding::is_owner_eligible(&mco_u));
+        assert!(m2.valuation_history.get_untracked().is_none());
+    });
+
+    let _ = fs::remove_dir_all(&paths.repo_root);
+}
+
+#[test]
+fn m2_primary_nav_maps_cleanly_to_three_groups_preserving_all_workspace_tabs() {
+    assert_eq!(
+        PrimaryNavGroup::all(),
+        [
+            PrimaryNavGroup::Today,
+            PrimaryNavGroup::Company,
+            PrimaryNavGroup::PortfolioReview,
+        ]
+    );
+    assert_eq!(PrimaryNavGroup::Today.label_for(UiLang::Zh), "今天");
+    assert_eq!(PrimaryNavGroup::Company.label_for(UiLang::Zh), "公司");
+    assert_eq!(
+        PrimaryNavGroup::PortfolioReview.label_for(UiLang::Zh),
+        "组合与复盘"
+    );
+
+    // Every non-Settings WorkspaceTab maps cleanly to one of the 3 M2 groups.
+    assert_eq!(
+        PrimaryNavGroup::from_tab(WorkspaceTab::Inbox),
+        Some(PrimaryNavGroup::Today)
+    );
+    assert_eq!(
+        PrimaryNavGroup::from_tab(WorkspaceTab::Universe),
+        Some(PrimaryNavGroup::Today)
+    );
+    assert_eq!(
+        PrimaryNavGroup::from_tab(WorkspaceTab::Baskets),
+        Some(PrimaryNavGroup::Company)
+    );
+    assert_eq!(
+        PrimaryNavGroup::from_tab(WorkspaceTab::Industry),
+        Some(PrimaryNavGroup::Company)
+    );
+    assert_eq!(
+        PrimaryNavGroup::from_tab(WorkspaceTab::Journal),
+        Some(PrimaryNavGroup::PortfolioReview)
+    );
+    assert_eq!(PrimaryNavGroup::from_tab(WorkspaceTab::Settings), None);
+
+    // Contextual secondary views remain reachable under Today and Company.
+    assert_eq!(PrimaryNavGroup::Today.default_tab(), WorkspaceTab::Inbox);
+    assert_eq!(
+        PrimaryNavGroup::Today.contextual_tab(),
+        Some(WorkspaceTab::Universe)
+    );
+    assert_eq!(
+        PrimaryNavGroup::Company.default_tab(),
+        WorkspaceTab::Baskets
+    );
+    assert_eq!(
+        PrimaryNavGroup::Company.contextual_tab(),
+        Some(WorkspaceTab::Industry)
+    );
+    assert_eq!(
+        PrimaryNavGroup::PortfolioReview.default_tab(),
+        WorkspaceTab::Journal
+    );
+}

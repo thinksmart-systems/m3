@@ -75,14 +75,11 @@ use tokio::sync::Notify;
 
 mod secondary_startup;
 use secondary_startup::{SecondaryStartupSnapshot, load_secondary_startup_snapshot};
-
 const AUTO_CATCHUP_INTERVAL: Duration = Duration::from_secs(20 * 60);
-
 enum CatchupMsg {
     Progress(String),
     Finished(Box<Result<EventCatchupReport, String>>),
 }
-
 enum UniverseSyncMsg {
     Progress(UniverseSyncProgress),
     Finished(Box<Result<UniverseSyncReport, String>>),
@@ -94,6 +91,7 @@ pub struct AppStore {
     // ── Global / Shell / Navigation ──────────────────────────────────────────
     pub lang: Signal<UiLang>,
     pub paths: Signal<WorkspacePaths>,
+    pub m2: crate::stores::M2Store,
     pub active_tab: Signal<WorkspaceTab>,
     pub company_open: Signal<bool>,
     pub company_view_tab: Signal<CompanyViewTab>,
@@ -505,18 +503,17 @@ impl AppStore {
         drop(db_opt);
         store.apply_primary_startup_snapshot(primary);
         store.hydrate_secondary_startup_async();
+        store.m2.refresh_discovery(primary_paths, false, None);
         #[cfg(not(test))]
         store.start_proactive_background_loop();
         store
     }
-
     /// Creates a store bound to `paths` and loads synchronous disk/lake snapshots (used by tests).
     pub fn new(paths: WorkspacePaths) -> Self {
         let store = Self::new_empty(paths);
         store.reload_all();
         store
     }
-
     fn new_empty(paths: WorkspacePaths) -> Self {
         let (effective_ch, _) = update::effective_channel();
         let initial_lang = app_config::read_ui_language();
@@ -540,6 +537,7 @@ impl AppStore {
         Self {
             lang: signal(initial_lang),
             paths: signal_with(paths, SignalEquals::Never),
+            m2: crate::stores::M2Store::new(),
             active_tab: signal(WorkspaceTab::Inbox),
             company_open: signal(false),
             company_view_tab: signal(CompanyViewTab::FinancialsMemo),
@@ -1041,6 +1039,7 @@ impl AppStore {
             self.selected_research_runs.set(Vec::new());
             self.selected_peers.set(None);
             self.selected_similar_hits.set(Vec::new());
+            self.m2.clear_company_m2_state();
             return;
         }
         let switched = !self
@@ -1048,6 +1047,7 @@ impl AppStore {
             .get_untracked()
             .eq_ignore_ascii_case(trimmed);
         let paths = self.paths.get_untracked();
+        self.m2.load_company_m2_state(paths.clone(), trimmed);
         self.selected_ticker.set(trimmed.to_owned());
         self.alan_handle.with(|opt| {
             if let Some(handle) = opt {

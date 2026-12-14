@@ -27,6 +27,59 @@ pub enum WorkspaceTab {
     Settings,
 }
 
+/// Converged M2 three-entry primary navigation groups (`docs/munger-workflow.md`).
+///
+/// Maps the 5 legacy `WorkspaceTab` views cleanly into 3 calm top-level user journeys
+/// while preserving all existing tab variants, keyboard shortcuts, and agent bridge IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimaryNavGroup {
+    /// 今天 / Today — Briefing, Inbox, P1 First-Run Discovery, and contextual Universe search.
+    Today,
+    /// 公司 / Company — Circle & Company Research Desk (P2/P3), with contextual Industry comparison.
+    Company,
+    /// 组合与复盘 / Portfolio & Review — Decision Journal, Baskets/Holdings, and rejected history.
+    PortfolioReview,
+}
+
+impl PrimaryNavGroup {
+    pub const fn all() -> [Self; 3] {
+        [Self::Today, Self::Company, Self::PortfolioReview]
+    }
+
+    pub const fn from_tab(tab: WorkspaceTab) -> Option<Self> {
+        match tab {
+            WorkspaceTab::Inbox | WorkspaceTab::Universe => Some(Self::Today),
+            WorkspaceTab::Baskets | WorkspaceTab::Industry => Some(Self::Company),
+            WorkspaceTab::Journal => Some(Self::PortfolioReview),
+            WorkspaceTab::Settings => None,
+        }
+    }
+
+    pub const fn default_tab(self) -> WorkspaceTab {
+        match self {
+            Self::Today => WorkspaceTab::Inbox,
+            Self::Company => WorkspaceTab::Baskets,
+            Self::PortfolioReview => WorkspaceTab::Journal,
+        }
+    }
+
+    pub const fn contextual_tab(self) -> Option<WorkspaceTab> {
+        match self {
+            Self::Today => Some(WorkspaceTab::Universe),
+            Self::Company => Some(WorkspaceTab::Industry),
+            Self::PortfolioReview => None,
+        }
+    }
+
+    pub fn label_for(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::Today => lang.t("今天", "Today"),
+            Self::Company => lang.t("公司", "Company"),
+            Self::PortfolioReview => lang.t("组合与复盘", "Portfolio & Review"),
+        }
+    }
+}
+
 /// Active subview tab inside the Company Dossier / Research Desk overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CompanyViewTab {
