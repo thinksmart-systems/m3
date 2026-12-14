@@ -29,8 +29,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::alan_client::{
-    AppEvent, M3AlanBackend, M3WorkstreamKind, TempDefinitionDir, spawn_m3_runtime,
-    translate_app_event,
+    AppEvent, M3AlanBackend, M3WorkstreamKind, TempDefinitionDir, read_agent_usage,
+    spawn_m3_runtime, translate_app_event,
 };
 use crate::alan_connection;
 use crate::alan_session::{self, AlanMessageRole, PersistedAlanMessage};
@@ -671,60 +671,18 @@ impl M3InterrogatorHandle {
                                                 fs_worker.refresh();
                                                 runtime_fs.refresh();
                                                 let prompt = compose_interrogation_turn(&ticker, &name, bucket, &question);
-                                                match runtime.client().submit_text(&prompt).await {
-                                                    Ok(sub_id) => push_event(
-                                                        &events_worker,
-                                                        InterrogatorEvent::UserSubmitted {
-                                                            submission_id: sub_id,
-                                                            prompt: question,
-                                                        },
-                                                    ),
-                                                    Err(err) => push_event(
-                                                        &events_worker,
-                                                        InterrogatorEvent::Error {
-                                                            message: format!("提交 Alan 问题失败: {err:#}"),
-                                                        },
-                                                    ),
-                                                }
+                                                submit_live_turn(&runtime.client(), &events_worker, &prompt, question).await;
                                             }
                                             InterrogatorCommand::SubmitScoped { scope, lang, question } => {
                                                 fs_worker.refresh();
                                                 runtime_fs.refresh();
                                                 let prompt = scope.compose_interrogation_turn(&worker_paths, lang, &question);
-                                                match runtime.client().submit_text(&prompt).await {
-                                                    Ok(sub_id) => push_event(
-                                                        &events_worker,
-                                                        InterrogatorEvent::UserSubmitted {
-                                                            submission_id: sub_id,
-                                                            prompt: question,
-                                                        },
-                                                    ),
-                                                    Err(err) => push_event(
-                                                        &events_worker,
-                                                        InterrogatorEvent::Error {
-                                                            message: format!("提交 Alan 问题失败: {err:#}"),
-                                                        },
-                                                    ),
-                                                }
+                                                submit_live_turn(&runtime.client(), &events_worker, &prompt, question).await;
                                             }
                                             InterrogatorCommand::SubmitPrompt { display_prompt, full_prompt } => {
                                                 fs_worker.refresh();
                                                 runtime_fs.refresh();
-                                                match runtime.client().submit_text(&full_prompt).await {
-                                                    Ok(sub_id) => push_event(
-                                                        &events_worker,
-                                                        InterrogatorEvent::UserSubmitted {
-                                                            submission_id: sub_id,
-                                                            prompt: display_prompt,
-                                                        },
-                                                    ),
-                                                    Err(err) => push_event(
-                                                        &events_worker,
-                                                        InterrogatorEvent::Error {
-                                                            message: format!("提交 Alan 问题失败: {err:#}"),
-                                                        },
-                                                    ),
-                                                }
+                                                submit_live_turn(&runtime.client(), &events_worker, &full_prompt, display_prompt).await;
                                             }
                                             InterrogatorCommand::Interrupt => {
                                                 let _ = runtime.client().interrupt(None).await;
@@ -740,6 +698,17 @@ impl M3InterrogatorHandle {
                                         let Ok(ev) = ev_res else {
                                             break;
                                         };
+                                        if matches!(
+                                            ev,
+                                            AppEvent::TurnFinished { .. }
+                                                | AppEvent::AgentSettled { .. }
+                                        ) && let Some((in_tok, out_tok)) =
+                                            read_agent_usage(&runtime.client()).await
+                                            && let Ok(mut guard) = usage_worker.lock()
+                                        {
+                                            guard.0 = guard.0.max(in_tok);
+                                            guard.1 = guard.1.max(out_tok);
+                                        }
                                         if matches!(ev, AppEvent::AgentSettled { .. }) {
                                             continue;
                                         }
@@ -872,6 +841,29 @@ fn push_event(sink: &EventSink, event: InterrogatorEvent) {
     }
     if let Some(notify) = &sink.notify {
         notify.notify_one();
+    }
+}
+
+async fn submit_live_turn(
+    client: &crate::alan_client::AlanAppClient,
+    sink: &EventSink,
+    full_prompt: &str,
+    display_prompt: String,
+) {
+    match client.submit_text(full_prompt).await {
+        Ok(sub_id) => push_event(
+            sink,
+            InterrogatorEvent::UserSubmitted {
+                submission_id: sub_id,
+                prompt: display_prompt,
+            },
+        ),
+        Err(err) => push_event(
+            sink,
+            InterrogatorEvent::Error {
+                message: format!("提交 Alan 问题失败: {err:#}"),
+            },
+        ),
     }
 }
 

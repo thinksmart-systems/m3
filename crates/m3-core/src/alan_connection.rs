@@ -275,6 +275,160 @@ fn secrets_toml_path(host_root: &Path) -> PathBuf {
     host_root.join("credentials/secrets.toml")
 }
 
+fn managed_auth_json_path(host_root: &Path) -> PathBuf {
+    host_root.join("auth.json")
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ManagedAuthAccount {
+    #[serde(default)]
+    email: Option<String>,
+}
+
+/// Subset of Alan's Host Store `auth.json` (both v2 `*_accounts` maps and legacy v1 slots).
+#[derive(Debug, Default, Deserialize)]
+struct ManagedAuthFile {
+    #[serde(default)]
+    chatgpt: Option<ManagedAuthAccount>,
+    #[serde(default)]
+    google: Option<ManagedAuthAccount>,
+    #[serde(default)]
+    chatgpt_accounts: BTreeMap<String, ManagedAuthAccount>,
+    #[serde(default)]
+    google_accounts: BTreeMap<String, ManagedAuthAccount>,
+}
+
+impl ManagedAuthFile {
+    fn chatgpt_account(&self, credential_id: Option<&str>) -> Option<&ManagedAuthAccount> {
+        if let Some(cid) = credential_id
+            && let Some(acct) = self.chatgpt_accounts.get(cid)
+        {
+            return Some(acct);
+        }
+        self.chatgpt_accounts
+            .get("chatgpt")
+            .or_else(|| {
+                if credential_id.is_none() {
+                    self.chatgpt_accounts.values().next()
+                } else {
+                    None
+                }
+            })
+            .or(self.chatgpt.as_ref())
+    }
+
+    fn google_account(&self, credential_id: Option<&str>) -> Option<&ManagedAuthAccount> {
+        if let Some(cid) = credential_id
+            && let Some(acct) = self.google_accounts.get(cid)
+        {
+            return Some(acct);
+        }
+        self.google_accounts
+            .get("google")
+            .or_else(|| {
+                if credential_id.is_none() {
+                    self.google_accounts.values().next()
+                } else {
+                    None
+                }
+            })
+            .or(self.google.as_ref())
+    }
+}
+
+fn load_managed_auth(host_root: &Path) -> ManagedAuthFile {
+    let path = managed_auth_json_path(host_root);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return ManagedAuthFile::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn resolve_adc_credentials_path() -> Option<PathBuf> {
+    const GCLOUD_ADC_FILE: &str = "application_default_credentials.json";
+    if let Some(explicit) = std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS") {
+        let path = PathBuf::from(explicit);
+        if !path.as_os_str().is_empty() && path.is_file() {
+            return Some(path);
+        }
+    }
+    if let Some(cloudsdk_dir) = std::env::var_os("CLOUDSDK_CONFIG") {
+        let path = PathBuf::from(cloudsdk_dir).join(GCLOUD_ADC_FILE);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(xdg).join("gcloud").join(GCLOUD_ADC_FILE);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(home)
+            .join(".config/gcloud")
+            .join(GCLOUD_ADC_FILE);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn resolve_profile_readiness(
+    provider_raw: &str,
+    credential_id: Option<&str>,
+    profile_id: &str,
+    project_id: Option<&str>,
+    secrets: &SecretsToml,
+    managed_auth: &ManagedAuthFile,
+) -> (bool, Option<String>) {
+    let secret_key = credential_id.unwrap_or(profile_id);
+    let secret_hint = secrets
+        .secrets
+        .get(secret_key)
+        .and_then(|s| mask_secret_hint(s));
+
+    match AlanConnectionProvider::parse(provider_raw).ok() {
+        Some(AlanConnectionProvider::Chatgpt) => {
+            if let Some(acct) = managed_auth.chatgpt_account(credential_id) {
+                let hint = acct
+                    .email
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("OAuth")
+                    .to_owned();
+                (true, Some(hint))
+            } else {
+                (false, None)
+            }
+        }
+        Some(AlanConnectionProvider::GoogleVertex) => {
+            if let Some(hint) = secret_hint {
+                return (true, Some(hint));
+            }
+            let managed_google = managed_auth.google_account(credential_id);
+            let adc_ready = managed_google.is_some() || resolve_adc_credentials_path().is_some();
+            let email = managed_google
+                .and_then(|g| g.email.as_deref())
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            let hint = match (email, project_id) {
+                (Some(e), Some(pid)) => Some(format!("{e} · {pid}")),
+                (Some(e), None) => Some(e.to_owned()),
+                (None, Some(pid)) => Some(format!("ADC · {pid}")),
+                (None, None) => Some("ADC".to_owned()),
+            };
+            (adc_ready && project_id.is_some(), hint)
+        }
+        Some(AlanConnectionProvider::Magpie) => {
+            (true, secret_hint.or_else(|| Some("Local".to_owned())))
+        }
+        _ => (secret_hint.is_some(), secret_hint),
+    }
+}
+
 fn sanitize_profile_id(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     ensure!(!trimmed.is_empty(), "Profile ID must not be empty");
@@ -370,20 +524,30 @@ pub fn list_alan_connection_status_in(
 ) -> Result<AlanConnectionStatus> {
     let conns = load_connections(system_root)?;
     let secrets = load_secrets(host_root).unwrap_or_default();
+    let managed_auth = load_managed_auth(host_root);
     let default_profile = conns.default_profile.clone();
 
     let mut profiles = Vec::with_capacity(conns.profiles.len());
     for (id, prof) in &conns.profiles {
-        let cred_key = prof.credential_id.as_deref().unwrap_or(id.as_str());
-        let secret = secrets.secrets.get(cred_key).map(String::as_str);
-        let masked_hint = secret.and_then(mask_secret_hint);
-        let has_secret = masked_hint.is_some();
+        let project_id = prof
+            .settings
+            .get("project_id")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let (has_secret, masked_hint) = resolve_profile_readiness(
+            &prof.provider,
+            prof.credential_id.as_deref(),
+            id,
+            project_id.as_deref(),
+            &secrets,
+            &managed_auth,
+        );
         profiles.push(AlanConnectionProfileSummary {
             id: id.clone(),
             provider: prof.provider.clone(),
             model: prof.settings.get("model").cloned(),
             base_url: prof.settings.get("base_url").cloned(),
-            project_id: prof.settings.get("project_id").cloned(),
+            project_id,
             location: prof.settings.get("location").cloned(),
             has_secret,
             masked_hint,
@@ -477,7 +641,16 @@ pub fn save_alan_connection_in(
     }
     write_toml_atomic(&connections_toml_path(system_root), &conns, false)?;
 
-    let masked_hint = effective_secret.as_deref().and_then(mask_secret_hint);
+    let managed_auth = load_managed_auth(host_root);
+    let credential_id = effective_secret.as_ref().map(|_| profile_id.clone());
+    let (has_secret, masked_hint) = resolve_profile_readiness(
+        req.provider.as_str(),
+        credential_id.as_deref(),
+        &profile_id,
+        effective_project_id.as_deref(),
+        &secrets,
+        &managed_auth,
+    );
     Ok(AlanConnectionProfileSummary {
         id: profile_id.clone(),
         provider: req.provider.as_str().to_owned(),
@@ -485,7 +658,7 @@ pub fn save_alan_connection_in(
         base_url: effective_base_url,
         project_id: effective_project_id,
         location: effective_location,
-        has_secret: masked_hint.is_some(),
+        has_secret,
         masked_hint,
         is_default: conns.default_profile.as_deref() == Some(profile_id.as_str()),
     })
@@ -803,6 +976,121 @@ mod tests {
         let probe = test_alan_connection_in(&sys, &host, Some("openai-local")).unwrap();
         assert_eq!(probe.status_code, 200);
         let _ = server.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn provider_specific_readiness_handles_oauth_vertex_and_keyless_magpie() {
+        let (root, sys, host) = temp_store_roots("provider_readiness");
+
+        // 1. Keyless local Magpie is immediately ready with "Local" hint.
+        let magpie = save_alan_connection_in(
+            &sys,
+            &host,
+            &SaveAlanConnectionRequest {
+                provider: AlanConnectionProvider::Magpie,
+                profile_id: "magpie-main".to_owned(),
+                model: "default".to_owned(),
+                base_url: None,
+                api_key: None,
+                project_id: None,
+                location: None,
+                set_as_default: false,
+            },
+        )
+        .unwrap();
+        assert!(magpie.has_secret);
+        assert_eq!(magpie.masked_hint.as_deref(), Some("Local"));
+
+        // 2. ChatGPT without auth.json is not ready; with auth.json v2 it is ready.
+        let chatgpt_before = save_alan_connection_in(
+            &sys,
+            &host,
+            &SaveAlanConnectionRequest {
+                provider: AlanConnectionProvider::Chatgpt,
+                profile_id: "chatgpt-main".to_owned(),
+                model: "gpt-5.3-codex".to_owned(),
+                base_url: None,
+                api_key: None,
+                project_id: None,
+                location: None,
+                set_as_default: true,
+            },
+        )
+        .unwrap();
+        assert!(!chatgpt_before.has_secret);
+
+        fs::create_dir_all(&host).unwrap();
+        fs::write(
+            host.join("auth.json"),
+            r#"{
+                "version": 2,
+                "chatgpt_accounts": {
+                    "chatgpt": { "email": "munger@example.com" }
+                },
+                "google_accounts": {
+                    "google": { "email": "vertex@example.com" }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // 3. Vertex AI with managed Google auth + project_id is ready; without project_id is not.
+        save_alan_connection_in(
+            &sys,
+            &host,
+            &SaveAlanConnectionRequest {
+                provider: AlanConnectionProvider::GoogleVertex,
+                profile_id: "vertex-ready".to_owned(),
+                model: "gemini-2.5-flash".to_owned(),
+                base_url: None,
+                api_key: None,
+                project_id: Some("my-gcp-project".to_owned()),
+                location: Some("global".to_owned()),
+                set_as_default: false,
+            },
+        )
+        .unwrap();
+        save_alan_connection_in(
+            &sys,
+            &host,
+            &SaveAlanConnectionRequest {
+                provider: AlanConnectionProvider::GoogleVertex,
+                profile_id: "vertex-no-project".to_owned(),
+                model: "gemini-2.5-flash".to_owned(),
+                base_url: None,
+                api_key: None,
+                project_id: None,
+                location: Some("global".to_owned()),
+                set_as_default: false,
+            },
+        )
+        .unwrap();
+
+        let status = list_alan_connection_status_in(&sys, &host).unwrap();
+        let find = |id: &str| status.profiles.iter().find(|p| p.id == id).unwrap();
+
+        assert!(find("magpie-main").has_secret);
+        assert_eq!(find("magpie-main").masked_hint.as_deref(), Some("Local"));
+
+        assert!(find("chatgpt-main").has_secret);
+        assert_eq!(
+            find("chatgpt-main").masked_hint.as_deref(),
+            Some("munger@example.com")
+        );
+
+        assert!(find("vertex-ready").has_secret);
+        assert_eq!(
+            find("vertex-ready").masked_hint.as_deref(),
+            Some("vertex@example.com · my-gcp-project")
+        );
+
+        assert!(!find("vertex-no-project").has_secret);
+        assert_eq!(
+            find("vertex-no-project").masked_hint.as_deref(),
+            Some("vertex@example.com")
+        );
+
         let _ = fs::remove_dir_all(root);
     }
 }

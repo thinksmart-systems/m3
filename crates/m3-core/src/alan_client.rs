@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::alan_interrogator::{InterrogatorEvent, TuringTapeEntry, TuringTapeKind};
 use crate::app_config::M3Paths;
-use crate::m3_fs::M3WorkbenchFs;
+use crate::m3_fs::{M3FsWritePolicy, M3WorkbenchFs};
 use crate::store::WorkspacePaths;
 
 /// Canonical Alan `--app-id` for Project M3.
@@ -66,13 +66,30 @@ pub enum M3WorkstreamKind {
 
 impl M3WorkstreamKind {
     /// Minimum `/mnt/m3` mount authority required by this workstream.
+    ///
+    /// Company and industry deep research require `MountAccess::ReadWrite` at
+    /// the kernel mount boundary solely to run the read-only DuckDB query
+    /// protocol on `/mnt/m3/lake/query` (`open(ReadWrite) -> write(JSON) ->
+    /// read(result)`); their [`M3WorkbenchFs`] is configured with
+    /// [`M3FsWritePolicy::LakeQueryOnly`] so all dossier draft and fact
+    /// mutations are structurally denied with `ErrorCode::NoAccess`.
     pub fn recommended_mount_access(self) -> MountAccess {
         match self {
-            Self::InteractiveInterrogation => MountAccess::ReadWrite,
+            Self::InteractiveInterrogation
+            | Self::CompanyDeepResearch
+            | Self::IndustryDeepResearch => MountAccess::ReadWrite,
+            Self::ProactiveWatchdog | Self::FeynmanCoach => MountAccess::ReadOnly,
+        }
+    }
+
+    /// Structural write policy enforced inside [`M3WorkbenchFs`] for this workstream.
+    pub fn recommended_fs_write_policy(self) -> M3FsWritePolicy {
+        match self {
+            Self::InteractiveInterrogation => M3FsWritePolicy::DraftsAndLakeQuery,
             Self::CompanyDeepResearch
             | Self::IndustryDeepResearch
             | Self::ProactiveWatchdog
-            | Self::FeynmanCoach => MountAccess::ReadOnly,
+            | Self::FeynmanCoach => M3FsWritePolicy::LakeQueryOnly,
         }
     }
 
@@ -135,14 +152,17 @@ pub fn build_m3_runtime_config(
 }
 
 /// Spawns a lifecycle-bound `alan host serve` instance mounting M3's [`M3WorkbenchFs`]
-/// at `/mnt/m3` with least-privilege [`MountAccess`].
+/// at `/mnt/m3` with least-privilege [`MountAccess`] and [`M3FsWritePolicy`].
 pub async fn spawn_m3_runtime(
     paths: WorkspacePaths,
     workstream: M3WorkstreamKind,
     definition_dir: Option<PathBuf>,
     ephemeral: bool,
 ) -> Result<(AlanRuntime, Arc<M3WorkbenchFs>)> {
-    let fs = Arc::new(M3WorkbenchFs::new(paths));
+    let fs = Arc::new(M3WorkbenchFs::new_with_policy(
+        paths,
+        workstream.recommended_fs_write_policy(),
+    ));
     let fs_dyn: Arc<dyn alan_ap::FileServer> = fs.clone();
     let config = build_m3_runtime_config(definition_dir, ephemeral);
     let runtime = AlanRuntime::spawn_with_server(
@@ -153,6 +173,35 @@ pub async fn spawn_m3_runtime(
     )
     .await?;
     Ok((runtime, fs))
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct AlanUiUsageSnapshot {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
+    session_input_tokens: u64,
+    #[serde(default)]
+    session_output_tokens: u64,
+}
+
+/// Reads cumulative `(input_tokens, output_tokens)` reported by Alan's
+/// AgentFS `{agent_path}/machine/ui/usage` snapshot over `aP`.
+///
+/// Returns `None` when the usage file is not yet populated or unreadable.
+pub async fn read_agent_usage(client: &AlanAppClient) -> Option<(u64, u64)> {
+    let path = format!("{}/machine/ui/usage", client.agent_path());
+    let bytes = client.ap().read_file(&path).await.ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let snap: AlanUiUsageSnapshot = serde_json::from_slice(&bytes).ok()?;
+    Some((
+        snap.session_input_tokens.max(snap.input_tokens),
+        snap.session_output_tokens.max(snap.output_tokens),
+    ))
 }
 
 /// Deterministic mock reply returned by [`M3MockResponder`] in offline tests.
@@ -331,10 +380,13 @@ where
                     }
                 }
 
+                let (input_tokens, output_tokens) =
+                    read_agent_usage(&runtime.client()).await.unwrap_or((0, 0));
+
                 Ok::<M3TurnOutcome, anyhow::Error>(M3TurnOutcome {
                     prose,
-                    input_tokens: 0,
-                    output_tokens: 0,
+                    input_tokens,
+                    output_tokens,
                     completed,
                     error: turn_error,
                 })
@@ -556,14 +608,38 @@ mod tests {
             MountAccess::ReadWrite
         );
         assert_eq!(
+            M3WorkstreamKind::InteractiveInterrogation.recommended_fs_write_policy(),
+            M3FsWritePolicy::DraftsAndLakeQuery
+        );
+        assert_eq!(
             M3WorkstreamKind::CompanyDeepResearch.recommended_mount_access(),
-            MountAccess::ReadOnly
+            MountAccess::ReadWrite
+        );
+        assert_eq!(
+            M3WorkstreamKind::CompanyDeepResearch.recommended_fs_write_policy(),
+            M3FsWritePolicy::LakeQueryOnly
+        );
+        assert_eq!(
+            M3WorkstreamKind::IndustryDeepResearch.recommended_mount_access(),
+            MountAccess::ReadWrite
+        );
+        assert_eq!(
+            M3WorkstreamKind::IndustryDeepResearch.recommended_fs_write_policy(),
+            M3FsWritePolicy::LakeQueryOnly
         );
         assert_eq!(M3WorkstreamKind::CompanyDeepResearch.parallel_lanes(), 4);
         assert_eq!(M3WorkstreamKind::IndustryDeepResearch.parallel_lanes(), 4);
         assert_eq!(
+            M3WorkstreamKind::ProactiveWatchdog.recommended_mount_access(),
+            MountAccess::ReadOnly
+        );
+        assert_eq!(
             M3WorkstreamKind::FeynmanCoach.recommended_mount_access(),
             MountAccess::ReadOnly
+        );
+        assert_eq!(
+            M3WorkstreamKind::FeynmanCoach.recommended_fs_write_policy(),
+            M3FsWritePolicy::LakeQueryOnly
         );
     }
 
@@ -614,5 +690,109 @@ mod tests {
         handle.shutdown().await.unwrap();
         assert!(!sock.exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn read_agent_usage_decodes_machine_ui_usage_over_ap() {
+        use alan_ap::{ErrorCode, Fid, FileKind, FileServer, Offset, OpenMode, Qid, Stat};
+        use alan_app_sdk::ApClient;
+
+        struct UsageStubFs {
+            usage_json: Vec<u8>,
+        }
+
+        #[async_trait::async_trait]
+        impl FileServer for UsageStubFs {
+            async fn walk(
+                &self,
+                _fid: Fid,
+                _newfid: Fid,
+                names: &[String],
+            ) -> Result<Qid, ErrorCode> {
+                if names == ["agent", "root", "machine", "ui", "usage"] {
+                    Ok(Qid {
+                        kind: FileKind::File,
+                        version: 1,
+                        path: 42,
+                    })
+                } else {
+                    Err(ErrorCode::NotFound)
+                }
+            }
+
+            async fn open(&self, _fid: Fid, _mode: OpenMode) -> Result<Qid, ErrorCode> {
+                Ok(Qid {
+                    kind: FileKind::File,
+                    version: 1,
+                    path: 42,
+                })
+            }
+
+            async fn read(
+                &self,
+                _fid: Fid,
+                offset: Offset,
+                count: u32,
+            ) -> Result<Vec<u8>, ErrorCode> {
+                let start = (offset as usize).min(self.usage_json.len());
+                let end = self.usage_json.len().min(start + count as usize);
+                Ok(self.usage_json[start..end].to_vec())
+            }
+
+            async fn write(
+                &self,
+                _fid: Fid,
+                _offset: Offset,
+                _data: &[u8],
+            ) -> Result<u32, ErrorCode> {
+                Err(ErrorCode::NoAccess)
+            }
+
+            async fn clunk(&self, _fid: Fid) -> Result<(), ErrorCode> {
+                Ok(())
+            }
+
+            async fn stat(&self, _fid: Fid) -> Result<Stat, ErrorCode> {
+                Ok(Stat {
+                    qid: Qid {
+                        kind: FileKind::File,
+                        version: 1,
+                        path: 42,
+                    },
+                    length: self.usage_json.len() as u64,
+                    writable: false,
+                    executable: false,
+                    name: "usage".to_owned(),
+                })
+            }
+
+            async fn create(
+                &self,
+                _fid: Fid,
+                _newfid: Fid,
+                _name: &str,
+                _kind: FileKind,
+            ) -> Result<Qid, ErrorCode> {
+                Err(ErrorCode::NoAccess)
+            }
+
+            async fn remove(&self, _fid: Fid) -> Result<(), ErrorCode> {
+                Err(ErrorCode::NoAccess)
+            }
+        }
+
+        let payload = serde_json::json!({
+            "version": 1,
+            "input_tokens": 1_200,
+            "output_tokens": 350,
+            "session_input_tokens": 4_800,
+            "session_output_tokens": 1_150
+        });
+        let fs: Arc<dyn FileServer> = Arc::new(UsageStubFs {
+            usage_json: serde_json::to_vec(&payload).unwrap(),
+        });
+        let client = AlanAppClient::from_ap_client(ApClient::new(fs), "/agent/root");
+        let usage = read_agent_usage(&client).await;
+        assert_eq!(usage, Some((4_800, 1_150)));
     }
 }
