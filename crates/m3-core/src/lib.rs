@@ -6,6 +6,7 @@
 //! DuckDB/Parquet lakehouse storage (`lake`, `lake_l1`, `lake_l2`), Alan orchestration,
 //! and platform-agnostic configuration/update state via [`M3Paths`].
 
+pub mod alan_client;
 pub mod alan_connection;
 pub mod alan_interrogator;
 pub mod alan_session;
@@ -29,6 +30,7 @@ pub mod lake;
 pub mod lake_l1;
 pub mod lake_l2;
 pub mod latent;
+pub mod m3_fs;
 pub mod market;
 pub mod model;
 pub mod proactive;
