@@ -191,6 +191,11 @@ fn parse_write_flags(args: &[String], sub: &str) -> Result<ParsedWriteFlags> {
                     .clone();
             }
             "--snapshot-id" => {
+                if sub == "draft" {
+                    bail!(
+                        "--snapshot-id is only allowed on `m3 understanding confirm`, not `draft`"
+                    );
+                }
                 idx += 1;
                 evidence_snapshot_id = Some(
                     args.get(idx)
@@ -363,7 +368,21 @@ mod tests {
     fn cli_understanding_draft_confirm_reject_ai_and_revoke_flow() {
         let paths = temp_workspace("flow");
 
-        // 1. Draft does not confer eligibility.
+        // 1. Draft does not confer eligibility, and rejects --snapshot-id.
+        assert!(
+            cmd_understanding(
+                &paths,
+                &s(&[
+                    "draft",
+                    "COST",
+                    "--expected-version",
+                    "0",
+                    "--snapshot-id",
+                    "snap-00000001",
+                ]),
+            )
+            .is_err()
+        );
         let draft = cmd_understanding(
             &paths,
             &s(&[

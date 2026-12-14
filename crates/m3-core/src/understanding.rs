@@ -300,11 +300,45 @@ pub fn load_understanding(
     paths: &WorkspacePaths,
     ticker: &str,
 ) -> Result<Option<CompanyUnderstandingRecord>> {
+    let canonical = Ticker::parse(ticker).map_err(anyhow::Error::from)?;
+    let ticker = canonical.as_str();
     let path = understanding_path(paths, ticker)?;
-    if !path.exists() {
-        return Ok(None);
+    load_validated_record(&path, ticker)
+}
+
+fn load_validated_record(
+    path: &std::path::Path,
+    expected_ticker: &str,
+) -> Result<Option<CompanyUnderstandingRecord>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink(),
+                "refusing to read symlinked understanding record `{}`",
+                path.display()
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("inspect understanding record `{}`", path.display()));
+        }
     }
-    let record: CompanyUnderstandingRecord = store::read_json(&path)?;
+    let record: CompanyUnderstandingRecord = store::read_json(path)?;
+    ensure!(
+        record.schema_version == UNDERSTANDING_SCHEMA_VERSION,
+        "unsupported understanding schema_version {} in `{}` (expected {})",
+        record.schema_version,
+        path.display(),
+        UNDERSTANDING_SCHEMA_VERSION
+    );
+    ensure!(
+        record.ticker.eq_ignore_ascii_case(expected_ticker),
+        "understanding record ticker mismatch in `{}`: expected {}, found {}",
+        path.display(),
+        expected_ticker,
+        record.ticker
+    );
     Ok(Some(record))
 }
 
@@ -321,11 +355,8 @@ pub fn save_understanding_draft(
     let path = understanding_path(paths, &ticker)?;
 
     with_understanding_write_lock(paths, || {
-        let mut record = if path.exists() {
-            store::read_json::<CompanyUnderstandingRecord>(&path)?
-        } else {
-            CompanyUnderstandingRecord::empty(ticker.clone())
-        };
+        let mut record = load_validated_record(&path, &ticker)?
+            .unwrap_or_else(|| CompanyUnderstandingRecord::empty(ticker.clone()));
         ensure!(
             record.current_version == req.expected_version,
             "version conflict for {}: expected version {}, actual version {}",
@@ -375,18 +406,21 @@ pub fn confirm_understanding(
 
     let explicit_snapshot = match req.evidence_snapshot_id.as_deref().map(str::trim) {
         Some(id) if !id.is_empty() => {
-            let _ = evidence_snapshot::evidence_snapshot_path(paths, id)?;
+            let verified = evidence_snapshot::verify_evidence_snapshot(paths, id)?;
+            ensure!(
+                verified.ticker.eq_ignore_ascii_case(&ticker),
+                "evidence snapshot `{id}` belongs to {}, not {}",
+                verified.ticker,
+                ticker
+            );
             Some(id.to_owned())
         }
         _ => None,
     };
 
     with_understanding_write_lock(paths, || {
-        let mut record = if path.exists() {
-            store::read_json::<CompanyUnderstandingRecord>(&path)?
-        } else {
-            CompanyUnderstandingRecord::empty(ticker.clone())
-        };
+        let mut record = load_validated_record(&path, &ticker)?
+            .unwrap_or_else(|| CompanyUnderstandingRecord::empty(ticker.clone()));
         ensure!(
             record.current_version == req.expected_version,
             "version conflict for {}: expected version {}, actual version {}",
@@ -455,11 +489,8 @@ pub fn revoke_understanding(
     let path = understanding_path(paths, &ticker)?;
 
     with_understanding_write_lock(paths, || {
-        ensure!(
-            path.exists(),
-            "no understanding record exists for {ticker} to revoke"
-        );
-        let mut record: CompanyUnderstandingRecord = store::read_json(&path)?;
+        let mut record = load_validated_record(&path, &ticker)?
+            .with_context(|| format!("no understanding record exists for {ticker} to revoke"))?;
         ensure!(
             record.current_version == expected_version,
             "version conflict for {}: expected version {}, actual version {}",
@@ -844,6 +875,31 @@ mod tests {
         assert!(mco_revoked.history[1].revoked_at_ms.is_some());
         assert!(mco_revoked.history[1].confirmed_at_ms.is_none());
         assert!(!is_owner_eligible(&mco_revoked));
+
+        // 3. Explicit evidence_snapshot_id must exist, verify, and match the target ticker.
+        assert!(
+            confirm_understanding(
+                &paths,
+                &ConfirmUnderstandingRequest {
+                    ticker: "COST".to_owned(),
+                    expected_version: 0,
+                    origin: JudgmentOrigin::HumanDirect,
+                    understanding: UnderstandingLevel::Understood,
+                    willing_to_own: OwnershipWillingness::Yes,
+                    notes: sample_notes("Missing snapshot test"),
+                    change_summary: "Should fail missing snapshot".to_owned(),
+                    evidence_snapshot_id: Some("missing-snapshot-0001".to_owned()),
+                },
+            )
+            .is_err()
+        );
+
+        // 4. Corrupted schema_version or mismatched ticker on disk is rejected on load.
+        let mco_path = understanding_path(&paths, "MCO").unwrap();
+        let mut tampered: serde_json::Value = store::read_json(&mco_path).unwrap();
+        tampered["ticker"] = serde_json::json!("OTHER");
+        store::write_json_atomic(&mco_path, &tampered).unwrap();
+        assert!(load_understanding(&paths, "MCO").is_err());
 
         let _ = fs::remove_dir_all(&paths.repo_root);
     }
