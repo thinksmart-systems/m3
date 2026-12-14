@@ -9,10 +9,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use alan_os_host::embed::{EmbedEvent, LlmSource, UiInputStatus};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::alan_client::{M3AlanBackend, M3WorkstreamKind, run_m3_single_turn};
 use crate::alan_connection;
 use crate::alan_interrogator;
 use crate::i18n::UiLang;
@@ -451,7 +451,7 @@ pub async fn evaluate_feynman_round_with_alan(
         }
     }
 
-    evaluate_feynman_round_with_llm(paths, prompt, LlmSource::SharedProductCredentials, lang).await
+    evaluate_feynman_round_with_backend(paths, prompt, M3AlanBackend::Live, lang).await
 }
 
 /// Synchronously runs a single lightweight Feynman critique turn using Alan if a default
@@ -489,20 +489,15 @@ pub fn evaluate_feynman_round_blocking(
         }
     }
 
-    evaluate_feynman_round_blocking_with_llm(
-        paths,
-        prompt,
-        LlmSource::SharedProductCredentials,
-        lang,
-    )
+    evaluate_feynman_round_blocking_with_backend(paths, prompt, M3AlanBackend::Live, lang)
 }
 
-/// Synchronously executes a single lightweight Feynman critique turn with an explicit [`LlmSource`].
+/// Synchronously executes a single lightweight Feynman critique turn with an explicit [`M3AlanBackend`].
 /// Safe to call from both sync callers and active Tokio runtimes.
-pub fn evaluate_feynman_round_blocking_with_llm(
+pub fn evaluate_feynman_round_blocking_with_backend(
     paths: &WorkspacePaths,
     prompt: String,
-    llm: LlmSource,
+    backend: M3AlanBackend,
     lang: UiLang,
 ) -> Result<(ParsedFeynmanCritique, Option<String>)> {
     let paths_owned = paths.clone();
@@ -515,10 +510,10 @@ pub fn evaluate_feynman_round_blocking_with_llm(
                     .enable_all()
                     .build()
                     .context("build async runtime for Feynman critique")?;
-                rt.block_on(evaluate_feynman_round_with_llm(
+                rt.block_on(evaluate_feynman_round_with_backend(
                     &paths_owned,
                     prompt,
-                    llm,
+                    backend,
                     lang,
                 ))
             })
@@ -532,20 +527,20 @@ pub fn evaluate_feynman_round_blocking_with_llm(
             .enable_all()
             .build()
             .context("build async runtime for Feynman critique")?;
-        rt.block_on(evaluate_feynman_round_with_llm(
+        rt.block_on(evaluate_feynman_round_with_backend(
             &paths_owned,
             prompt,
-            llm,
+            backend,
             lang,
         ))
     }
 }
 
-/// Internal/testable runner executing a single lightweight Feynman critique turn with an explicit [`LlmSource`].
-pub async fn evaluate_feynman_round_with_llm(
-    _paths: &WorkspacePaths,
+/// Internal/testable runner executing a single lightweight Feynman critique turn with an explicit [`M3AlanBackend`].
+pub async fn evaluate_feynman_round_with_backend(
+    paths: &WorkspacePaths,
     prompt: String,
-    llm: LlmSource,
+    backend: M3AlanBackend,
     lang: UiLang,
 ) -> Result<(ParsedFeynmanCritique, Option<String>)> {
     anyhow::ensure!(
@@ -557,92 +552,36 @@ pub async fn evaluate_feynman_round_with_llm(
         )
     );
 
-    let app = alan_interrogator::boot_m3_feynman_embedded(llm, lang)
-        .await
-        .map_err(|err| {
-            anyhow::anyhow!(
-                "{}",
-                alan_interrogator::friendly_m3_credentials_error(&format!("{err:#}"))
-            )
-        })?;
+    let system_prompt = lang.t(
+        "你是 Project-M3 的苏格拉底费曼教练。仅根据用户回答给出严厉、具体的 JSON 点评，不调用外部写工具，严禁给出买卖建议。",
+        "You are Project-M3's Socratic Feynman Coach. Return a strict, concrete JSON critique of the user's defense without modifying files or giving buy/sell advice.",
+    );
 
-    let client = app.root_agent();
-    let mut stream = match client.event_stream().await {
-        Ok(stream) => stream,
-        Err(err) => {
-            let _ = app.shutdown().await;
-            return Err(err).context("打开 Alan 费曼审讯事件流失败");
-        }
-    };
+    let outcome = run_m3_single_turn(
+        paths,
+        &backend,
+        M3WorkstreamKind::FeynmanCoach,
+        system_prompt,
+        &prompt,
+        Duration::from_secs(DEFAULT_FEYNMAN_EVAL_TIMEOUT_SECS),
+        |_| {},
+    )
+    .await
+    .map_err(|err| {
+        anyhow::anyhow!(
+            "{}",
+            alan_interrogator::friendly_m3_credentials_error(&format!("{err:#}"))
+        )
+    })?;
 
-    let submission_id = match client.submit_text(prompt).await {
-        Ok(id) => id,
-        Err(err) => {
-            let _ = app.shutdown().await;
-            return Err(anyhow::anyhow!(
-                "{}",
-                alan_interrogator::friendly_m3_credentials_error(&format!("{err:#}"))
-            ));
-        }
-    };
+    if !outcome.completed {
+        let msg = outcome
+            .error
+            .unwrap_or_else(|| "Alan Feynman turn did not complete".to_owned());
+        anyhow::bail!("{}", alan_interrogator::friendly_m3_credentials_error(&msg));
+    }
 
-    let mut content = String::new();
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_secs(DEFAULT_FEYNMAN_EVAL_TIMEOUT_SECS);
-    let loop_res: Result<()> = loop {
-        let ev = match tokio::time::timeout_at(deadline, stream.next_event()).await {
-            Ok(Ok(ev)) => ev,
-            Ok(Err(err)) => break Err(err).context("Alan 费曼事件流中断"),
-            Err(_) => {
-                break Err(anyhow::anyhow!(
-                    "{}",
-                    lang.t("Alan 费曼点评超时。", "Alan Feynman critique timed out.")
-                ));
-            }
-        };
-
-        match ev {
-            EmbedEvent::TextDelta { chunk, .. } => {
-                content.push_str(&chunk);
-            }
-            EmbedEvent::PendingRequest { request_id, .. } => {
-                let _ = client
-                    .respond_request(&request_id, "denied: non-interactive feynman critique")
-                    .await;
-            }
-            EmbedEvent::Error {
-                message,
-                recoverable,
-            } => {
-                if !recoverable {
-                    break Err(anyhow::anyhow!(
-                        "{}",
-                        alan_interrogator::friendly_m3_credentials_error(&message)
-                    ));
-                }
-            }
-            EmbedEvent::TurnFinished {
-                submission_id: sid,
-                status,
-                error,
-            } if sid == submission_id => {
-                if status != UiInputStatus::Completed {
-                    let msg = error.unwrap_or_else(|| format!("状态 {status:?}"));
-                    break Err(anyhow::anyhow!(
-                        "{}",
-                        alan_interrogator::friendly_m3_credentials_error(&msg)
-                    ));
-                }
-                break Ok(());
-            }
-            _ => {}
-        }
-    };
-
-    let _ = app.shutdown().await;
-    loop_res?;
-
-    let trimmed = content.trim().to_owned();
+    let trimmed = outcome.prose.trim().to_owned();
     let parsed = parse_feynman_critique(&trimmed);
     let raw_opt = (!trimmed.is_empty()).then_some(trimmed);
     Ok((parsed, raw_opt))
@@ -1074,10 +1013,9 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::alan_client::M3MockReply;
     use crate::industry::IndustryStatus;
     use crate::model::{HumanJudgment, Latticework};
-    use alan_llm::{GenerationResponse, MockLlmProvider, TokenUsage};
-    use alan_os_host::embed::LlmClient;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1363,44 +1301,33 @@ Please sharpen round 2.
     }
 
     #[test]
-    fn evaluate_feynman_round_with_mock_llm_parses_structured_turn() {
+    fn evaluate_feynman_round_with_mock_backend_parses_structured_turn() {
         let paths = temp_workspace("mock_llm");
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let provider = MockLlmProvider::new().with_responses(vec![GenerationResponse {
-            content: r#"```json
+        let backend = M3AlanBackend::mock_fn(|_| {
+            Ok(M3MockReply {
+                text: r#"```json
 {
   "critique": "Strong grasp of switching costs, but capex intensity needs verification.",
   "blind_spots": ["Assumes zero pricing pushback"],
   "suggested_falsification_metrics": ["ROIC drops below 18%"]
 }
 ```"#
-                .to_string(),
-            thinking: None,
-            thinking_signature: None,
-            redacted_thinking: Vec::new(),
-            tool_calls: Vec::new(),
-            usage: Some(TokenUsage {
-                prompt_tokens: 120,
-                cached_prompt_tokens: None,
-                completion_tokens: 45,
-                total_tokens: 165,
-                reasoning_tokens: None,
+                    .to_string(),
+                input_tokens: 120,
+                output_tokens: 45,
                 ..Default::default()
-            }),
-            finish_reason: None,
-            warnings: Vec::new(),
-            provider_response_id: None,
-            provider_response_status: None,
-        }]);
+            })
+        });
 
         let (parsed, raw) = rt
-            .block_on(evaluate_feynman_round_with_llm(
+            .block_on(evaluate_feynman_round_with_backend(
                 &paths,
                 "Evaluate my answer".to_owned(),
-                LlmSource::Client(LlmClient::new(provider.clone())),
+                backend,
                 UiLang::En,
             ))
             .unwrap();
@@ -1413,49 +1340,30 @@ Please sharpen round 2.
         );
         assert!(raw.is_some());
 
-        // Verify lightweight Feynman config registers zero heavy `m3_*` external tools.
-        let recorded = provider.recorded_requests();
-        assert_eq!(recorded.len(), 1);
-        assert!(
-            !recorded[0].tools.iter().any(|t| t.name.starts_with("m3_")),
-            "expected no m3_* tools in lightweight Feynman boot, got {:?}",
-            recorded[0]
-                .tools
-                .iter()
-                .map(|t| &t.name)
-                .collect::<Vec<_>>()
-        );
-
         let _ = fs::remove_dir_all(&paths.repo_root);
     }
 
     #[tokio::test]
     async fn evaluate_feynman_round_blocking_runs_cleanly_inside_tokio_runtime() {
         let paths = temp_workspace("blocking_in_tokio");
-        let provider = MockLlmProvider::new().with_responses(vec![GenerationResponse {
-            content: r#"```json
+        let backend = M3AlanBackend::mock_fn(|_| {
+            Ok(M3MockReply {
+                text: r#"```json
 {
   "critique": "Clear unit economics.",
   "blind_spots": ["Customer churn sensitivity"],
   "suggested_falsification_metrics": ["Net retention < 105%"]
 }
 ```"#
-                .to_string(),
-            thinking: None,
-            thinking_signature: None,
-            redacted_thinking: Vec::new(),
-            tool_calls: Vec::new(),
-            usage: None,
-            finish_reason: None,
-            warnings: Vec::new(),
-            provider_response_id: None,
-            provider_response_status: None,
-        }]);
+                    .to_string(),
+                ..Default::default()
+            })
+        });
 
-        let (parsed, raw) = evaluate_feynman_round_blocking_with_llm(
+        let (parsed, raw) = evaluate_feynman_round_blocking_with_backend(
             &paths,
             "Evaluate my answer".to_owned(),
-            LlmSource::Client(LlmClient::new(provider)),
+            backend,
             UiLang::En,
         )
         .unwrap();

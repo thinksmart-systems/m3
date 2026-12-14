@@ -15,20 +15,16 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::time::Duration;
 
-use alan_os_host::embed::{
-    EmbedEvent, EmbeddedAlan, LlmSource, SessionOptions, SystemPromptMode, UiInputStatus,
-};
 use anyhow::{Context, Result};
 use chrono::{Datelike, NaiveDate, TimeZone, Utc};
 use duckdb::{Connection, OptionalExt, ToSql, params, params_from_iter};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+use crate::alan_client::{M3AlanBackend, M3WorkstreamKind, run_m3_single_turn};
 use crate::alan_connection;
-use crate::alan_interrogator::{M3WorkbenchFs, boot_m3_embedded};
 use crate::budget;
 use crate::i18n::UiLang;
 use crate::lake::LakeDb;
@@ -1040,16 +1036,16 @@ pub async fn run_l15_circle_triage(
     limit: usize,
     dry_run: bool,
 ) -> Result<TriageRunSummary> {
-    run_l15_circle_triage_with_llm(paths, lake, limit, dry_run, None).await
+    run_l15_circle_triage_with_backend(paths, lake, limit, dry_run, None).await
 }
 
-/// Testable L1.5 Circle Filing Watchdog entrypoint accepting an explicit `LlmSource`.
-pub async fn run_l15_circle_triage_with_llm(
+/// Testable L1.5 Circle Filing Watchdog entrypoint accepting an explicit [`M3AlanBackend`].
+pub async fn run_l15_circle_triage_with_backend(
     paths: &WorkspacePaths,
     lake: &LakeDb,
     limit: usize,
     dry_run: bool,
-    llm_override: Option<(LlmSource, String)>,
+    backend_override: Option<(M3AlanBackend, String)>,
 ) -> Result<TriageRunSummary> {
     ensure_proactive_schema(&lake.conn)?;
 
@@ -1142,19 +1138,16 @@ pub async fn run_l15_circle_triage_with_llm(
         return Ok(summary);
     }
 
-    let (llm_source, model_used) = match llm_override {
+    let (backend, model_used) = match backend_override {
         Some(pair) => pair,
         None => match resolve_ready_alan_model()? {
-            Some(model_name) => (LlmSource::SharedProductCredentials, model_name),
+            Some(model_name) => (M3AlanBackend::Live, model_name),
             None => {
                 summary.skipped_no_connection = pending_signals.len().min(limit);
                 return Ok(summary);
             }
         },
     };
-
-    let mut llm_source_opt = Some(llm_source);
-    let mut alan_app: Option<EmbeddedAlan> = None;
 
     for (idx, sig) in pending_signals.iter().enumerate() {
         if summary.evaluated >= limit {
@@ -1180,18 +1173,6 @@ pub async fn run_l15_circle_triage_with_llm(
             break;
         }
 
-        if alan_app.is_none() {
-            let Some(src) = llm_source_opt.take() else {
-                break;
-            };
-            let fs = Arc::new(M3WorkbenchFs::new(paths.clone()));
-            alan_app = Some(boot_m3_embedded(paths.clone(), fs, src).await?);
-        }
-
-        let Some(app) = alan_app.as_ref() else {
-            break;
-        };
-
         let ticker = sig.primary_ticker.trim().to_ascii_uppercase();
         let dossier = store::load_dossier(paths, &ticker).ok().flatten();
         let report = store::load_or_recompute_ticker(paths, &ticker).ok();
@@ -1201,7 +1182,7 @@ pub async fn run_l15_circle_triage_with_llm(
         let sys_prompt = "你是 Project-M3 的 Alan L1.5 能力圈公告守望者。\
                           严禁调用任何工具，严禁心算或篡改财务数字，仅输出一段严格合法的 JSON 对象。";
         let (raw_text, in_tokens, out_tokens) =
-            run_single_alan_turn(app, sys_prompt, prompt).await?;
+            run_single_alan_turn(paths, &backend, sys_prompt, prompt).await?;
         let total_tokens = in_tokens.saturating_add(out_tokens);
         let cost_usd = budget::estimate_cost_usd(&budget_cfg, in_tokens, out_tokens);
         let record = parse_l15_triage_response(
@@ -1215,12 +1196,6 @@ pub async fn run_l15_circle_triage_with_llm(
         );
         lake.upsert_signal_triage(&record)?;
         tally_record(&mut summary, &record);
-    }
-
-    if let Some(app) = alan_app
-        && let Err(err) = app.shutdown().await
-    {
-        log::warn!("Alan shutdown warning after L1.5 triage: {err:#}");
     }
 
     Ok(summary)
@@ -1481,28 +1456,29 @@ pub async fn generate_and_save_briefing(
     lang: UiLang,
     allow_llm_summary: bool,
 ) -> Result<CircleBriefing> {
-    generate_and_save_briefing_with_llm(paths, lake, period, lang, allow_llm_summary, None).await
+    generate_and_save_briefing_with_backend(paths, lake, period, lang, allow_llm_summary, None)
+        .await
 }
 
-/// Testable briefing generator accepting an explicit `LlmSource`.
-pub async fn generate_and_save_briefing_with_llm(
+/// Testable briefing generator accepting an explicit [`M3AlanBackend`].
+pub async fn generate_and_save_briefing_with_backend(
     paths: &WorkspacePaths,
     lake: &LakeDb,
     period: BriefingPeriod,
     lang: UiLang,
     allow_llm_summary: bool,
-    llm_override: Option<LlmSource>,
+    backend_override: Option<M3AlanBackend>,
 ) -> Result<CircleBriefing> {
     ensure_proactive_schema(&lake.conn)?;
     let mut briefing = build_deterministic_briefing(paths, lake, period, lang)?;
 
     if !briefing.is_quiet && allow_llm_summary {
-        let llm_opt = match llm_override {
-            Some(llm) => Some(llm),
-            None => resolve_ready_alan_model()?.map(|_| LlmSource::SharedProductCredentials),
+        let backend_opt = match backend_override {
+            Some(b) => Some(b),
+            None => resolve_ready_alan_model()?.map(|_| M3AlanBackend::Live),
         };
 
-        if let Some(llm_source) = llm_opt {
+        if let Some(backend) = backend_opt {
             let now_ms = briefing.generated_at_ms;
             let budget_cfg = budget::load_budget_config(paths)?;
             let (monthly_tokens, monthly_usd) = combined_monthly_usage(lake, now_ms)?;
@@ -1515,8 +1491,6 @@ pub async fn generate_and_save_briefing_with_llm(
             );
 
             if gate.allowed {
-                let fs = Arc::new(M3WorkbenchFs::new(paths.clone()));
-                let app = boot_m3_embedded(paths.clone(), fs, llm_source).await?;
                 let sys_prompt = match lang {
                     UiLang::Zh => {
                         "你是 Project-M3 的 Alan（查理·芒格派研究幕僚）。严禁调用工具，严禁自行编造或改写任何数字；请用不超过 160 字给出冷静、克制的执行摘要。"
@@ -1526,10 +1500,7 @@ pub async fn generate_and_save_briefing_with_llm(
                     }
                 };
                 let user_prompt = compose_briefing_summary_prompt(&briefing, lang);
-                let turn_res = run_single_alan_turn(&app, sys_prompt, user_prompt).await;
-                if let Err(err) = app.shutdown().await {
-                    log::warn!("Alan shutdown warning after briefing summary: {err:#}");
-                }
+                let turn_res = run_single_alan_turn(paths, &backend, sys_prompt, user_prompt).await;
                 if let Ok((raw_summary, in_tok, out_tok)) = turn_res {
                     let trimmed = raw_summary.trim();
                     if !trimmed.is_empty() {
@@ -1615,93 +1586,28 @@ fn compose_briefing_summary_prompt(briefing: &CircleBriefing, lang: UiLang) -> S
 }
 
 async fn run_single_alan_turn(
-    app: &EmbeddedAlan,
+    paths: &WorkspacePaths,
+    backend: &M3AlanBackend,
     system_prompt: &str,
     user_prompt: String,
 ) -> Result<(String, u64, u64)> {
-    let opts = SessionOptions::default().with_system_prompt_mode(SystemPromptMode::Replace {
-        prompt: system_prompt.to_owned(),
-    });
-    let session = app
-        .spawn_child_session(app.root_pid(), opts)
-        .await
-        .context("failed to spawn Alan child session")?;
-
-    let client = session.client();
-    let res = drive_single_turn_session(client, user_prompt).await;
-    if let Err(err) = session.close().await {
-        log::warn!("Alan child session close warning: {err:#}");
+    let outcome = run_m3_single_turn(
+        paths,
+        backend,
+        M3WorkstreamKind::ProactiveWatchdog,
+        system_prompt,
+        &user_prompt,
+        Duration::from_secs(PROACTIVE_SESSION_TIMEOUT_SECS),
+        |_| {},
+    )
+    .await?;
+    if !outcome.completed {
+        let msg = outcome
+            .error
+            .unwrap_or_else(|| "proactive Alan turn did not complete".to_owned());
+        anyhow::bail!("{msg}");
     }
-    res
-}
-
-async fn drive_single_turn_session(
-    client: &alan_os_host::embed::RootAgentClient,
-    user_prompt: String,
-) -> Result<(String, u64, u64)> {
-    let mut stream = client
-        .event_stream()
-        .await
-        .context("failed to open Alan event stream")?;
-    let submission_id = client
-        .submit_text(user_prompt)
-        .await
-        .context("failed to submit proactive Alan prompt")?;
-
-    let mut content = String::new();
-    let mut input_tokens = 0u64;
-    let mut output_tokens = 0u64;
-
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_secs(PROACTIVE_SESSION_TIMEOUT_SECS);
-    loop {
-        let ev = tokio::time::timeout_at(deadline, stream.next_event())
-            .await
-            .context("Alan proactive turn timed out")??;
-        match ev {
-            EmbedEvent::TextDelta { chunk, .. } => {
-                if !chunk.is_empty() {
-                    content.push_str(&chunk);
-                }
-            }
-            EmbedEvent::Usage { usage, .. } => {
-                input_tokens = input_tokens.max(usage.session_input_tokens.max(usage.input_tokens));
-                output_tokens =
-                    output_tokens.max(usage.session_output_tokens.max(usage.output_tokens));
-            }
-            EmbedEvent::PendingRequest { request_id, .. } => {
-                let _ = client
-                    .respond_request(&request_id, "denied: non-interactive proactive run")
-                    .await;
-            }
-            EmbedEvent::Error {
-                message,
-                recoverable,
-            } => {
-                if !recoverable {
-                    anyhow::bail!("{message}");
-                }
-            }
-            EmbedEvent::TurnFinished {
-                submission_id: finished_id,
-                status,
-                error,
-            } if finished_id == submission_id => {
-                if status != UiInputStatus::Completed {
-                    let msg = error.unwrap_or_else(|| format!("status {status:?}"));
-                    anyhow::bail!("{msg}");
-                }
-                break;
-            }
-            EmbedEvent::ThinkingDelta { .. }
-            | EmbedEvent::ToolStarted { .. }
-            | EmbedEvent::ToolProgress { .. }
-            | EmbedEvent::ToolFinished { .. }
-            | EmbedEvent::TurnFinished { .. } => {}
-        }
-    }
-
-    Ok((content, input_tokens, output_tokens))
+    Ok((outcome.prose, outcome.input_tokens, outcome.output_tokens))
 }
 
 fn resolve_ready_alan_model() -> Result<Option<String>> {
@@ -1802,6 +1708,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::alan_client::M3MockReply;
     use crate::budget::BudgetConfig;
     use crate::lake_l1::{LakeEventRow, SignalEvidence, SignalStatus};
     use crate::model::{
@@ -1809,10 +1716,9 @@ mod tests {
         HumanJudgment, Latticework, PriceSnapshot, RawCompanyFactsSummary, ValuationAssumptions,
         WatchlistFile,
     };
-    use alan_llm::{GenerationResponse, MockLlmProvider, TokenUsage};
-    use alan_os_host::embed::LlmClient;
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::Mutex;
 
     struct TempWorkspace {
         root: PathBuf,
@@ -1943,26 +1849,21 @@ mod tests {
         store::save_journal(paths, &journal).unwrap();
     }
 
-    fn text_response(text: &str) -> GenerationResponse {
-        GenerationResponse {
-            content: text.to_owned(),
-            thinking: None,
-            thinking_signature: None,
-            redacted_thinking: Vec::new(),
-            tool_calls: Vec::new(),
-            usage: Some(TokenUsage {
-                prompt_tokens: 100,
-                cached_prompt_tokens: None,
-                completion_tokens: 40,
-                total_tokens: 140,
-                reasoning_tokens: None,
+    fn mock_sequence_backend(responses: Vec<&'static str>) -> M3AlanBackend {
+        let queue = Mutex::new(std::collections::VecDeque::from(responses));
+        M3AlanBackend::mock_fn(move |_| {
+            let text = queue
+                .lock()
+                .ok()
+                .and_then(|mut q| q.pop_front())
+                .unwrap_or_default();
+            Ok(M3MockReply {
+                text: text.to_owned(),
+                input_tokens: 100,
+                output_tokens: 40,
                 ..Default::default()
-            }),
-            finish_reason: Some("stop".to_owned()),
-            warnings: Vec::new(),
-            provider_response_id: None,
-            provider_response_status: None,
-        }
+            })
+        })
     }
 
     fn sample_signal(signal_id: &str, ticker: &str, kind: SignalKind) -> SignalInboxRow {
@@ -2168,24 +2069,17 @@ mod tests {
         ];
         lake.upsert_signals(&signals).unwrap();
 
-        let provider = MockLlmProvider::new().with_responses(vec![
-            text_response(
-                r#"{"verdict":"noise","headline":"Routine filing","rationale":"No thesis impact","matched_metrics":[],"suggested_metrics":["Renewal rate < 90%"],"quotes":[]}"#,
-            ),
-            text_response(
-                r#"{"verdict":"falsification_alert","headline":"Margin thesis alert","rationale":"Gross margin dropped 450 bps","matched_metrics":["Premortem"],"suggested_metrics":[],"quotes":[]}"#,
-            ),
+        let backend = mock_sequence_backend(vec![
+            r#"{"verdict":"noise","headline":"Routine filing","rationale":"No thesis impact","matched_metrics":[],"suggested_metrics":["Renewal rate < 90%"],"quotes":[]}"#,
+            r#"{"verdict":"falsification_alert","headline":"Margin thesis alert","rationale":"Gross margin dropped 450 bps","matched_metrics":["Premortem"],"suggested_metrics":[],"quotes":[]}"#,
         ]);
 
-        let summary = run_l15_circle_triage_with_llm(
+        let summary = run_l15_circle_triage_with_backend(
             &ws.paths,
             &lake,
             10,
             false,
-            Some((
-                LlmSource::Client(LlmClient::new(provider)),
-                "mock-model".to_owned(),
-            )),
+            Some((backend, "mock-model".to_owned())),
         )
         .await
         .unwrap();
@@ -2208,15 +2102,12 @@ mod tests {
         assert!(lake.list_research_runs(None, 10).unwrap().is_empty());
 
         // Re-running skips already-triaged signals.
-        let rerun = run_l15_circle_triage_with_llm(
+        let rerun = run_l15_circle_triage_with_backend(
             &ws.paths,
             &lake,
             10,
             false,
-            Some((
-                LlmSource::Client(LlmClient::new(MockLlmProvider::new())),
-                "mock-model".to_owned(),
-            )),
+            Some((mock_sequence_backend(vec![]), "mock-model".to_owned())),
         )
         .await
         .unwrap();
@@ -2232,15 +2123,12 @@ mod tests {
             ..BudgetConfig::default()
         };
         budget::save_budget_config(&ws.paths, &tight_cfg).unwrap();
-        let blocked = run_l15_circle_triage_with_llm(
+        let blocked = run_l15_circle_triage_with_backend(
             &ws.paths,
             &lake,
             10,
             false,
-            Some((
-                LlmSource::Client(LlmClient::new(MockLlmProvider::new())),
-                "mock-model".to_owned(),
-            )),
+            Some((mock_sequence_backend(vec![]), "mock-model".to_owned())),
         )
         .await
         .unwrap();
@@ -2264,13 +2152,13 @@ mod tests {
         lake.ensure_l1_schema(&ws.paths).unwrap();
         ensure_proactive_schema(&lake.conn).unwrap();
 
-        let quiet_briefing = generate_and_save_briefing_with_llm(
+        let quiet_briefing = generate_and_save_briefing_with_backend(
             &ws.paths,
             &lake,
             BriefingPeriod::Daily,
             UiLang::En,
             true,
-            Some(LlmSource::Client(LlmClient::new(MockLlmProvider::new()))),
+            Some(mock_sequence_backend(vec![])),
         )
         .await
         .unwrap();
@@ -2317,16 +2205,16 @@ mod tests {
         )
         .unwrap();
 
-        let active_provider = MockLlmProvider::new().with_response(text_response(
+        let active_backend = mock_sequence_backend(vec![
             "COST entered the strike zone with an 8-K fee disclosure; verify renewal elasticity before acting.",
-        ));
-        let active_briefing = generate_and_save_briefing_with_llm(
+        ]);
+        let active_briefing = generate_and_save_briefing_with_backend(
             &ws.paths,
             &lake,
             BriefingPeriod::Daily,
             UiLang::En,
             true,
-            Some(LlmSource::Client(LlmClient::new(active_provider))),
+            Some(active_backend),
         )
         .await
         .unwrap();
@@ -2340,13 +2228,13 @@ mod tests {
         assert_eq!(lake.count_briefing_summaries_today(now).unwrap(), 1);
 
         // Second run same day hits daily_briefing_summary_quota = 1 and uses 0 extra LLM tokens.
-        let quota_limited = generate_and_save_briefing_with_llm(
+        let quota_limited = generate_and_save_briefing_with_backend(
             &ws.paths,
             &lake,
             BriefingPeriod::Weekly,
             UiLang::Zh,
             true,
-            Some(LlmSource::Client(LlmClient::new(MockLlmProvider::new()))),
+            Some(mock_sequence_backend(vec![])),
         )
         .await
         .unwrap();
@@ -2360,7 +2248,7 @@ mod tests {
             &ws.paths,
             vec![sample_company("COST", Bucket::Watch, "0000909832")],
         );
-        let watch_briefing = generate_and_save_briefing_with_llm(
+        let watch_briefing = generate_and_save_briefing_with_backend(
             &ws.paths,
             &lake,
             BriefingPeriod::Daily,

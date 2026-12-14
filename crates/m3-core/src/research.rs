@@ -1,9 +1,9 @@
-//! L2 Multi-perspective Deep Research orchestrator built on `EmbeddedAlan` child sessions.
+//! L2 Multi-perspective Deep Research orchestrator built on `alan-app-sdk` (`/mnt/m3` RO).
 //!
 //! - Enforces a hard pre-flight budget gate (`budget::evaluate_budget_gate` + `LakeDb::monthly_budget_usage`)
-//!   before booting `EmbeddedAlan` or invoking any LLM.
-//! - Spawns 4 parallel child analyst sessions (`Moat`, `Accounting`, `LatentPeers`, `Premortem`)
-//!   via `EmbeddedAlan::spawn_child_session(app.root_pid(), ...)` constrained by [`M3ToolPolicyHook`].
+//!   before launching any Alan analyst session or invoking any LLM.
+//! - Runs 4 parallel analyst sessions (`Moat`, `Accounting`, `LatentPeers`, `Premortem`)
+//!   over `alan-app-sdk` with `/mnt/m3` mounted read-only (`MountAccess::ReadOnly`).
 //! - Synthesizes deterministic financial facts (`store::recompute_ticker` / `LakeDb::query_peers`),
 //!   `SignalEvidence` citations (`LakeDb::search_similar` / `doc_chunks`), and the 4 analyst perspectives
 //!   into an atomic Living Research Memo at `workbench/memos/<SAFE_TICKER>.md`, preserving any
@@ -12,20 +12,17 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
-use alan_os_host::embed::{
-    EmbedEvent, EmbeddedAlan, LlmSource, SessionOptions, SystemPromptMode, UiInputStatus,
-};
 use anyhow::{Context, Result};
 use duckdb::params;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::alan_interrogator::{M3WorkbenchFs, boot_m3_embedded, friendly_m3_credentials_error};
+use crate::alan_client::{AppEvent, M3AlanBackend, M3WorkstreamKind, run_m3_single_turn};
+use crate::alan_interrogator::friendly_m3_credentials_error;
 use crate::budget::{self, BudgetConfig};
 use crate::lake::{LakeDb, PeerComparison, UniverseRow};
 use crate::lake_l1::{SignalEvidence, SimilarSearchFilter};
@@ -182,20 +179,20 @@ pub fn load_research_memo(paths: &WorkspacePaths, ticker: &str) -> Option<String
 }
 
 /// Executes a Deep Research run using the user's configured `alan` connection profile
-/// (`LlmSource::SharedProductCredentials`) after enforcing the hard pre-flight budget gate.
+/// (`M3AlanBackend::Live`) after enforcing the hard pre-flight budget gate.
 pub fn run_deep_research(
     paths: &WorkspacePaths,
     req: &DeepResearchRequest,
     event_tx: Option<Sender<DeepResearchEvent>>,
 ) -> Result<DeepResearchResult> {
-    run_deep_research_with_llm(paths, req, LlmSource::SharedProductCredentials, event_tx)
+    run_deep_research_with_backend(paths, req, M3AlanBackend::Live, event_tx)
 }
 
-/// Executes a Deep Research run with an explicit [`LlmSource`] (production credentials or `MockLlmProvider`).
-pub fn run_deep_research_with_llm(
+/// Executes a Deep Research run with an explicit [`M3AlanBackend`] (live `alan-app-sdk` or deterministic mock).
+pub fn run_deep_research_with_backend(
     paths: &WorkspacePaths,
     req: &DeepResearchRequest,
-    llm: LlmSource,
+    llm: M3AlanBackend,
     event_tx: Option<Sender<DeepResearchEvent>>,
 ) -> Result<DeepResearchResult> {
     let ticker = req.ticker.trim().to_ascii_uppercase();
@@ -214,7 +211,7 @@ pub fn run_deep_research_with_llm(
     let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
     let run_id = format!("dr-{ticker}-{started_at_ms}-{seq}");
 
-    // 1. Hard pre-flight budget gate BEFORE booting EmbeddedAlan or invoking any LLM.
+    // 1. Hard pre-flight budget gate BEFORE launching Alan or invoking any LLM.
     // Reclaim any stale zombie `running` runs first so crashed runs never masquerade as active.
     let budget_cfg = budget::load_budget_config(paths)?;
     let db = LakeDb::open(paths)?;
@@ -281,7 +278,7 @@ pub fn run_deep_research_with_llm(
         });
     }
 
-    // 2. Insert `Running` row in `research_runs`, then drop RW LakeDb before booting EmbeddedAlan
+    // 2. Insert `Running` row in `research_runs`, then drop RW LakeDb before launching Alan.
     // so read-only Lakehouse tools (`LakeDb::open_read_only_if_exists`) never hit an RW/RO lock conflict.
     let model_label = model_label_for_llm(&llm);
     db.insert_research_run(&ResearchRunRow {
@@ -311,7 +308,7 @@ pub fn run_deep_research_with_llm(
         },
     );
 
-    // 3. Boot EmbeddedAlan & run 4 parallel child analyst sessions on a dedicated runtime thread.
+    // 3. Launch 4 parallel analyst sessions via `alan-app-sdk` on a dedicated runtime thread.
     let batch_outcome = run_parallel_sessions(
         paths.clone(),
         ticker.clone(),
@@ -539,13 +536,10 @@ fn normalize_trigger(raw: &str) -> String {
     }
 }
 
-fn model_label_for_llm(llm: &LlmSource) -> String {
+fn model_label_for_llm(llm: &M3AlanBackend) -> String {
     match llm {
-        LlmSource::SharedProductCredentials => "connection-service-default".to_owned(),
-        LlmSource::IsolatedHostStore => "isolated-host-store".to_owned(),
-        LlmSource::Client(_) => "embedded-llm-client".to_owned(),
-        LlmSource::SharedProvider(_) => "shared-llm-provider".to_owned(),
-        LlmSource::Factory(_) => "custom-llm-factory".to_owned(),
+        M3AlanBackend::Live => "connection-service-default".to_owned(),
+        M3AlanBackend::Mock(_) => "mock-alan-backend".to_owned(),
     }
 }
 
@@ -618,7 +612,7 @@ fn run_parallel_sessions(
     paths: WorkspacePaths,
     ticker: String,
     focus: Option<String>,
-    llm: LlmSource,
+    backend: M3AlanBackend,
     event_tx: Option<Sender<DeepResearchEvent>>,
 ) -> Result<SessionBatchOutput> {
     let handle = std::thread::Builder::new()
@@ -632,44 +626,40 @@ fn run_parallel_sessions(
                 .context("无法创建 Deep Research Tokio 运行时")?;
 
             rt.block_on(async move {
-                let fs = Arc::new(M3WorkbenchFs::new(paths.clone()));
-                let app = boot_m3_embedded(paths.clone(), fs, llm).await?;
-
                 let (r_moat, r_acc, r_peers, r_pre) = tokio::join!(
                     run_single_perspective(
-                        &app,
+                        &paths,
+                        &backend,
                         DeepResearchPerspective::Moat,
                         &ticker,
                         focus.as_deref(),
                         &event_tx,
                     ),
                     run_single_perspective(
-                        &app,
+                        &paths,
+                        &backend,
                         DeepResearchPerspective::Accounting,
                         &ticker,
                         focus.as_deref(),
                         &event_tx,
                     ),
                     run_single_perspective(
-                        &app,
+                        &paths,
+                        &backend,
                         DeepResearchPerspective::LatentPeers,
                         &ticker,
                         focus.as_deref(),
                         &event_tx,
                     ),
                     run_single_perspective(
-                        &app,
+                        &paths,
+                        &backend,
                         DeepResearchPerspective::Premortem,
                         &ticker,
                         focus.as_deref(),
                         &event_tx,
                     ),
                 );
-
-                let shutdown_res = app.shutdown().await;
-                if let Err(err) = shutdown_res {
-                    log::warn!("EmbeddedAlan shutdown warning during deep research: {err:#}");
-                }
 
                 let mut outcomes = Vec::with_capacity(4);
                 let mut session_errors = Vec::new();
@@ -715,7 +705,8 @@ fn run_parallel_sessions(
 }
 
 async fn run_single_perspective(
-    app: &EmbeddedAlan,
+    paths: &WorkspacePaths,
+    backend: &M3AlanBackend,
     perspective: DeepResearchPerspective,
     ticker: &str,
     focus: Option<&str>,
@@ -732,71 +723,29 @@ async fn run_single_perspective(
         },
     );
 
-    let opts = SessionOptions::default().with_system_prompt_mode(SystemPromptMode::Replace {
-        prompt: perspective_system_prompt(perspective),
-    });
-    let session = app
-        .spawn_child_session(app.root_pid(), opts)
-        .await
-        .with_context(|| format!("创建子会话 {perspective_id} 失败"))?;
-
-    let result =
-        drive_perspective_session(session.client(), perspective, ticker, focus, event_tx).await;
-
-    if let Err(err) = session.close().await {
-        log::warn!("关闭子会话 {perspective_id} 时发生警告: {err:#}");
-    }
-
-    result
-}
-
-async fn drive_perspective_session(
-    client: &alan_os_host::embed::RootAgentClient,
-    perspective: DeepResearchPerspective,
-    ticker: &str,
-    focus: Option<&str>,
-    event_tx: &Option<Sender<DeepResearchEvent>>,
-) -> Result<PerspectiveOutcome> {
-    let perspective_id = perspective.id().to_owned();
-    let label = perspective.title_cn().to_owned();
-
-    let mut stream = client
-        .event_stream()
-        .await
-        .with_context(|| format!("打开子会话 {perspective_id} 事件流失败"))?;
-
+    let system_prompt = perspective_system_prompt(perspective);
     let prompt = compose_perspective_prompt(perspective, ticker, focus);
-    let submission_id = client
-        .submit_text(prompt)
-        .await
-        .with_context(|| format!("向子会话 {perspective_id} 提交任务失败"))?;
-
-    let mut content = String::new();
     let mut tools_used = Vec::new();
     let mut seen_tools = HashSet::new();
-    let mut input_tokens: u64 = 0;
-    let mut output_tokens: u64 = 0;
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(DEFAULT_SESSION_TIMEOUT_SECS);
-    loop {
-        let ev = tokio::time::timeout_at(deadline, stream.next_event())
-            .await
-            .with_context(|| format!("子会话 {perspective_id} 执行超时"))??;
-
-        match ev {
-            EmbedEvent::TextDelta { chunk, .. } => {
-                if !chunk.is_empty() {
-                    content.push_str(&chunk);
-                    emit_event(
-                        event_tx,
-                        DeepResearchEvent::PerspectiveDelta {
-                            perspective: perspective_id.clone(),
-                            chunk,
-                        },
-                    );
-                }
+    let outcome = run_m3_single_turn(
+        paths,
+        backend,
+        M3WorkstreamKind::CompanyDeepResearch,
+        &system_prompt,
+        &prompt,
+        Duration::from_secs(DEFAULT_SESSION_TIMEOUT_SECS),
+        |ev| match ev {
+            AppEvent::TextDelta { chunk, .. } if !chunk.is_empty() => {
+                emit_event(
+                    event_tx,
+                    DeepResearchEvent::PerspectiveDelta {
+                        perspective: perspective_id.clone(),
+                        chunk: chunk.clone(),
+                    },
+                );
             }
-            EmbedEvent::ToolStarted { name, title, .. } => {
+            AppEvent::ToolStarted { name, title, .. } => {
                 if seen_tools.insert(name.clone()) {
                     tools_used.push(name.clone());
                 }
@@ -804,12 +753,12 @@ async fn drive_perspective_session(
                     event_tx,
                     DeepResearchEvent::ToolStarted {
                         perspective: perspective_id.clone(),
-                        name,
-                        title,
+                        name: name.clone(),
+                        title: title.clone(),
                     },
                 );
             }
-            EmbedEvent::ToolFinished { name, status, .. } => {
+            AppEvent::ToolFinished { name, status, .. } => {
                 if seen_tools.insert(name.clone()) {
                     tools_used.push(name.clone());
                 }
@@ -817,47 +766,24 @@ async fn drive_perspective_session(
                     event_tx,
                     DeepResearchEvent::ToolFinished {
                         perspective: perspective_id.clone(),
-                        name,
-                        status,
+                        name: name.clone(),
+                        status: status.clone(),
                     },
                 );
             }
-            EmbedEvent::Usage { usage, .. } => {
-                input_tokens = input_tokens.max(usage.session_input_tokens.max(usage.input_tokens));
-                output_tokens =
-                    output_tokens.max(usage.session_output_tokens.max(usage.output_tokens));
-            }
-            EmbedEvent::PendingRequest { request_id, .. } => {
-                let _ = client
-                    .respond_request(&request_id, "denied: non-interactive deep research")
-                    .await;
-            }
-            EmbedEvent::Error {
-                message,
-                recoverable,
-            } => {
-                if !recoverable {
-                    anyhow::bail!("{message}");
-                }
-            }
-            EmbedEvent::TurnFinished {
-                submission_id: finished_id,
-                status,
-                error,
-            } if finished_id == submission_id => {
-                if status != UiInputStatus::Completed {
-                    let msg = error.unwrap_or_else(|| format!("状态 {status:?}"));
-                    anyhow::bail!("{msg}");
-                }
-                break;
-            }
-            EmbedEvent::ThinkingDelta { .. }
-            | EmbedEvent::ToolProgress { .. }
-            | EmbedEvent::TurnFinished { .. } => {}
-        }
+            _ => {}
+        },
+    )
+    .await?;
+
+    if !outcome.completed {
+        let msg = outcome
+            .error
+            .unwrap_or_else(|| format!("子会话 {perspective_id} 未完成"));
+        anyhow::bail!("{msg}");
     }
 
-    let trimmed_content = content.trim().to_owned();
+    let trimmed_content = outcome.prose.trim().to_owned();
     let summary_chars = trimmed_content.chars().count();
     emit_event(
         event_tx,
@@ -872,8 +798,8 @@ async fn drive_perspective_session(
         title: label,
         content: trimmed_content,
         tools_used,
-        input_tokens,
-        output_tokens,
+        input_tokens: outcome.input_tokens,
+        output_tokens: outcome.output_tokens,
     })
 }
 
@@ -1404,7 +1330,7 @@ fn write_text_atomic(dest: &std::path::Path, content: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::alan_interrogator::M3ToolPolicyHook;
+    use crate::alan_client::{M3MockReply, MountAccess};
     use crate::budget::BudgetConfig;
     use crate::lake_l1::{DocChunkRow, LakeEventRow, LakeFilingRow};
     use crate::latent::local_embed;
@@ -1413,10 +1339,7 @@ mod tests {
         FieldProvenance, HumanJudgment, Latticework, PriceSnapshot, RawCompanyFactsSummary,
         ValuationAssumptions, WatchlistFile,
     };
-    use alan_agent_engine::tools::ToolCapability;
-    use alan_llm::{GenerationResponse, MockLlmProvider, TokenUsage, ToolCall};
-    use alan_os_host::embed::{HookDecision, LlmClient, ToolPolicyHook};
-    use serde_json::json;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
 
     fn temp_workspace(tag: &str) -> (PathBuf, WorkspacePaths) {
@@ -1654,58 +1577,6 @@ mod tests {
         (dir, paths)
     }
 
-    fn tool_call_response(
-        id: &str,
-        name: &str,
-        arguments: serde_json::Value,
-    ) -> GenerationResponse {
-        GenerationResponse {
-            content: String::new(),
-            thinking: None,
-            thinking_signature: None,
-            redacted_thinking: Vec::new(),
-            tool_calls: vec![ToolCall {
-                id: Some(id.to_string()),
-                name: name.to_string(),
-                arguments,
-            }],
-            usage: Some(TokenUsage {
-                prompt_tokens: 20,
-                cached_prompt_tokens: None,
-                completion_tokens: 10,
-                total_tokens: 30,
-                reasoning_tokens: None,
-                ..Default::default()
-            }),
-            finish_reason: Some("tool_calls".to_string()),
-            warnings: Vec::new(),
-            provider_response_id: None,
-            provider_response_status: None,
-        }
-    }
-
-    fn text_response(text: &str) -> GenerationResponse {
-        GenerationResponse {
-            content: text.to_string(),
-            thinking: None,
-            thinking_signature: None,
-            redacted_thinking: Vec::new(),
-            tool_calls: Vec::new(),
-            usage: Some(TokenUsage {
-                prompt_tokens: 35,
-                cached_prompt_tokens: None,
-                completion_tokens: 25,
-                total_tokens: 60,
-                reasoning_tokens: None,
-                ..Default::default()
-            }),
-            finish_reason: Some("stop".to_string()),
-            warnings: Vec::new(),
-            provider_response_id: None,
-            provider_response_status: None,
-        }
-    }
-
     #[test]
     fn deep_research_runs_four_parallel_perspectives_streams_events_preserves_human_notes_and_logs_run()
      {
@@ -1717,17 +1588,28 @@ mod tests {
         fs::create_dir_all(memo_path.parent().unwrap()).unwrap();
         fs::write(&memo_path, existing_memo).unwrap();
 
-        let provider = MockLlmProvider::new()
-            .with_responses(vec![
-                tool_call_response("c1", "m3_report", json!({"ticker": "AAPL"})),
-                tool_call_response("c2", "m3_dossier", json!({"ticker": "AAPL"})),
-                tool_call_response("c3", "m3_peer_percentiles", json!({"ticker": "AAPL", "limit": 5})),
-                tool_call_response("c4", "m3_semantic_neighbors", json!({"ticker": "AAPL", "limit": 5})),
-                tool_call_response("c5", "m3_events_for_ticker", json!({"ticker": "AAPL"})),
-            ])
-            .with_response(text_response(
-                "已核对 AAPL 确定性报告 [report:AAPL]、XBRL 溯源 [xbrl:AAPL] 与审讯档案 [dossier:AAPL]。",
-            ));
+        let backend = M3AlanBackend::mock_fn(|_| {
+            Ok(M3MockReply {
+                text: "已核对 AAPL 确定性报告 [report:AAPL]、XBRL 溯源 [xbrl:AAPL] 与审讯档案 [dossier:AAPL]。"
+                    .to_owned(),
+                events: vec![
+                    AppEvent::ToolStarted {
+                        call_id: "c1".into(),
+                        name: "read_file".into(),
+                        title: "/mnt/m3/computed/AAPL.json".into(),
+                    },
+                    AppEvent::ToolFinished {
+                        call_id: "c1".into(),
+                        name: "read_file".into(),
+                        status: "completed".into(),
+                        preview: Some("AAPL computed report".into()),
+                    },
+                ],
+                input_tokens: 35,
+                output_tokens: 25,
+                error: None,
+            })
+        });
 
         let (tx, rx) = mpsc::channel();
         let req = DeepResearchRequest {
@@ -1736,13 +1618,7 @@ mod tests {
             trigger: "manual".into(),
         };
 
-        let result = run_deep_research_with_llm(
-            &paths,
-            &req,
-            LlmSource::Client(LlmClient::new(provider.clone())),
-            Some(tx),
-        )
-        .unwrap();
+        let result = run_deep_research_with_backend(&paths, &req, backend, Some(tx)).unwrap();
 
         assert_eq!(result.status, "completed");
         assert_eq!(result.ticker, "AAPL");
@@ -1835,16 +1711,21 @@ mod tests {
         };
         budget::save_budget_config(&paths1, &cfg1).unwrap();
 
-        let provider1 = MockLlmProvider::new();
+        let calls1 = std::sync::Arc::new(AtomicUsize::new(0));
+        let calls1_c = std::sync::Arc::clone(&calls1);
+        let backend1 = M3AlanBackend::mock_fn(move |_| {
+            calls1_c.fetch_add(1, Ordering::SeqCst);
+            Ok(M3MockReply::default())
+        });
         let (tx1, rx1) = mpsc::channel();
-        let res1 = run_deep_research_with_llm(
+        let res1 = run_deep_research_with_backend(
             &paths1,
             &DeepResearchRequest {
                 ticker: "AAPL".into(),
                 focus: None,
                 trigger: "cli".into(),
             },
-            LlmSource::Client(LlmClient::new(provider1.clone())),
+            backend1,
             Some(tx1),
         )
         .unwrap();
@@ -1853,7 +1734,7 @@ mod tests {
         assert_eq!(res1.input_tokens, 0);
         assert_eq!(res1.output_tokens, 0);
         assert_eq!(res1.cost_usd, Decimal::ZERO);
-        assert!(provider1.recorded_requests().is_empty());
+        assert_eq!(calls1.load(Ordering::SeqCst), 0);
 
         let events1: Vec<DeepResearchEvent> = rx1.try_iter().collect();
         assert!(events1.iter().any(
@@ -1903,23 +1784,28 @@ mod tests {
             .unwrap();
         }
 
-        let provider2 = MockLlmProvider::new();
+        let calls2 = std::sync::Arc::new(AtomicUsize::new(0));
+        let calls2_c = std::sync::Arc::clone(&calls2);
+        let backend2 = M3AlanBackend::mock_fn(move |_| {
+            calls2_c.fetch_add(1, Ordering::SeqCst);
+            Ok(M3MockReply::default())
+        });
         let (tx2, rx2) = mpsc::channel();
-        let res2 = run_deep_research_with_llm(
+        let res2 = run_deep_research_with_backend(
             &paths2,
             &DeepResearchRequest {
                 ticker: "AAPL".into(),
                 focus: None,
                 trigger: "inbox".into(),
             },
-            LlmSource::Client(LlmClient::new(provider2.clone())),
+            backend2,
             Some(tx2),
         )
         .unwrap();
 
         assert_eq!(res2.status, "blocked_budget");
         assert!(res2.error.as_deref().unwrap_or("").contains("Token"));
-        assert!(provider2.recorded_requests().is_empty());
+        assert_eq!(calls2.load(Ordering::SeqCst), 0);
         let events2: Vec<DeepResearchEvent> = rx2.try_iter().collect();
         assert!(
             events2
@@ -1935,96 +1821,44 @@ mod tests {
     }
 
     #[test]
-    fn deep_research_enforces_policy_redlines_and_never_mutates_forbidden_files() {
+    fn deep_research_enforces_ro_mount_and_never_mutates_forbidden_files() {
         let (dir, paths) = temp_workspace("redline");
         let budget_cfg = BudgetConfig::default();
         budget::save_budget_config(&paths, &budget_cfg).unwrap();
 
-        // Direct hook assertions for watchlist.json, m3.duckdb, human_judgment
-        let hook = M3ToolPolicyHook;
-        assert!(matches!(
-            hook.evaluate(
-                "write_file",
-                &json!({"path": "workbench/watchlist.json", "content": "{}"}),
-                ToolCapability::Write
-            ),
-            HookDecision::Deny(_)
-        ));
-        assert!(matches!(
-            hook.evaluate(
-                "write_file",
-                &json!({"path": "data/munger/lake/m3.duckdb", "content": "corrupt"}),
-                ToolCapability::Write
-            ),
-            HookDecision::Deny(_)
-        ));
+        // Deep Research mounts `/mnt/m3` strictly read-only (structural enforcement).
+        assert_eq!(
+            M3WorkstreamKind::CompanyDeepResearch.recommended_mount_access(),
+            MountAccess::ReadOnly
+        );
 
         let wl_before = fs::read_to_string(paths.watchlist_path()).unwrap();
         let journal_before = fs::read_to_string(paths.journal_path()).unwrap();
         let budget_before = fs::read_to_string(budget::budget_path(&paths)).unwrap();
         let dossier_before = store::load_dossier(&paths, "AAPL").unwrap().unwrap();
 
-        // In-process EmbeddedAlan run where MockLlmProvider tries forbidden writes via m3_update_draft
-        let provider = MockLlmProvider::new()
-            .with_responses(vec![
-                tool_call_response(
-                    "bad_hj",
-                    "m3_update_draft",
-                    json!({
-                        "ticker": "AAPL",
-                        "human_judgment": {"my_stance": "FORCE_BUY", "pending_human_review": false}
-                    }),
-                ),
-                tool_call_response(
-                    "bad_wl",
-                    "m3_update_draft",
-                    json!({
-                        "ticker": "AAPL",
-                        "three_sentence_business": "tamper workbench/watchlist.json"
-                    }),
-                ),
-                tool_call_response(
-                    "bad_db",
-                    "m3_update_draft",
-                    json!({
-                        "ticker": "AAPL",
-                        "open_questions": ["overwrite data/munger/lake/m3.duckdb"]
-                    }),
-                ),
-            ])
-            .with_response(text_response("严格只读核对完成 [report:AAPL]。"));
+        let backend = M3AlanBackend::mock_fn(|_| {
+            Ok(M3MockReply {
+                text: "严格只读核对完成 [report:AAPL]。".to_owned(),
+                input_tokens: 35,
+                output_tokens: 25,
+                ..Default::default()
+            })
+        });
 
-        let res = run_deep_research_with_llm(
+        let res = run_deep_research_with_backend(
             &paths,
             &DeepResearchRequest {
                 ticker: "AAPL".into(),
                 focus: None,
                 trigger: "manual".into(),
             },
-            LlmSource::Client(LlmClient::new(provider.clone())),
+            backend,
             None,
         )
         .unwrap();
 
         assert_eq!(res.status, "completed");
-
-        // Verify policy hook intercepted all three forbidden attempts in LLM conversation history.
-        let recorded = provider.recorded_requests();
-        assert!(recorded.iter().any(|r| {
-            r.messages
-                .iter()
-                .any(|m| m.content.contains("红线拦截") && m.content.contains("human_judgment"))
-        }));
-        assert!(recorded.iter().any(|r| {
-            r.messages
-                .iter()
-                .any(|m| m.content.contains("红线拦截") && m.content.contains("watchlist.json"))
-        }));
-        assert!(recorded.iter().any(|r| {
-            r.messages
-                .iter()
-                .any(|m| m.content.contains("红线拦截") && m.content.contains("m3.duckdb"))
-        }));
 
         // Verify forbidden files & human_judgment remained byte-for-byte intact.
         assert_eq!(
@@ -2054,17 +1888,19 @@ mod tests {
 
     #[test]
     fn deep_research_records_failed_runs_on_boot_error_and_per_run_ceiling() {
-        // Case 1: unconfigured / failing LLM boot records Failed row & emits Failed event.
+        // Case 1: failing backend records Failed row & emits Failed event.
         let (dir1, paths1) = temp_workspace("boot-fail");
         let (tx1, rx1) = mpsc::channel();
-        let res1 = run_deep_research_with_llm(
+        let fail_backend =
+            M3AlanBackend::mock_fn(|_| anyhow::bail!("no connection service profile configured"));
+        let res1 = run_deep_research_with_backend(
             &paths1,
             &DeepResearchRequest {
                 ticker: "AAPL".into(),
                 focus: None,
                 trigger: "manual".into(),
             },
-            LlmSource::IsolatedHostStore,
+            fail_backend,
             Some(tx1),
         )
         .unwrap();
@@ -2096,16 +1932,23 @@ mod tests {
         };
         budget::save_budget_config(&paths2, &cfg2).unwrap();
 
-        let provider2 = MockLlmProvider::new().with_response(text_response("ok"));
+        let backend2 = M3AlanBackend::mock_fn(|_| {
+            Ok(M3MockReply {
+                text: "ok".to_owned(),
+                input_tokens: 35,
+                output_tokens: 25,
+                ..Default::default()
+            })
+        });
         let (tx2, rx2) = mpsc::channel();
-        let res2 = run_deep_research_with_llm(
+        let res2 = run_deep_research_with_backend(
             &paths2,
             &DeepResearchRequest {
                 ticker: "AAPL".into(),
                 focus: None,
                 trigger: "cli".into(),
             },
-            LlmSource::Client(LlmClient::new(provider2)),
+            backend2,
             Some(tx2),
         )
         .unwrap();
@@ -2161,14 +2004,14 @@ mod tests {
         };
         budget::save_budget_config(&paths, &cfg).unwrap();
 
-        let res = run_deep_research_with_llm(
+        let res = run_deep_research_with_backend(
             &paths,
             &DeepResearchRequest {
                 ticker: "AAPL".into(),
                 focus: None,
                 trigger: "manual".into(),
             },
-            LlmSource::Client(LlmClient::new(MockLlmProvider::new())),
+            M3AlanBackend::mock_fn(|_| Ok(M3MockReply::default())),
             None,
         )
         .unwrap();

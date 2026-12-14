@@ -1,4 +1,4 @@
-//! In-process Alan V2 interrogator for Project-M3.
+//! Alan interrogator for Project-M3 backed by `alan-app-sdk` and `/mnt/m3` (ADR-0069).
 //!
 //! - Mounts read-only `/mnt/m3` exposing `watchlist.json`, `journal.json`,
 //!   `computed/<TICKER>.json`, `dossiers/<TICKER>.json`, `industries/index.json`,
@@ -9,45 +9,35 @@
 //!   `m3_peer_percentiles`, `m3_semantic_neighbors`, `m3_events_for_ticker`,
 //!   `m3_industry_matrix`, `m3_web_search`) backed directly by `M3WorkbenchFs`,
 //!   `store.rs`, `calculator.rs`, `industry.rs`, `lake.rs`, and `lake_l1.rs`.
-//! - Enforces [`M3ToolPolicyHook`] unconditionally denying any tool call
-//!   touching `human_judgment`, `computed/`, `raw/`, `data/munger/`, `m3.duckdb`,
-//!   `.parquet`, `lake/`, `journal.json`, `watchlist.json`, `budget.json`,
-//!   `themes.json`, `memos/`, `industries/`, `briefings/`, or `events/`.
+//! - Enforces structural RO/RW boundaries at the `/mnt/m3` `aP` `FileServer`
+//!   layer (`m3_fs`), protecting `human_judgment`, `computed/`, `raw/`,
+//!   `data/munger/`, `m3.duckdb`, `.parquet`, `lake/`, `journal.json`,
+//!   `watchlist.json`, `budget.json`, `themes.json`, `memos/`, `industries/`,
+//!   `briefings/`, and `events/`.
 //! - Emits live streamed prose, `alanworks.app`-style Turing Tape rows,
 //!   clickable Acme evidence tokens (`[report:TICKER]`, `[xbrl:TICKER]`,
 //!   `[dossier:TICKER]`), and deterministic [`InlineEvidenceCard`] summaries.
 
 use std::collections::{BTreeSet, HashMap};
-use std::io::Read;
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use alan_agent_engine::TrustPosture;
-use alan_agent_engine::tools::{Tool, ToolCapability, ToolContext, ToolRegistry, ToolResult};
-use alan_ap::FileServer;
-use alan_os_host::embed::{
-    Access, AgentProcessConfig, EmbedEvent, EmbeddedAlan, EmbeddedConfig, HookDecision, LlmSource,
-    RootAgentClient, SessionOptions, SystemPromptMode, ToolPolicyHook, UiInputStatus,
-};
-use alan_shell::Shell;
-use anyhow::{Context, Result};
-use duckdb::params;
+use anyhow::Result;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use tokio::sync::mpsc as tokio_mpsc;
 
+use crate::alan_client::{
+    AppEvent, M3AlanBackend, M3WorkstreamKind, TempDefinitionDir, spawn_m3_runtime,
+    translate_app_event,
+};
 use crate::alan_connection;
 use crate::alan_session::{self, AlanMessageRole, PersistedAlanMessage};
 use crate::i18n::UiLang;
 use crate::industry::{self, IndustryProfile};
-use crate::lake::{LakeDb, UniverseFilter, UniverseRow, UniverseSortBy};
-use crate::lake_l1::SimilarSearchFilter;
-use crate::model::{
-    Bucket, Dossier, HumanJudgment, Latticework, MungerReport, PriceSnapshot, serde_decimal_opt,
-};
+use crate::lake::{LakeDb, UniverseRow};
+use crate::model::{Bucket, Dossier, MungerReport, PriceSnapshot, serde_decimal_opt};
 use crate::store::{self, WorkspacePaths};
 
 const M3_INTERROGATOR_SYSTEM_PROMPT: &str = "\
@@ -311,1786 +301,12 @@ pub enum InterrogatorEvent {
     },
 }
 
-use crate::m3_fs::normalize_mnt_m3_parts;
 pub use crate::m3_fs::{
     M3_FS_MAX_READ_BYTES, M3FsListEntry, M3FsReadOutput, M3WorkbenchFs, RECENT_EVENTS_MOUNT_CAP,
 };
 
-/// Synchronous policy hook enforcing Project-M3's ironclad red lines:
-/// unconditionally denies any tool invocation touching `human_judgment`,
-/// `computed/`, `raw/`, `data/munger/`, `m3.duckdb`, `.duckdb`, `.parquet`,
-/// `parquet/`, `lake/`, `journal.json`, `watchlist.json`, `budget.json`,
-/// `themes.json`, or `memos/`, as well as any arbitrary write tool outside
-/// `m3_update_draft`'s draft-only schema and any Network/Unknown tool.
-#[derive(Debug, Default)]
-pub struct M3ToolPolicyHook;
-
-impl M3ToolPolicyHook {
-    fn inspect_value_for_redline(value: &Value) -> Option<&'static str> {
-        match value {
-            Value::Object(map) => {
-                for (k, v) in map {
-                    let lk = k.to_ascii_lowercase();
-                    if lk == "human_judgment"
-                        || lk.contains("human_judgment")
-                        || matches!(
-                            lk.as_str(),
-                            "my_stance"
-                                | "weight_rationale"
-                                | "falsification_metrics"
-                                | "feynman_checked_at"
-                                | "pending_human_review"
-                                | "industry_status"
-                                | "multiple_low"
-                                | "multiple_high"
-                                | "human_notes"
-                                | "feynman_checked"
-                        )
-                    {
-                        return Some("human_judgment");
-                    }
-                    if matches!(
-                        lk.as_str(),
-                        "industries" | "industries_dir" | "industry_profile"
-                    ) {
-                        return Some("industries/");
-                    }
-                    if matches!(
-                        lk.as_str(),
-                        "computed" | "computed_path" | "computed_report"
-                    ) {
-                        return Some("computed/");
-                    }
-                    if matches!(lk.as_str(), "raw" | "raw_path" | "sec_raw") {
-                        return Some("raw/");
-                    }
-                    if matches!(lk.as_str(), "data_munger" | "munger_data") {
-                        return Some("data/munger/");
-                    }
-                    if matches!(lk.as_str(), "duckdb" | "duckdb_path" | "lake_db") {
-                        return Some("m3.duckdb");
-                    }
-                    if matches!(lk.as_str(), "parquet" | "parquet_path") {
-                        return Some("parquet/");
-                    }
-                    if matches!(lk.as_str(), "lake" | "lake_path" | "lake_dir") {
-                        return Some("lake/");
-                    }
-                    if matches!(lk.as_str(), "journal" | "journal_path") {
-                        return Some("journal.json");
-                    }
-                    if matches!(lk.as_str(), "watchlist" | "watchlist_path") {
-                        return Some("watchlist.json");
-                    }
-                    if matches!(lk.as_str(), "budget" | "budget_path" | "budget_config") {
-                        return Some("budget.json");
-                    }
-                    if matches!(lk.as_str(), "themes" | "themes_path") {
-                        return Some("themes.json");
-                    }
-                    if matches!(lk.as_str(), "memo_path" | "memos_dir") {
-                        return Some("memos/");
-                    }
-                    if let Some(hit) = Self::inspect_value_for_redline(v) {
-                        return Some(hit);
-                    }
-                }
-                None
-            }
-            Value::Array(items) => items.iter().find_map(Self::inspect_value_for_redline),
-            Value::String(s) => Self::inspect_str_for_redline(s),
-            _ => None,
-        }
-    }
-
-    fn matches_path_segment(lower: &str, seg: &str) -> bool {
-        lower == seg
-            || lower.starts_with(&format!("{seg}/"))
-            || lower.contains(&format!("/{seg}/"))
-            || lower.ends_with(&format!("/{seg}"))
-    }
-
-    fn inspect_str_for_redline(s: &str) -> Option<&'static str> {
-        let lower = s.trim().to_ascii_lowercase().replace('\\', "/");
-        if lower.contains("human_judgment")
-            || lower.contains("pending_human_review")
-            || lower.contains("my_stance")
-            || lower.contains("weight_rationale")
-            || lower.contains("falsification_metrics")
-            || lower.contains("feynman_checked_at")
-        {
-            return Some("human_judgment");
-        }
-        if lower.contains("m3.duckdb") || lower.contains(".duckdb") {
-            return Some("m3.duckdb");
-        }
-        if lower.contains(".parquet") || Self::matches_path_segment(&lower, "parquet") {
-            return Some("parquet/");
-        }
-        if Self::matches_path_segment(&lower, "computed") || lower.contains("data/munger/computed")
-        {
-            return Some("computed/");
-        }
-        if Self::matches_path_segment(&lower, "raw") || lower.contains("data/munger/raw") {
-            return Some("raw/");
-        }
-        if Self::matches_path_segment(&lower, "lake") {
-            return Some("lake/");
-        }
-        if lower.contains("data/munger") {
-            return Some("data/munger/");
-        }
-        if lower.contains("journal.json") || lower == "journal" || lower.ends_with("/journal") {
-            return Some("journal.json");
-        }
-        if lower.contains("watchlist.json") || lower == "watchlist" || lower.ends_with("/watchlist")
-        {
-            return Some("watchlist.json");
-        }
-        if lower.contains("budget.json") || lower == "budget" || lower.ends_with("/budget") {
-            return Some("budget.json");
-        }
-        if lower.contains("themes.json") || lower == "themes" || lower.ends_with("/themes") {
-            return Some("themes.json");
-        }
-        if Self::matches_path_segment(&lower, "memos") || lower.contains("workbench/memos") {
-            return Some("memos/");
-        }
-        if Self::matches_path_segment(&lower, "industries")
-            || lower.contains("workbench/industries")
-        {
-            return Some("industries/");
-        }
-        None
-    }
-
-    fn inspect_write_readonly_mount(value: &Value) -> Option<&'static str> {
-        match value {
-            Value::Object(map) => {
-                for (k, v) in map {
-                    let lk = k.to_ascii_lowercase();
-                    if matches!(lk.as_str(), "briefings" | "briefings_dir" | "briefing_path") {
-                        return Some("briefings/");
-                    }
-                    if matches!(lk.as_str(), "events_path" | "recent_events") {
-                        return Some("events/");
-                    }
-                    if let Some(hit) = Self::inspect_write_readonly_mount(v) {
-                        return Some(hit);
-                    }
-                }
-                None
-            }
-            Value::Array(items) => items.iter().find_map(Self::inspect_write_readonly_mount),
-            Value::String(s) => {
-                let lower = s.trim().to_ascii_lowercase().replace('\\', "/");
-                if Self::matches_path_segment(&lower, "briefings") {
-                    return Some("briefings/");
-                }
-                if Self::matches_path_segment(&lower, "events")
-                    || lower.contains("events/recent.json")
-                {
-                    return Some("events/");
-                }
-                if lower == "/mnt/m3" || lower.starts_with("/mnt/m3/") {
-                    return Some("/mnt/m3");
-                }
-                None
-            }
-            _ => None,
-        }
-    }
-}
-
-impl ToolPolicyHook for M3ToolPolicyHook {
-    fn evaluate(&self, tool_name: &str, args: &Value, capability: ToolCapability) -> HookDecision {
-        if matches!(tool_name, "m3_fs_list" | "m3_fs_read") {
-            if capability != ToolCapability::Read {
-                return HookDecision::Deny(format!(
-                    "红线拦截：{tool_name} 仅允许只读访问 `/mnt/m3`。"
-                ));
-            }
-            let Some(obj) = args.as_object() else {
-                return HookDecision::Deny(format!("红线拦截：{tool_name} 参数必须是 JSON 对象。"));
-            };
-            for key in obj.keys() {
-                let allowed = if tool_name == "m3_fs_list" {
-                    key == "path"
-                } else {
-                    matches!(key.as_str(), "path" | "offset" | "max_bytes")
-                };
-                if !allowed {
-                    return HookDecision::Deny(format!(
-                        "红线拦截：{tool_name} 不允许参数 `{key}`。"
-                    ));
-                }
-            }
-            let raw_path = match obj.get("path") {
-                Some(Value::String(s)) => s.as_str(),
-                Some(_) => {
-                    return HookDecision::Deny(format!(
-                        "红线拦截：{tool_name} 的 path 参数必须是字符串。"
-                    ));
-                }
-                None if tool_name == "m3_fs_list" => "/mnt/m3",
-                None => {
-                    return HookDecision::Deny("红线拦截：m3_fs_read 缺少 path 参数。".into());
-                }
-            };
-            if let Err(err) = normalize_mnt_m3_parts(raw_path) {
-                return HookDecision::Deny(format!("{err}"));
-            }
-            return HookDecision::Allow;
-        }
-
-        if tool_name == "m3_web_search" && capability == ToolCapability::Network {
-            let Some(obj) = args.as_object() else {
-                return HookDecision::Deny(
-                    "红线拦截：m3_web_search 参数必须是包含 query 的 JSON 对象。".into(),
-                );
-            };
-            for key in obj.keys() {
-                if !matches!(key.as_str(), "query" | "limit") {
-                    return HookDecision::Deny(format!(
-                        "红线拦截：m3_web_search 不允许参数 `{key}`。"
-                    ));
-                }
-            }
-            let valid_query = obj
-                .get("query")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
-            if !valid_query {
-                return HookDecision::Deny(
-                    "红线拦截：m3_web_search 缺少非空 query 字符串。".into(),
-                );
-            }
-            if let Some(lim) = obj.get("limit") {
-                let valid_lim = lim.as_u64().is_some_and(|v| (1..=8).contains(&v));
-                if !valid_lim {
-                    return HookDecision::Deny(
-                        "红线拦截：m3_web_search limit 必须是 1..=8 之间的整数。".into(),
-                    );
-                }
-            }
-            return HookDecision::Allow;
-        }
-
-        if let Some(target) = Self::inspect_value_for_redline(args) {
-            return HookDecision::Deny(format!(
-                "红线拦截：{target} 属于不可篡改事实源或人类判断主权区，严禁 Alan 写入或覆盖。"
-            ));
-        }
-
-        match capability {
-            ToolCapability::Read => HookDecision::Allow,
-            ToolCapability::Write => {
-                if let Some(target) = Self::inspect_write_readonly_mount(args) {
-                    return HookDecision::Deny(format!(
-                        "红线拦截：{target} 属于只读事实挂载区，严禁 Alan 写入或覆盖。"
-                    ));
-                }
-                if tool_name != "m3_update_draft" {
-                    return HookDecision::Deny(format!(
-                        "红线拦截：仅允许通过 m3_update_draft 更新 AI 草稿区，拒绝执行 {tool_name}。"
-                    ));
-                }
-                const ALLOWED_DRAFT_KEYS: &[&str] = &[
-                    "ticker",
-                    "three_sentence_business",
-                    "latticework",
-                    "premortem",
-                    "open_questions",
-                    "draft_source",
-                ];
-                if let Some(obj) = args.as_object() {
-                    for key in obj.keys() {
-                        if !ALLOWED_DRAFT_KEYS.contains(&key.as_str()) {
-                            return HookDecision::Deny(format!(
-                                "红线拦截：m3_update_draft 不允许修改字段 `{key}`。"
-                            ));
-                        }
-                    }
-                    HookDecision::Allow
-                } else {
-                    HookDecision::Deny("红线拦截：m3_update_draft 参数必须是 JSON 对象。".into())
-                }
-            }
-            ToolCapability::Network | ToolCapability::Unknown => HookDecision::Deny(format!(
-                "红线拦截：嵌入式 Alan 禁止执行网络或未知高危工具 {tool_name}。"
-            )),
-        }
-    }
-}
-
-struct M3FsListTool {
-    fs: Arc<M3WorkbenchFs>,
-}
-
-impl Tool for M3FsListTool {
-    fn name(&self) -> &str {
-        "m3_fs_list"
-    }
-
-    fn description(&self) -> &str {
-        "只读列出 `/mnt/m3` 虚拟挂载树目录（如 `/mnt/m3`、`/mnt/m3/industries`、`/mnt/m3/memos`、`/mnt/m3/computed`、`/mnt/m3/dossiers`、`/mnt/m3/briefings`、`/mnt/m3/events`）。"
-    }
-
-    fn parameters_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "要列出的 `/mnt/m3` 目录路径（默认 `/mnt/m3`）"
-                }
-            },
-            "additionalProperties": false
-        })
-    }
-
-    fn capability(&self, _arguments: &Value) -> ToolCapability {
-        ToolCapability::Read
-    }
-
-    fn presentation_is_read_only(&self) -> bool {
-        true
-    }
-
-    fn execute(&self, arguments: Value, _ctx: &ToolContext) -> ToolResult {
-        let fs = Arc::clone(&self.fs);
-        Box::pin(async move {
-            let raw_path = arguments
-                .get("path")
-                .and_then(Value::as_str)
-                .unwrap_or("/mnt/m3")
-                .to_owned();
-            let (path, entries) = fs.list_mnt_entries(&raw_path).await?;
-            Ok(json!({
-                "ok": true,
-                "read_only": true,
-                "path": path,
-                "count": entries.len(),
-                "entries": entries,
-            }))
-        })
-    }
-}
-
-struct M3FsReadTool {
-    fs: Arc<M3WorkbenchFs>,
-}
-
-impl Tool for M3FsReadTool {
-    fn name(&self) -> &str {
-        "m3_fs_read"
-    }
-
-    fn description(&self) -> &str {
-        "有界只读 `/mnt/m3` 挂载树文件（如 `/mnt/m3/watchlist.json`、`/mnt/m3/industries/<slug>.json`、`/mnt/m3/memos/<TICKER>.md`、`/mnt/m3/briefings/latest.json`、`/mnt/m3/events/recent.json`、`/mnt/m3/computed/<TICKER>.json`、`/mnt/m3/dossiers/<TICKER>.json`），单次上限 64 KiB。"
-    }
-
-    fn parameters_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "只读文件路径，例如 `/mnt/m3/watchlist.json` 或 `/mnt/m3/briefings/latest.json`"
-                },
-                "offset": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "default": 0,
-                    "description": "起始字节偏移量（默认 0）"
-                },
-                "max_bytes": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 65536,
-                    "default": 65536,
-                    "description": "最大读取字节数（上限 65536）"
-                }
-            },
-            "required": ["path"],
-            "additionalProperties": false
-        })
-    }
-
-    fn capability(&self, _arguments: &Value) -> ToolCapability {
-        ToolCapability::Read
-    }
-
-    fn presentation_is_read_only(&self) -> bool {
-        true
-    }
-
-    fn execute(&self, arguments: Value, _ctx: &ToolContext) -> ToolResult {
-        let fs = Arc::clone(&self.fs);
-        Box::pin(async move {
-            let raw_path = arguments
-                .get("path")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .context("m3_fs_read 缺少 path 参数")?
-                .to_owned();
-            let offset = arguments.get("offset").and_then(Value::as_u64).unwrap_or(0);
-            let max_bytes = arguments
-                .get("max_bytes")
-                .and_then(Value::as_u64)
-                .map_or(M3_FS_MAX_READ_BYTES, |v| {
-                    usize::try_from(v).unwrap_or(M3_FS_MAX_READ_BYTES)
-                })
-                .clamp(1, M3_FS_MAX_READ_BYTES);
-            let output = fs
-                .read_mnt_file_bounded(&raw_path, offset, max_bytes)
-                .await?;
-            Ok(json!({
-                "ok": true,
-                "read_only": true,
-                "path": output.path,
-                "offset": output.offset,
-                "bytes_read": output.bytes_read,
-                "total_bytes": output.total_bytes,
-                "truncated": output.truncated,
-                "content": output.content,
-            }))
-        })
-    }
-}
-
-struct M3StatusTool {
-    paths: WorkspacePaths,
-}
-
-impl Tool for M3StatusTool {
-    fn name(&self) -> &str {
-        "m3_status"
-    }
-
-    fn description(&self) -> &str {
-        "读取 Project-M3 观察池总览、击球价状态、ROIC 均值、预警数量及决策账本概况。"
-    }
-
-    fn parameters_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-        })
-    }
-
-    fn capability(&self, _arguments: &Value) -> ToolCapability {
-        ToolCapability::Read
-    }
-
-    fn presentation_is_read_only(&self) -> bool {
-        true
-    }
-
-    fn execute(&self, _arguments: Value, ctx: &ToolContext) -> ToolResult {
-        let paths = self.paths.clone();
-        let ns = ctx.namespace().cloned();
-        Box::pin(async move {
-            let ns_watchlist = if let Some(ns) = ns.as_ref() {
-                Shell::new(ns.clone())
-                    .cat("/mnt/m3/watchlist.json")
-                    .await
-                    .ok()
-                    .map(|b| b.len())
-            } else {
-                None
-            };
-            let wl = store::load_watchlist(&paths)?;
-            let reports = store::load_or_compute_reports(&paths)?;
-            let journal = store::load_journal(&paths)?;
-            let companies: Vec<Value> = reports
-                .iter()
-                .map(|r| {
-                    let val = r.ttm_valuation.as_ref().or(r.fy_valuation.as_ref());
-                    json!({
-                        "ticker": r.ticker,
-                        "name": r.name,
-                        "bucket": r.bucket,
-                        "status": r.status,
-                        "currency": r.currency,
-                        "price": r.price.as_ref().map(|p| p.price.normalize().to_string()),
-                        "strike_price": val.and_then(|v| v.strike_price.map(|s| s.normalize().to_string())),
-                        "distance_to_strike_pct": val.and_then(|v| v.distance_to_strike_pct.map(|d| format!("{:.2}", d))),
-                        "strict_fcf_yield_pct": val.and_then(|v| v.strict_fcf_yield_mcap_pct.map(|y| format!("{:.2}", y))),
-                        "roic_5y_avg_pct": r.roic_5y_avg_pct.map(|v| format!("{:.2}", v)),
-                        "warnings": r.warnings.len(),
-                    })
-                })
-                .collect();
-            Ok(json!({
-                "ok": true,
-                "benchmark_symbol": wl.benchmark_symbol,
-                "namespace_watchlist_bytes": ns_watchlist,
-                "companies": companies,
-                "journal_entries": journal.entries.len(),
-                "cash_balance": journal.cash_balance.normalize().to_string(),
-            }))
-        })
-    }
-}
-
-struct M3ReportTool {
-    paths: WorkspacePaths,
-}
-
-impl Tool for M3ReportTool {
-    fn name(&self) -> &str {
-        "m3_report"
-    }
-
-    fn description(&self) -> &str {
-        "获取指定公司由 store.rs / calculator.rs 生成的确定性查理计算器报告（含 ROIC、严格股东盈余、击球价、反推增速及 XBRL 溯源）。"
-    }
-
-    fn parameters_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "ticker": {
-                    "type": "string",
-                    "description": "股票代码，例如 AAPL"
-                },
-                "recompute": {
-                    "type": "boolean",
-                    "description": "是否强制用 calculator.rs 重算；默认 false 优先读取一致缓存或按需计算"
-                }
-            },
-            "required": ["ticker"],
-            "additionalProperties": false
-        })
-    }
-
-    fn capability(&self, _arguments: &Value) -> ToolCapability {
-        ToolCapability::Read
-    }
-
-    fn presentation_is_read_only(&self) -> bool {
-        true
-    }
-
-    fn execute(&self, arguments: Value, ctx: &ToolContext) -> ToolResult {
-        let paths = self.paths.clone();
-        let ns = ctx.namespace().cloned();
-        Box::pin(async move {
-            let ticker = arguments
-                .get("ticker")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .context("m3_report 缺少 ticker 参数")?
-                .to_ascii_uppercase();
-            let force_recompute = arguments
-                .get("recompute")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-
-            let report: MungerReport = if force_recompute {
-                store::recompute_ticker(&paths, &ticker)?
-            } else {
-                store::load_or_recompute_ticker(&paths, &ticker)?
-            };
-
-            let ns_path = format!(
-                "/mnt/m3/computed/{}.json",
-                crate::market::safe_symbol_filename(&report.ticker)
-            );
-            let namespace_verified = if let Some(ns) = ns.as_ref() {
-                Shell::new(ns.clone()).cat(&ns_path).await.is_ok()
-            } else {
-                false
-            };
-
-            let mut value = serde_json::to_value(&report)?;
-            if let Some(obj) = value.as_object_mut() {
-                obj.insert("namespace_path".to_string(), Value::String(ns_path));
-                obj.insert(
-                    "namespace_verified".to_string(),
-                    Value::Bool(namespace_verified),
-                );
-            }
-            Ok(value)
-        })
-    }
-}
-
-struct M3DossierTool {
-    paths: WorkspacePaths,
-}
-
-impl Tool for M3DossierTool {
-    fn name(&self) -> &str {
-        "m3_dossier"
-    }
-
-    fn description(&self) -> &str {
-        "读取指定公司的人机审讯档案 workbench/dossiers/<TICKER>.json（含三句话过滤、跨学科格栅、事前验尸及只读 human_judgment 状态）。"
-    }
-
-    fn parameters_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "ticker": {
-                    "type": "string",
-                    "description": "股票代码，例如 AAPL"
-                }
-            },
-            "required": ["ticker"],
-            "additionalProperties": false
-        })
-    }
-
-    fn capability(&self, _arguments: &Value) -> ToolCapability {
-        ToolCapability::Read
-    }
-
-    fn presentation_is_read_only(&self) -> bool {
-        true
-    }
-
-    fn execute(&self, arguments: Value, ctx: &ToolContext) -> ToolResult {
-        let paths = self.paths.clone();
-        let ns = ctx.namespace().cloned();
-        Box::pin(async move {
-            let ticker = arguments
-                .get("ticker")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .context("m3_dossier 缺少 ticker 参数")?
-                .to_ascii_uppercase();
-            let ns_path = format!(
-                "/mnt/m3/dossiers/{}.json",
-                crate::market::safe_symbol_filename(&ticker)
-            );
-            let namespace_hit = if let Some(ns) = ns.as_ref() {
-                Shell::new(ns.clone())
-                    .cat(&ns_path)
-                    .await
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Dossier>(&bytes).ok())
-            } else {
-                None
-            };
-            let dossier = store::load_dossier(&paths, &ticker)?.or(namespace_hit);
-            Ok(json!({
-                "ticker": ticker,
-                "exists": dossier.is_some(),
-                "namespace_path": ns_path,
-                "dossier": dossier,
-            }))
-        })
-    }
-}
-
-struct M3UpdateDraftTool {
-    paths: WorkspacePaths,
-    fs: Arc<M3WorkbenchFs>,
-}
-
-impl Tool for M3UpdateDraftTool {
-    fn name(&self) -> &str {
-        "m3_update_draft"
-    }
-
-    fn description(&self) -> &str {
-        "仅更新指定公司 dossier 中的 AI 幕僚草稿字段（three_sentence_business / latticework / premortem / open_questions），严禁触及 human_judgment。"
-    }
-
-    fn parameters_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "ticker": { "type": "string" },
-                "three_sentence_business": { "type": "string" },
-                "latticework": {
-                    "type": "object",
-                    "properties": {
-                        "microeconomics": { "type": "string" },
-                        "ecology": { "type": "string" },
-                        "psychology_incentives": { "type": "string" },
-                        "capital_allocation": { "type": "string" }
-                    },
-                    "additionalProperties": false
-                },
-                "premortem": {
-                    "type": "array",
-                    "items": { "type": "string" }
-                },
-                "open_questions": {
-                    "type": "array",
-                    "items": { "type": "string" }
-                },
-                "draft_source": { "type": "string" }
-            },
-            "required": ["ticker"],
-            "additionalProperties": false
-        })
-    }
-
-    fn capability(&self, _arguments: &Value) -> ToolCapability {
-        ToolCapability::Write
-    }
-
-    fn execute(&self, arguments: Value, _ctx: &ToolContext) -> ToolResult {
-        let paths = self.paths.clone();
-        let fs = Arc::clone(&self.fs);
-        Box::pin(async move {
-            // Defense-in-depth inside execute even though M3ToolPolicyHook runs first.
-            if let Some(hit) = M3ToolPolicyHook::inspect_value_for_redline(&arguments) {
-                anyhow::bail!("红线拦截：禁止写入 {hit}");
-            }
-
-            let ticker = arguments
-                .get("ticker")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .context("m3_update_draft 缺少 ticker 参数")?
-                .to_ascii_uppercase();
-
-            let wl = store::load_watchlist(&paths)?;
-            let company = wl
-                .companies
-                .iter()
-                .find(|c| c.ticker.eq_ignore_ascii_case(&ticker))
-                .with_context(|| format!("观察池中不存在 {ticker}"))?;
-
-            let existing = store::load_dossier(&paths, &company.ticker)?;
-            let preserved_judgment = existing
-                .as_ref()
-                .map(|d| d.human_judgment.clone())
-                .unwrap_or_else(HumanJudgment::pending);
-
-            let mut dossier = existing.unwrap_or_else(|| Dossier {
-                schema_version: 1,
-                ticker: company.ticker.clone(),
-                name: company.name.clone(),
-                updated_at: store::civil_today_iso(),
-                draft_source: "alan_embed_v2".to_string(),
-                three_sentence_business: String::new(),
-                latticework: Latticework {
-                    microeconomics: String::new(),
-                    ecology: String::new(),
-                    psychology_incentives: String::new(),
-                    capital_allocation: String::new(),
-                },
-                premortem: Vec::new(),
-                open_questions: Vec::new(),
-                human_judgment: preserved_judgment.clone(),
-            });
-
-            if let Some(s) = arguments
-                .get("three_sentence_business")
-                .and_then(Value::as_str)
-            {
-                dossier.three_sentence_business = s.to_string();
-            }
-            if let Some(lat) = arguments.get("latticework").and_then(Value::as_object) {
-                if let Some(v) = lat.get("microeconomics").and_then(Value::as_str) {
-                    dossier.latticework.microeconomics = v.to_string();
-                }
-                if let Some(v) = lat.get("ecology").and_then(Value::as_str) {
-                    dossier.latticework.ecology = v.to_string();
-                }
-                if let Some(v) = lat.get("psychology_incentives").and_then(Value::as_str) {
-                    dossier.latticework.psychology_incentives = v.to_string();
-                }
-                if let Some(v) = lat.get("capital_allocation").and_then(Value::as_str) {
-                    dossier.latticework.capital_allocation = v.to_string();
-                }
-            }
-            if let Some(arr) = arguments.get("premortem").and_then(Value::as_array) {
-                dossier.premortem = arr
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect();
-            }
-            if let Some(arr) = arguments.get("open_questions").and_then(Value::as_array) {
-                dossier.open_questions = arr
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect();
-            }
-            if let Some(src) = arguments.get("draft_source").and_then(Value::as_str) {
-                dossier.draft_source = src.to_string();
-            } else {
-                dossier.draft_source = "alan_embed_v2".to_string();
-            }
-            dossier.updated_at = store::civil_today_iso();
-            dossier.human_judgment = preserved_judgment;
-
-            store::write_json_atomic(&paths.dossier_path(&company.ticker), &dossier)?;
-            fs.refresh();
-
-            Ok(json!({
-                "ok": true,
-                "ticker": dossier.ticker,
-                "updated_at": dossier.updated_at,
-                "human_judgment_preserved": true,
-                "pending_human_review": dossier.human_judgment.pending_human_review,
-            }))
-        })
-    }
-}
-
-fn parse_opt_decimal_arg(val: Option<&Value>, field: &str) -> Result<Option<Decimal>> {
-    let Some(v) = val else {
-        return Ok(None);
-    };
-    match v {
-        Value::Null => Ok(None),
-        Value::String(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                Ok(None)
-            } else {
-                Decimal::from_str(trimmed)
-                    .map(Some)
-                    .with_context(|| format!("{field} 不是有效 Decimal: {trimmed}"))
-            }
-        }
-        Value::Number(n) => Decimal::from_str(&n.to_string())
-            .map(Some)
-            .with_context(|| format!("{field} 不是有效数值: {n}")),
-        other => anyhow::bail!("{field} 需要数字或字符串，实际为 {other}"),
-    }
-}
-
-fn lake_table_exists(db: &LakeDb, table_name: &str) -> Result<bool> {
-    let count: i64 = db.conn.query_row(
-        "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
-        [table_name],
-        |r| r.get(0),
-    )?;
-    Ok(count > 0)
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-    let prefix: String = text.chars().take(max_chars).collect();
-    format!("{prefix}…")
-}
-
-struct M3UniverseQueryTool {
-    paths: WorkspacePaths,
-}
-
-impl Tool for M3UniverseQueryTool {
-    fn name(&self) -> &str {
-        "m3_universe_query"
-    }
-
-    fn description(&self) -> &str {
-        "只读查询全美股 DuckDB 确定性宽表 `universe_snapshot`（按 ROIC、SBC/OCF、股本稀释、击球距、行业过滤并排序，最多返回 50 条）。"
-    }
-
-    fn parameters_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "query": { "type": "string", "description": "关键词（代码/名称/SIC 描述）" },
-                "min_roic_5y": { "type": ["number", "string"], "description": "5年 ROIC 均值下限（%）" },
-                "max_sbc_to_ocf": { "type": ["number", "string"], "description": "SBC/OCF 上限（%）" },
-                "max_share_change_3y": { "type": ["number", "string"], "description": "3年股本变化上限（%）" },
-                "max_net_debt_to_oe": { "type": ["number", "string"], "description": "净负债/严格股东盈余上限" },
-                "min_years_of_data": { "type": "integer", "minimum": 0 },
-                "exclude_financials": { "type": "boolean", "default": true },
-                "positive_strict_oe_only": { "type": "boolean", "default": false },
-                "in_price_pool_only": { "type": "boolean", "default": false },
-                "strike_zone_only": { "type": "boolean", "default": false },
-                "sort_by": { "type": "string", "description": "quality|roic|fcf_yield|distance|share_change|sbc_ocf|price|strike|warnings|ticker" },
-                "sort_asc": { "type": "boolean", "default": false },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 }
-            },
-            "additionalProperties": false
-        })
-    }
-
-    fn capability(&self, _arguments: &Value) -> ToolCapability {
-        ToolCapability::Read
-    }
-
-    fn presentation_is_read_only(&self) -> bool {
-        true
-    }
-
-    fn execute(&self, arguments: Value, _ctx: &ToolContext) -> ToolResult {
-        let paths = self.paths.clone();
-        Box::pin(async move {
-            let Some(db) = LakeDb::open_read_only_if_exists(&paths)? else {
-                return Ok(json!({
-                    "ok": true,
-                    "lake_available": false,
-                    "count": 0,
-                    "rows": [],
-                }));
-            };
-
-            let limit = arguments
-                .get("limit")
-                .and_then(Value::as_u64)
-                .map_or(20usize, |v| usize::try_from(v).unwrap_or(50))
-                .clamp(1, 50);
-
-            let sort_by = match arguments.get("sort_by").and_then(Value::as_str) {
-                Some(raw) if !raw.trim().is_empty() => UniverseSortBy::from_str(raw)?,
-                _ => UniverseSortBy::QualityScore,
-            };
-
-            let filter = UniverseFilter {
-                min_roic_5y: parse_opt_decimal_arg(arguments.get("min_roic_5y"), "min_roic_5y")?,
-                max_sbc_to_ocf: parse_opt_decimal_arg(
-                    arguments.get("max_sbc_to_ocf"),
-                    "max_sbc_to_ocf",
-                )?,
-                max_share_change_3y: parse_opt_decimal_arg(
-                    arguments.get("max_share_change_3y"),
-                    "max_share_change_3y",
-                )?,
-                max_net_debt_to_oe: parse_opt_decimal_arg(
-                    arguments.get("max_net_debt_to_oe"),
-                    "max_net_debt_to_oe",
-                )?,
-                min_years_of_data: arguments
-                    .get("min_years_of_data")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| usize::try_from(v).ok()),
-                exclude_financials: arguments
-                    .get("exclude_financials")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true),
-                positive_strict_oe_only: arguments
-                    .get("positive_strict_oe_only")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                in_price_pool_only: arguments
-                    .get("in_price_pool_only")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                strike_zone_only: arguments
-                    .get("strike_zone_only")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                query: arguments
-                    .get("query")
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty()),
-                sort_by,
-                sort_asc: arguments
-                    .get("sort_asc")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                limit,
-            };
-
-            let rows = db.screen_universe(&filter)?;
-            Ok(json!({
-                "ok": true,
-                "lake_available": true,
-                "count": rows.len(),
-                "rows": rows,
-            }))
-        })
-    }
-}
-
-struct M3PeerPercentilesTool {
-    paths: WorkspacePaths,
-}
-
-impl Tool for M3PeerPercentilesTool {
-    fn name(&self) -> &str {
-        "m3_peer_percentiles"
-    }
-
-    fn description(&self) -> &str {
-        "只读查询指定公司在全美股同 SIC 行业组内的 ROIC、毛利率与严格 FCF 收益率分位数及头部同行（最多 20 家）。"
-    }
-
-    fn parameters_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "ticker": { "type": "string", "description": "股票代码，例如 ADSK" },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 10 }
-            },
-            "required": ["ticker"],
-            "additionalProperties": false
-        })
-    }
-
-    fn capability(&self, _arguments: &Value) -> ToolCapability {
-        ToolCapability::Read
-    }
-
-    fn presentation_is_read_only(&self) -> bool {
-        true
-    }
-
-    fn execute(&self, arguments: Value, _ctx: &ToolContext) -> ToolResult {
-        let paths = self.paths.clone();
-        Box::pin(async move {
-            let ticker = arguments
-                .get("ticker")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .context("m3_peer_percentiles 缺少 ticker 参数")?
-                .to_ascii_uppercase();
-            let limit = arguments
-                .get("limit")
-                .and_then(Value::as_u64)
-                .map_or(10usize, |v| usize::try_from(v).unwrap_or(20))
-                .clamp(1, 20);
-
-            let Some(db) = LakeDb::open_read_only_if_exists(&paths)? else {
-                return Ok(json!({
-                    "ok": true,
-                    "lake_available": false,
-                    "ticker": ticker,
-                    "comparison": Value::Null,
-                }));
-            };
-
-            match db.query_peers(&ticker, limit) {
-                Ok(comparison) => Ok(json!({
-                    "ok": true,
-                    "lake_available": true,
-                    "ticker": ticker,
-                    "comparison": comparison,
-                })),
-                Err(err) => Ok(json!({
-                    "ok": false,
-                    "lake_available": true,
-                    "ticker": ticker,
-                    "error": format!("{err:#}"),
-                })),
-            }
-        })
-    }
-}
-
-struct M3SemanticNeighborsTool {
-    paths: WorkspacePaths,
-}
-
-impl Tool for M3SemanticNeighborsTool {
-    fn name(&self) -> &str {
-        "m3_semantic_neighbors"
-    }
-
-    fn description(&self) -> &str {
-        "只读混合检索（SQL 财务硬过滤 × 10-K/8-K/新闻向量+BM25 相似度），返回相似商业原型公司及一手原文 SignalEvidence 引用。"
-    }
-
-    fn parameters_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "ticker": { "type": "string", "description": "以目标公司业务轮廓找相似公司（与 query 二选一）" },
-                "query": { "type": "string", "description": "商业模式或关键词描述（与 ticker 二选一）" },
-                "as_ticker": { "type": "boolean" },
-                "min_roic_5y": { "type": ["number", "string"] },
-                "max_sbc_to_ocf": { "type": ["number", "string"] },
-                "exclude_financials": { "type": "boolean", "default": true },
-                "positive_strict_oe_only": { "type": "boolean", "default": false },
-                "in_price_pool_only": { "type": "boolean", "default": false },
-                "min_score": { "type": "number", "default": 0.0 },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 10 }
-            },
-            "additionalProperties": false
-        })
-    }
-
-    fn capability(&self, _arguments: &Value) -> ToolCapability {
-        ToolCapability::Read
-    }
-
-    fn presentation_is_read_only(&self) -> bool {
-        true
-    }
-
-    fn execute(&self, arguments: Value, _ctx: &ToolContext) -> ToolResult {
-        let paths = self.paths.clone();
-        Box::pin(async move {
-            let ticker_arg = arguments
-                .get("ticker")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_ascii_uppercase);
-            let query_arg = arguments
-                .get("query")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-
-            let (needle, as_ticker) = match (query_arg, ticker_arg) {
-                (Some(q), _) => {
-                    let flag = arguments
-                        .get("as_ticker")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    (q, flag)
-                }
-                (None, Some(t)) => {
-                    let flag = arguments
-                        .get("as_ticker")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true);
-                    (t, flag)
-                }
-                (None, None) => anyhow::bail!("m3_semantic_neighbors 需要 query 或 ticker 参数"),
-            };
-
-            let limit = arguments
-                .get("limit")
-                .and_then(Value::as_u64)
-                .map_or(10usize, |v| usize::try_from(v).unwrap_or(20))
-                .clamp(1, 20);
-
-            let filter = SimilarSearchFilter {
-                min_roic_5y: parse_opt_decimal_arg(arguments.get("min_roic_5y"), "min_roic_5y")?,
-                max_sbc_to_ocf: parse_opt_decimal_arg(
-                    arguments.get("max_sbc_to_ocf"),
-                    "max_sbc_to_ocf",
-                )?,
-                exclude_financials: arguments
-                    .get("exclude_financials")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true),
-                positive_strict_oe_only: arguments
-                    .get("positive_strict_oe_only")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                in_price_pool_only: arguments
-                    .get("in_price_pool_only")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                min_score: arguments
-                    .get("min_score")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0) as f32,
-                limit,
-            };
-
-            let Some(db) = LakeDb::open_read_only_if_exists(&paths)? else {
-                return Ok(json!({
-                    "ok": true,
-                    "lake_available": false,
-                    "count": 0,
-                    "hits": [],
-                }));
-            };
-
-            match db.search_similar(&needle, as_ticker, &filter) {
-                Ok(hits) => Ok(json!({
-                    "ok": true,
-                    "lake_available": true,
-                    "query": needle,
-                    "as_ticker": as_ticker,
-                    "count": hits.len(),
-                    "hits": hits,
-                })),
-                Err(err) => Ok(json!({
-                    "ok": false,
-                    "lake_available": true,
-                    "query": needle,
-                    "error": format!("{err:#}"),
-                })),
-            }
-        })
-    }
-}
-
-struct M3EventsForTickerTool {
-    paths: WorkspacePaths,
-}
-
-impl Tool for M3EventsForTickerTool {
-    fn name(&self) -> &str {
-        "m3_events_for_ticker"
-    }
-
-    fn description(&self) -> &str {
-        "只读查询指定公司最近的 SEC filings（10-K/10-Q/8-K/Form 4）、L1 事件流与有界一手财报文本切片摘要。"
-    }
-
-    fn parameters_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "ticker": { "type": "string", "description": "股票代码，例如 AAPL" },
-                "filings_limit": { "type": "integer", "minimum": 0, "maximum": 20, "default": 8 },
-                "events_limit": { "type": "integer", "minimum": 0, "maximum": 20, "default": 10 },
-                "chunks_limit": { "type": "integer", "minimum": 0, "maximum": 15, "default": 6 },
-                "max_chunk_chars": { "type": "integer", "minimum": 100, "maximum": 1500, "default": 600 }
-            },
-            "required": ["ticker"],
-            "additionalProperties": false
-        })
-    }
-
-    fn capability(&self, _arguments: &Value) -> ToolCapability {
-        ToolCapability::Read
-    }
-
-    fn presentation_is_read_only(&self) -> bool {
-        true
-    }
-
-    fn execute(&self, arguments: Value, _ctx: &ToolContext) -> ToolResult {
-        let paths = self.paths.clone();
-        Box::pin(async move {
-            let ticker = arguments
-                .get("ticker")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .context("m3_events_for_ticker 缺少 ticker 参数")?
-                .to_ascii_uppercase();
-
-            let filings_limit = arguments
-                .get("filings_limit")
-                .and_then(Value::as_u64)
-                .map_or(8usize, |v| usize::try_from(v).unwrap_or(20))
-                .min(20);
-            let events_limit = arguments
-                .get("events_limit")
-                .and_then(Value::as_u64)
-                .map_or(10usize, |v| usize::try_from(v).unwrap_or(20))
-                .min(20);
-            let chunks_limit = arguments
-                .get("chunks_limit")
-                .and_then(Value::as_u64)
-                .map_or(6usize, |v| usize::try_from(v).unwrap_or(15))
-                .min(15);
-            let max_chunk_chars = arguments
-                .get("max_chunk_chars")
-                .and_then(Value::as_u64)
-                .map_or(600usize, |v| usize::try_from(v).unwrap_or(1500))
-                .clamp(100, 1500);
-
-            let Some(db) = LakeDb::open_read_only_if_exists(&paths)? else {
-                return Ok(json!({
-                    "ok": true,
-                    "lake_available": false,
-                    "ticker": ticker,
-                    "filings": [],
-                    "events": [],
-                    "doc_chunks": [],
-                }));
-            };
-
-            let mut filings = Vec::new();
-            if filings_limit > 0 && lake_table_exists(&db, "filings")? {
-                let cik_opt: Option<String> = if lake_table_exists(&db, "universe_snapshot")? {
-                    db.conn
-                        .query_row(
-                            "SELECT cik FROM universe_snapshot WHERE UPPER(ticker) = ? LIMIT 1",
-                            [&ticker],
-                            |r| r.get(0),
-                        )
-                        .ok()
-                } else {
-                    None
-                };
-
-                if let Some(cik) = cik_opt {
-                    filings = db.list_filings_for_cik(&cik, filings_limit)?;
-                } else {
-                    let sql_limit = i64::try_from(filings_limit).unwrap_or(20);
-                    let mut stmt = db.conn.prepare(
-                        "SELECT accession_no, cik, ticker, form, filing_date, report_date,
-                                primary_document, primary_doc_description, items_json,
-                                filing_url, ingested_at_ms
-                         FROM filings
-                         WHERE UPPER(ticker) = UPPER(?)
-                         ORDER BY filing_date DESC, accession_no DESC
-                         LIMIT ?",
-                    )?;
-                    let rows = stmt.query_map(params![ticker.as_str(), sql_limit], |r| {
-                        Ok(crate::lake_l1::LakeFilingRow {
-                            accession_no: r.get(0)?,
-                            cik: r.get(1)?,
-                            ticker: r.get(2)?,
-                            form: r.get(3)?,
-                            filing_date: r.get(4)?,
-                            report_date: r.get(5)?,
-                            primary_document: r.get(6)?,
-                            primary_doc_description: r.get(7)?,
-                            items_json: r.get(8)?,
-                            filing_url: r.get(9)?,
-                            ingested_at_ms: r.get(10)?,
-                        })
-                    })?;
-                    for r in rows {
-                        filings.push(r?);
-                    }
-                }
-            }
-
-            let events = db.list_events(Some(&ticker), None, false, events_limit)?;
-
-            let mut chunk_excerpts: Vec<Value> = Vec::new();
-            if chunks_limit > 0 && lake_table_exists(&db, "doc_chunks")? {
-                let sql_limit = i64::try_from(chunks_limit).unwrap_or(15);
-                let mut stmt = db.conn.prepare(
-                    "SELECT chunk_id, doc_type, source_id, period_end, filing_date,
-                            section, title, content, source_url
-                     FROM doc_chunks
-                     WHERE UPPER(ticker) = UPPER(?)
-                     ORDER BY
-                        CASE section
-                            WHEN 'item_1' THEN 0
-                            WHEN 'company_profile' THEN 1
-                            WHEN 'item_1a' THEN 2
-                            WHEN 'item_7' THEN 3
-                            WHEN 'item_8k' THEN 4
-                            ELSE 5
-                        END ASC,
-                        COALESCE(filing_date, '') DESC,
-                        chunk_id ASC
-                     LIMIT ?",
-                )?;
-                let rows = stmt.query_map(params![ticker.as_str(), sql_limit], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, String>(7)?,
-                        r.get::<_, String>(8)?,
-                    ))
-                })?;
-                for r in rows {
-                    let (
-                        chunk_id,
-                        doc_type,
-                        source_id,
-                        period_end,
-                        filing_date,
-                        section,
-                        title,
-                        content,
-                        source_url,
-                    ) = r?;
-                    chunk_excerpts.push(json!({
-                        "chunk_id": chunk_id,
-                        "doc_type": doc_type,
-                        "source_id": source_id,
-                        "period_end": period_end,
-                        "filing_date": filing_date,
-                        "section": section,
-                        "title": title,
-                        "excerpt": truncate_chars(&content, max_chunk_chars),
-                        "source_url": source_url,
-                    }));
-                }
-            }
-
-            Ok(json!({
-                "ok": true,
-                "lake_available": true,
-                "ticker": ticker,
-                "filings": filings,
-                "events": events,
-                "doc_chunks": chunk_excerpts,
-            }))
-        })
-    }
-}
-
-struct M3IndustryMatrixTool {
-    paths: WorkspacePaths,
-}
-
-impl Tool for M3IndustryMatrixTool {
-    fn name(&self) -> &str {
-        "m3_industry_matrix"
-    }
-
-    fn description(&self) -> &str {
-        "读取某个行业研究项目或一组代表公司池的 DuckDB L0 确定性 5 年财务矩阵与 10-K 原文片段数。"
-    }
-
-    fn parameters_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "industry_slug": { "type": "string", "description": "workbench/industries/<slug>.json 的 slug" },
-                "tickers": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "可选：直接指定代表公司代码列表（最多 15 家）"
-                }
-            },
-            "additionalProperties": false
-        })
-    }
-
-    fn capability(&self, _arguments: &Value) -> ToolCapability {
-        ToolCapability::Read
-    }
-
-    fn presentation_is_read_only(&self) -> bool {
-        true
-    }
-
-    fn execute(&self, arguments: Value, _ctx: &ToolContext) -> ToolResult {
-        let paths = self.paths.clone();
-        Box::pin(async move {
-            let mut tickers: Vec<String> = Vec::new();
-            let mut industry_meta: Option<Value> = None;
-
-            if let Some(slug) = arguments
-                .get("industry_slug")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && let Ok(profile) = industry::load_industry(&paths, slug)
-            {
-                tickers.extend(profile.bound_tickers.iter().cloned());
-                industry_meta = Some(json!({
-                    "slug": profile.slug,
-                    "title": profile.title,
-                    "status": profile.status,
-                    "sic_codes": profile.sic_codes,
-                    "multiple_low": profile.multiple_low.map(|d| d.normalize().to_string()),
-                    "multiple_high": profile.multiple_high.map(|d| d.normalize().to_string()),
-                }));
-            }
-
-            if let Some(arr) = arguments.get("tickers").and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        let up = s.trim().to_ascii_uppercase();
-                        if !up.is_empty() && !tickers.iter().any(|t| t.eq_ignore_ascii_case(&up)) {
-                            tickers.push(up);
-                        }
-                    }
-                }
-            }
-            tickers.truncate(15);
-
-            if tickers.is_empty() {
-                return Ok(json!({
-                    "ok": true,
-                    "lake_available": false,
-                    "industry": industry_meta,
-                    "rows": [],
-                }));
-            }
-
-            let Some(db) = LakeDb::open_read_only_if_exists(&paths)? else {
-                return Ok(json!({
-                    "ok": true,
-                    "lake_available": false,
-                    "industry": industry_meta,
-                    "tickers": tickers,
-                    "rows": [],
-                }));
-            };
-
-            let rows = db.load_universe_rows_by_tickers(&tickers)?;
-            let sec_counts = db.count_sec_10k_chunks_by_ticker(&tickers)?;
-
-            let matrix: Vec<Value> = rows
-                .into_iter()
-                .map(|r| {
-                    let up = r.ticker.to_ascii_uppercase();
-                    json!({
-                        "ticker": r.ticker,
-                        "name": r.name,
-                        "sic": r.sic,
-                        "sic_description": r.sic_description,
-                        "years_of_data": r.years_of_data,
-                        "roic_5y_avg_pct": r.roic_5y_avg_pct.map(|v| v.round_dp(2).normalize().to_string()),
-                        "gross_margin_5y_avg_pct": r.gross_margin_5y_avg_pct.map(|v| v.round_dp(2).normalize().to_string()),
-                        "strict_owner_earnings": r.strict_owner_earnings.map(|v| v.round_dp(0).normalize().to_string()),
-                        "strict_fcf_yield_pct": r.strict_fcf_yield_pct.map(|v| v.round_dp(2).normalize().to_string()),
-                        "sbc_to_ocf_pct": r.sbc_to_ocf_pct.map(|v| v.round_dp(2).normalize().to_string()),
-                        "share_change_3y_pct": r.share_change_3y_pct.map(|v| v.round_dp(2).normalize().to_string()),
-                        "net_debt_to_oe": r.net_debt_to_oe.map(|v| v.round_dp(2).normalize().to_string()),
-                        "quality_score": r.quality_score.round_dp(1).normalize().to_string(),
-                        "latest_price": r.latest_price.map(|v| v.round_dp(2).normalize().to_string()),
-                        "strike_price_18x": r.strike_price.map(|v| v.round_dp(2).normalize().to_string()),
-                        "sec_10k_chunks": sec_counts.get(&up).copied().unwrap_or(0),
-                        "warnings": r.parsed_warnings().into_iter().map(|w| w.title).collect::<Vec<_>>(),
-                    })
-                })
-                .collect();
-
-            Ok(json!({
-                "ok": true,
-                "lake_available": true,
-                "industry": industry_meta,
-                "count": matrix.len(),
-                "rows": matrix,
-            }))
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WebSearchHit {
-    pub title: String,
-    pub url: String,
-    pub snippet: String,
-}
-
-struct M3WebSearchTool;
-
-impl Tool for M3WebSearchTool {
-    fn name(&self) -> &str {
-        "m3_web_search"
-    }
-
-    fn description(&self) -> &str {
-        "搜索公开网络行业资料、竞争格局演变、历史周期与产业链信息（结果标记为 source_type=web，严禁替代 SEC 10-K 确定性财报数据）。"
-    }
-
-    fn parameters_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "query": { "type": "string", "description": "公开网页检索关键词（建议中/英文行业词，如 EDA duopoly Synopsys Cadence profit pool history）" },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 8, "default": 5 }
-            },
-            "required": ["query"],
-            "additionalProperties": false
-        })
-    }
-
-    fn capability(&self, _arguments: &Value) -> ToolCapability {
-        ToolCapability::Network
-    }
-
-    fn presentation_is_read_only(&self) -> bool {
-        true
-    }
-
-    fn execute(&self, arguments: Value, _ctx: &ToolContext) -> ToolResult {
-        Box::pin(async move {
-            let query = arguments
-                .get("query")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .context("m3_web_search 缺少 query 参数")?
-                .to_owned();
-            let limit = arguments
-                .get("limit")
-                .and_then(Value::as_u64)
-                .map_or(5usize, |v| usize::try_from(v).unwrap_or(5))
-                .clamp(1, 8);
-
-            let query_clone = query.clone();
-            let fetch_res =
-                tokio::task::spawn_blocking(move || run_public_web_search(&query_clone, limit))
-                    .await;
-
-            match fetch_res {
-                Ok(Ok(hits)) => Ok(json!({
-                    "ok": true,
-                    "source_type": "web",
-                    "citation_rule": "请在正文中与 SEC 10-K 一手引用严格区分并标注 [Web: 标题 (URL)]",
-                    "query": query,
-                    "count": hits.len(),
-                    "results": hits.into_iter().map(|h| json!({
-                        "title": h.title,
-                        "url": h.url,
-                        "snippet": h.snippet,
-                        "source_type": "web",
-                    })).collect::<Vec<_>>(),
-                })),
-                Ok(Err(err)) => Ok(json!({
-                    "ok": false,
-                    "source_type": "web",
-                    "query": query,
-                    "results": [],
-                    "warning": format!("公开网页搜索暂不可用（已安全降级为本地 SEC/DuckDB 检索）：{err:#}"),
-                })),
-                Err(err) => Ok(json!({
-                    "ok": false,
-                    "source_type": "web",
-                    "query": query,
-                    "results": [],
-                    "warning": format!("网页搜索任务中止：{err}"),
-                })),
-            }
-        })
-    }
-}
-
-fn run_public_web_search(query: &str, limit: usize) -> Result<Vec<WebSearchHit>> {
-    const MAX_SEARCH_BYTES: usize = 256 * 1024;
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Project-M3/0.3")
-        .build()
-        .context("初始化网页搜索客户端失败")?;
-
-    let mut url = reqwest::Url::parse("https://html.duckduckgo.com/html/")?;
-    url.query_pairs_mut().append_pair("q", query);
-
-    let resp = client.get(url).send().context("请求公开网页搜索引擎失败")?;
-    let status = resp.status();
-    if !status.is_success() {
-        anyhow::bail!("HTTP {status}");
-    }
-    let mut buf = Vec::with_capacity(32 * 1024);
-    resp.take(MAX_SEARCH_BYTES as u64 + 1)
-        .read_to_end(&mut buf)
-        .context("读取搜索结果失败")?;
-    if buf.len() > MAX_SEARCH_BYTES {
-        buf.truncate(MAX_SEARCH_BYTES);
-    }
-    let html = String::from_utf8_lossy(&buf);
-    Ok(parse_ddg_html_results(&html, limit))
-}
-
-pub fn parse_ddg_html_results(html: &str, limit: usize) -> Vec<WebSearchHit> {
-    let mut hits = Vec::new();
-    let mut search_pos = 0usize;
-    let marker = "class=\"result__a\"";
-
-    while hits.len() < limit {
-        let Some(rel_idx) = html[search_pos..].find(marker) else {
-            break;
-        };
-        let tag_start = search_pos + rel_idx;
-        let after_marker = tag_start + marker.len();
-        let Some(close_gt) = html[after_marker..].find('>') else {
-            break;
-        };
-        let open_lt = html[..tag_start].rfind('<').unwrap_or(tag_start);
-        let anchor_tag = &html[open_lt..=after_marker + close_gt];
-        let raw_href = extract_attr(anchor_tag, "href").unwrap_or_default();
-        let resolved_url = normalize_ddg_href(&raw_href);
-
-        let title_start = after_marker + close_gt + 1;
-        let Some(end_a) = html[title_start..].find("</a>") else {
-            break;
-        };
-        let raw_title = &html[title_start..title_start + end_a];
-        let title = clean_html_text(raw_title);
-
-        let rest_start = title_start + end_a + 4;
-        let snippet_window_end = (rest_start + 2400).min(html.len());
-        let window = &html[rest_start..snippet_window_end];
-        let snippet = extract_ddg_snippet(window);
-
-        if !title.is_empty() && resolved_url.starts_with("http") {
-            hits.push(WebSearchHit {
-                title,
-                url: resolved_url,
-                snippet,
-            });
-        }
-        search_pos = rest_start;
-    }
-    hits
-}
-
-fn extract_attr(fragment: &str, attr: &str) -> Option<String> {
-    let needle = format!("{attr}=\"");
-    let pos = fragment.rfind(&needle)?;
-    let val_start = pos + needle.len();
-    let val_end = fragment[val_start..].find('"')?;
-    Some(decode_html_entities(
-        &fragment[val_start..val_start + val_end],
-    ))
-}
-
-fn extract_ddg_snippet(window: &str) -> String {
-    if let Some(pos) = window.find("class=\"result__snippet\"") {
-        let after = &window[pos..];
-        if let Some(gt) = after.find('>') {
-            let body = &after[gt + 1..];
-            if let Some(end) = body.find("</a>").or_else(|| body.find("</div>")) {
-                return clean_html_text(&body[..end]);
-            }
-        }
-    }
-    String::new()
-}
-
-fn normalize_ddg_href(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let normalized = if trimmed.starts_with("//") {
-        format!("https:{trimmed}")
-    } else if trimmed.starts_with('/') {
-        format!("https://html.duckduckgo.com{trimmed}")
-    } else {
-        trimmed.to_owned()
-    };
-    if let Ok(parsed) = reqwest::Url::parse(&normalized) {
-        if parsed.path().starts_with("/l/") {
-            for (k, v) in parsed.query_pairs() {
-                if k == "uddg" && !v.trim().is_empty() {
-                    return v.into_owned();
-                }
-            }
-        }
-        return parsed.to_string();
-    }
-    normalized
-}
-
-fn clean_html_text(raw: &str) -> String {
-    let mut no_tags = String::with_capacity(raw.len());
-    let mut in_tag = false;
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => {
-                in_tag = false;
-                let next_is_punct = matches!(
-                    chars.peek().copied(),
-                    Some('.' | ',' | ';' | ':' | '!' | '?' | ')' | ']')
-                );
-                if !next_is_punct && !no_tags.ends_with(' ') {
-                    no_tags.push(' ');
-                }
-            }
-            _ if !in_tag => no_tags.push(ch),
-            _ => {}
-        }
-    }
-    let decoded = decode_html_entities(&no_tags);
-    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn decode_html_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ")
-}
-
 enum InterrogatorCommand {
+    RefreshFs,
     Submit {
         ticker: String,
         name: String,
@@ -2108,11 +324,11 @@ enum InterrogatorCommand {
     },
     Interrupt,
     Reset,
-    RefreshFs,
     Shutdown,
 }
 
-/// Asynchronous controller hosting Alan V2 across Company, Industry, Briefing, and Portfolio scopes.
+/// Asynchronous controller hosting Alan across Company, Industry, Briefing, and Portfolio scopes
+/// over `alan-app-sdk` -> lifecycle-bound `alan host serve` mounting `/mnt/m3`.
 #[derive(Clone)]
 pub struct M3InterrogatorHandle {
     paths: WorkspacePaths,
@@ -2128,7 +344,7 @@ pub type M3AlanInterrogator = M3InterrogatorHandle;
 
 impl M3InterrogatorHandle {
     pub fn start_shared_credentials(paths: WorkspacePaths) -> Self {
-        Self::start_with_llm(paths, LlmSource::SharedProductCredentials)
+        Self::start_with_backend(paths, M3AlanBackend::Live)
     }
 
     /// Starts Alan with an async wakeup notifier fired whenever an event is pushed.
@@ -2136,16 +352,16 @@ impl M3InterrogatorHandle {
         paths: WorkspacePaths,
         notify: Arc<tokio::sync::Notify>,
     ) -> Self {
-        Self::start_with_llm_inner(paths, LlmSource::SharedProductCredentials, Some(notify))
+        Self::start_with_backend_inner(paths, M3AlanBackend::Live, Some(notify))
     }
 
-    pub fn start_with_llm(paths: WorkspacePaths, llm: LlmSource) -> Self {
-        Self::start_with_llm_inner(paths, llm, None)
+    pub fn start_with_backend(paths: WorkspacePaths, backend: M3AlanBackend) -> Self {
+        Self::start_with_backend_inner(paths, backend, None)
     }
 
-    fn start_with_llm_inner(
+    fn start_with_backend_inner(
         paths: WorkspacePaths,
-        llm: LlmSource,
+        backend: M3AlanBackend,
         notify: Option<Arc<tokio::sync::Notify>>,
     ) -> Self {
         let fs = Arc::new(M3WorkbenchFs::new(paths.clone()));
@@ -2185,213 +401,366 @@ impl M3InterrogatorHandle {
                 };
 
                 rt.block_on(async move {
-                    let app = match boot_m3_embedded(
-                        worker_paths.clone(),
-                        Arc::clone(&fs_worker),
-                        llm,
-                    )
-                    .await
-                    {
-                        Ok(app) => app,
-                        Err(err) => {
-                            push_event(
-                                &events_worker,
-                                InterrogatorEvent::Error {
-                                    message: friendly_m3_credentials_error(&format!("{err:#}")),
-                                },
-                            );
-                            return;
-                        }
-                    };
-
-                    let mut client: RootAgentClient = app.root_agent();
-                    let mut stream = match client.event_stream().await {
-                        Ok(s) => s,
-                        Err(err) => {
-                            push_event(
-                                &events_worker,
-                                InterrogatorEvent::Error {
-                                    message: format!("打开 Alan 事件流失败: {err:#}"),
-                                },
-                            );
-                            let _ = app.shutdown().await;
-                            return;
-                        }
-                    };
-                    push_event(&events_worker, InterrogatorEvent::Ready);
-
-                    let mut active_submission: Option<String> = None;
-
-                    loop {
-                        tokio::select! {
-                            maybe_cmd = cmd_rx.recv() => {
-                                let Some(cmd) = maybe_cmd else {
-                                    break;
-                                };
+                    match backend {
+                        M3AlanBackend::Mock(responder) => {
+                            push_event(&events_worker, InterrogatorEvent::Ready);
+                            let mut seq = 0usize;
+                            let mut sub_counter = 0u64;
+                            while let Some(cmd) = cmd_rx.recv().await {
                                 match cmd {
-                                    InterrogatorCommand::Submit { ticker, name, bucket, question } => {
-                                        fs_worker.refresh();
-                                        let prompt = compose_interrogation_turn(&ticker, &name, bucket, &question);
-                                        match client.submit_text(prompt.clone()).await {
-                                            Ok(submission_id) => {
-                                                active_submission = Some(submission_id.clone());
-                                                push_event(&events_worker, InterrogatorEvent::UserSubmitted {
-                                                    submission_id,
-                                                    prompt: question,
-                                                });
-                                            }
-                                            Err(err) => {
-                                                push_event(&events_worker, InterrogatorEvent::Error {
-                                                    message: friendly_m3_credentials_error(&format!("{err:#}")),
-                                                });
-                                            }
-                                        }
-                                    }
-                                    InterrogatorCommand::SubmitScoped { scope, lang, question } => {
-                                        fs_worker.refresh();
-                                        let prompt = scope.compose_interrogation_turn(&worker_paths, lang, &question);
-                                        match client.submit_text(prompt).await {
-                                            Ok(submission_id) => {
-                                                active_submission = Some(submission_id.clone());
-                                                push_event(&events_worker, InterrogatorEvent::UserSubmitted {
-                                                    submission_id,
-                                                    prompt: question,
-                                                });
-                                            }
-                                            Err(err) => {
-                                                push_event(&events_worker, InterrogatorEvent::Error {
-                                                    message: friendly_m3_credentials_error(&format!("{err:#}")),
-                                                });
-                                            }
-                                        }
-                                    }
-                                    InterrogatorCommand::SubmitPrompt { display_prompt, full_prompt } => {
-                                        fs_worker.refresh();
-                                        match client.submit_text(full_prompt).await {
-                                            Ok(submission_id) => {
-                                                active_submission = Some(submission_id.clone());
-                                                push_event(&events_worker, InterrogatorEvent::UserSubmitted {
-                                                    submission_id,
-                                                    prompt: display_prompt,
-                                                });
-                                            }
-                                            Err(err) => {
-                                                push_event(&events_worker, InterrogatorEvent::Error {
-                                                    message: friendly_m3_credentials_error(&format!("{err:#}")),
-                                                });
-                                            }
-                                        }
-                                    }
-                                    InterrogatorCommand::Interrupt => {
-                                        let _ = client.interrupt(active_submission.as_deref()).await;
-                                    }
+                                    InterrogatorCommand::RefreshFs => fs_worker.refresh(),
+                                    InterrogatorCommand::Interrupt => {}
                                     InterrogatorCommand::Reset => {
-                                        active_submission = None;
-                                        let opts = SessionOptions::default().with_system_prompt_mode(
-                                            SystemPromptMode::Replace {
-                                                prompt: M3_INTERROGATOR_SYSTEM_PROMPT.to_string(),
-                                            },
-                                        );
-                                        match app.reset_session(opts).await {
-                                            Ok(_) => {
-                                                client = app.root_agent();
-                                                match client.event_stream().await {
-                                                    Ok(next_stream) => {
-                                                        stream = next_stream;
-                                                        push_event(&events_worker, InterrogatorEvent::ResetDone);
-                                                    }
-                                                    Err(err) => {
-                                                        push_event(&events_worker, InterrogatorEvent::Error {
-                                                            message: format!("重置事件流失败: {err:#}"),
-                                                        });
-                                                    }
-                                                }
-                                            }
-                                            Err(err) => {
-                                                push_event(&events_worker, InterrogatorEvent::Error {
-                                                    message: format!("重置审讯会话失败: {err:#}"),
-                                                });
-                                            }
-                                        }
-                                    }
-                                    InterrogatorCommand::RefreshFs => {
-                                        fs_worker.refresh();
+                                        push_event(&events_worker, InterrogatorEvent::ResetDone);
                                     }
                                     InterrogatorCommand::Shutdown => break,
-                                }
-                            }
-                            ev = stream.next_event() => {
-                                match ev {
-                                    Ok(event) => match event {
-                                        EmbedEvent::TextDelta { submission_id, chunk, is_final } => {
-                                            push_event(&events_worker, InterrogatorEvent::TextDelta {
-                                                submission_id,
-                                                chunk,
-                                                is_final,
-                                            });
-                                        }
-                                        EmbedEvent::ToolStarted { call_id, name, title } => {
-                                            push_event(&events_worker, InterrogatorEvent::ToolStarted {
-                                                call_id,
-                                                name,
-                                                title,
-                                            });
-                                        }
-                                        EmbedEvent::ToolProgress { call_id, preview } => {
-                                            push_event(&events_worker, InterrogatorEvent::ToolProgress {
-                                                call_id,
-                                                preview,
-                                            });
-                                        }
-                                        EmbedEvent::ToolFinished { call_id, name, status, preview } => {
-                                            push_event(&events_worker, InterrogatorEvent::ToolFinished {
-                                                call_id,
-                                                name,
-                                                status,
-                                                preview: preview.unwrap_or_default(),
-                                            });
-                                        }
-                                        EmbedEvent::Error { message, .. } => {
-                                            push_event(&events_worker, InterrogatorEvent::Error {
-                                                message: friendly_m3_credentials_error(&message),
-                                            });
-                                        }
-                                        EmbedEvent::TurnFinished { submission_id, status, error } => {
-                                            active_submission = None;
-                                            push_event(&events_worker, InterrogatorEvent::TurnDone {
-                                                submission_id,
-                                                completed: status == UiInputStatus::Completed,
-                                                error: error.map(|e| friendly_m3_credentials_error(&e)),
-                                            });
-                                        }
-                                        EmbedEvent::Usage { usage: snap, .. } => {
-                                            if let Ok(mut guard) = usage_worker.lock() {
-                                                guard.0 = guard.0.saturating_add(snap.input_tokens);
-                                                guard.1 = guard.1.saturating_add(snap.output_tokens);
+                                    InterrogatorCommand::Submit {
+                                        ticker,
+                                        name,
+                                        bucket,
+                                        question,
+                                    } => {
+                                        fs_worker.refresh();
+                                        let prompt = compose_interrogation_turn(
+                                            &ticker, &name, bucket, &question,
+                                        );
+                                        sub_counter += 1;
+                                        let sub_id = format!("mock-{sub_counter}");
+                                        push_event(
+                                            &events_worker,
+                                            InterrogatorEvent::UserSubmitted {
+                                                submission_id: sub_id.clone(),
+                                                prompt: question,
+                                            },
+                                        );
+                                        match responder.respond(&prompt) {
+                                            Ok(reply) => {
+                                                if let Ok(mut u) = usage_worker.lock() {
+                                                    u.0 = u.0.saturating_add(reply.input_tokens);
+                                                    u.1 = u.1.saturating_add(reply.output_tokens);
+                                                }
+                                                for ev in &reply.events {
+                                                    let (_, maybe_iev) =
+                                                        translate_app_event(ev, &mut seq);
+                                                    if let Some(iev) = maybe_iev {
+                                                        push_event(&events_worker, iev);
+                                                    }
+                                                }
+                                                if !reply.text.is_empty() {
+                                                    push_event(
+                                                        &events_worker,
+                                                        InterrogatorEvent::TextDelta {
+                                                            submission_id: Some(sub_id.clone()),
+                                                            chunk: reply.text,
+                                                            is_final: true,
+                                                        },
+                                                    );
+                                                }
+                                                push_event(
+                                                    &events_worker,
+                                                    InterrogatorEvent::TurnDone {
+                                                        submission_id: sub_id,
+                                                        completed: reply.error.is_none(),
+                                                        error: reply.error,
+                                                    },
+                                                );
+                                            }
+                                            Err(err) => {
+                                                push_event(
+                                                    &events_worker,
+                                                    InterrogatorEvent::TurnDone {
+                                                        submission_id: sub_id,
+                                                        completed: false,
+                                                        error: Some(format!("{err:#}")),
+                                                    },
+                                                );
                                             }
                                         }
-                                        EmbedEvent::ThinkingDelta { .. }
-                                        | EmbedEvent::PendingRequest { .. } => {}
                                     }
-                                    Err(err) => {
-                                        push_event(&events_worker, InterrogatorEvent::Error {
-                                            message: format!("Alan 事件流中断: {err:#}"),
-                                        });
-                                        break;
+                                    InterrogatorCommand::SubmitScoped {
+                                        scope,
+                                        lang,
+                                        question,
+                                    } => {
+                                        fs_worker.refresh();
+                                        let prompt = scope.compose_interrogation_turn(
+                                            &worker_paths,
+                                            lang,
+                                            &question,
+                                        );
+                                        sub_counter += 1;
+                                        let sub_id = format!("mock-{sub_counter}");
+                                        push_event(
+                                            &events_worker,
+                                            InterrogatorEvent::UserSubmitted {
+                                                submission_id: sub_id.clone(),
+                                                prompt: question,
+                                            },
+                                        );
+                                        match responder.respond(&prompt) {
+                                            Ok(reply) => {
+                                                if let Ok(mut u) = usage_worker.lock() {
+                                                    u.0 = u.0.saturating_add(reply.input_tokens);
+                                                    u.1 = u.1.saturating_add(reply.output_tokens);
+                                                }
+                                                for ev in &reply.events {
+                                                    let (_, maybe_iev) =
+                                                        translate_app_event(ev, &mut seq);
+                                                    if let Some(iev) = maybe_iev {
+                                                        push_event(&events_worker, iev);
+                                                    }
+                                                }
+                                                if !reply.text.is_empty() {
+                                                    push_event(
+                                                        &events_worker,
+                                                        InterrogatorEvent::TextDelta {
+                                                            submission_id: Some(sub_id.clone()),
+                                                            chunk: reply.text,
+                                                            is_final: true,
+                                                        },
+                                                    );
+                                                }
+                                                push_event(
+                                                    &events_worker,
+                                                    InterrogatorEvent::TurnDone {
+                                                        submission_id: sub_id,
+                                                        completed: reply.error.is_none(),
+                                                        error: reply.error,
+                                                    },
+                                                );
+                                            }
+                                            Err(err) => {
+                                                push_event(
+                                                    &events_worker,
+                                                    InterrogatorEvent::TurnDone {
+                                                        submission_id: sub_id,
+                                                        completed: false,
+                                                        error: Some(format!("{err:#}")),
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                    InterrogatorCommand::SubmitPrompt {
+                                        display_prompt,
+                                        full_prompt,
+                                    } => {
+                                        fs_worker.refresh();
+                                        sub_counter += 1;
+                                        let sub_id = format!("mock-{sub_counter}");
+                                        push_event(
+                                            &events_worker,
+                                            InterrogatorEvent::UserSubmitted {
+                                                submission_id: sub_id.clone(),
+                                                prompt: display_prompt,
+                                            },
+                                        );
+                                        match responder.respond(&full_prompt) {
+                                            Ok(reply) => {
+                                                if let Ok(mut u) = usage_worker.lock() {
+                                                    u.0 = u.0.saturating_add(reply.input_tokens);
+                                                    u.1 = u.1.saturating_add(reply.output_tokens);
+                                                }
+                                                for ev in &reply.events {
+                                                    let (_, maybe_iev) =
+                                                        translate_app_event(ev, &mut seq);
+                                                    if let Some(iev) = maybe_iev {
+                                                        push_event(&events_worker, iev);
+                                                    }
+                                                }
+                                                if !reply.text.is_empty() {
+                                                    push_event(
+                                                        &events_worker,
+                                                        InterrogatorEvent::TextDelta {
+                                                            submission_id: Some(sub_id.clone()),
+                                                            chunk: reply.text,
+                                                            is_final: true,
+                                                        },
+                                                    );
+                                                }
+                                                push_event(
+                                                    &events_worker,
+                                                    InterrogatorEvent::TurnDone {
+                                                        submission_id: sub_id,
+                                                        completed: reply.error.is_none(),
+                                                        error: reply.error,
+                                                    },
+                                                );
+                                            }
+                                            Err(err) => {
+                                                push_event(
+                                                    &events_worker,
+                                                    InterrogatorEvent::TurnDone {
+                                                        submission_id: sub_id,
+                                                        completed: false,
+                                                        error: Some(format!("{err:#}")),
+                                                    },
+                                                );
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
+                        M3AlanBackend::Live => {
+                            let def_dir = match TempDefinitionDir::create(
+                                "interrogator",
+                                M3_INTERROGATOR_SYSTEM_PROMPT,
+                            ) {
+                                Ok(d) => d,
+                                Err(err) => {
+                                    push_event(
+                                        &events_worker,
+                                        InterrogatorEvent::Error {
+                                            message: format!("无法初始化 Alan 定义目录: {err:#}"),
+                                        },
+                                    );
+                                    return;
+                                }
+                            };
+                            let (runtime, runtime_fs) = match spawn_m3_runtime(
+                                worker_paths.clone(),
+                                M3WorkstreamKind::InteractiveInterrogation,
+                                Some(def_dir.path().to_path_buf()),
+                                false,
+                            )
+                            .await
+                            {
+                                Ok(pair) => pair,
+                                Err(err) => {
+                                    push_event(
+                                        &events_worker,
+                                        InterrogatorEvent::Error {
+                                            message: friendly_m3_credentials_error(&format!(
+                                                "{err:#}"
+                                            )),
+                                        },
+                                    );
+                                    return;
+                                }
+                            };
 
-                    let _ = app.shutdown().await;
+                            let mut stream = match runtime.client().event_stream().await {
+                                Ok(s) => s,
+                                Err(err) => {
+                                    push_event(
+                                        &events_worker,
+                                        InterrogatorEvent::Error {
+                                            message: format!("打开 Alan 事件流失败: {err:#}"),
+                                        },
+                                    );
+                                    let _ = runtime.shutdown().await;
+                                    return;
+                                }
+                            };
+                            push_event(&events_worker, InterrogatorEvent::Ready);
+                            let mut seq = 0usize;
+
+                            loop {
+                                tokio::select! {
+                                    maybe_cmd = cmd_rx.recv() => {
+                                        let Some(cmd) = maybe_cmd else {
+                                            break;
+                                        };
+                                        match cmd {
+                                            InterrogatorCommand::RefreshFs => {
+                                                fs_worker.refresh();
+                                                runtime_fs.refresh();
+                                            }
+                                            InterrogatorCommand::Submit { ticker, name, bucket, question } => {
+                                                fs_worker.refresh();
+                                                runtime_fs.refresh();
+                                                let prompt = compose_interrogation_turn(&ticker, &name, bucket, &question);
+                                                match runtime.client().submit_text(&prompt).await {
+                                                    Ok(sub_id) => push_event(
+                                                        &events_worker,
+                                                        InterrogatorEvent::UserSubmitted {
+                                                            submission_id: sub_id,
+                                                            prompt: question,
+                                                        },
+                                                    ),
+                                                    Err(err) => push_event(
+                                                        &events_worker,
+                                                        InterrogatorEvent::Error {
+                                                            message: format!("提交 Alan 问题失败: {err:#}"),
+                                                        },
+                                                    ),
+                                                }
+                                            }
+                                            InterrogatorCommand::SubmitScoped { scope, lang, question } => {
+                                                fs_worker.refresh();
+                                                runtime_fs.refresh();
+                                                let prompt = scope.compose_interrogation_turn(&worker_paths, lang, &question);
+                                                match runtime.client().submit_text(&prompt).await {
+                                                    Ok(sub_id) => push_event(
+                                                        &events_worker,
+                                                        InterrogatorEvent::UserSubmitted {
+                                                            submission_id: sub_id,
+                                                            prompt: question,
+                                                        },
+                                                    ),
+                                                    Err(err) => push_event(
+                                                        &events_worker,
+                                                        InterrogatorEvent::Error {
+                                                            message: format!("提交 Alan 问题失败: {err:#}"),
+                                                        },
+                                                    ),
+                                                }
+                                            }
+                                            InterrogatorCommand::SubmitPrompt { display_prompt, full_prompt } => {
+                                                fs_worker.refresh();
+                                                runtime_fs.refresh();
+                                                match runtime.client().submit_text(&full_prompt).await {
+                                                    Ok(sub_id) => push_event(
+                                                        &events_worker,
+                                                        InterrogatorEvent::UserSubmitted {
+                                                            submission_id: sub_id,
+                                                            prompt: display_prompt,
+                                                        },
+                                                    ),
+                                                    Err(err) => push_event(
+                                                        &events_worker,
+                                                        InterrogatorEvent::Error {
+                                                            message: format!("提交 Alan 问题失败: {err:#}"),
+                                                        },
+                                                    ),
+                                                }
+                                            }
+                                            InterrogatorCommand::Interrupt => {
+                                                let _ = runtime.client().interrupt(None).await;
+                                            }
+                                            InterrogatorCommand::Reset => {
+                                                let _ = runtime.client().write_ctl("reset").await;
+                                                push_event(&events_worker, InterrogatorEvent::ResetDone);
+                                            }
+                                            InterrogatorCommand::Shutdown => break,
+                                        }
+                                    }
+                                    ev_res = stream.next_event() => {
+                                        let Ok(ev) = ev_res else {
+                                            break;
+                                        };
+                                        if matches!(ev, AppEvent::AgentSettled { .. }) {
+                                            continue;
+                                        }
+                                        let (_, maybe_iev) = translate_app_event(&ev, &mut seq);
+                                        if let Some(iev) = maybe_iev {
+                                            push_event(&events_worker, iev);
+                                        }
+                                    }
+                                }
+                            }
+
+                            let _ = runtime.shutdown().await;
+                        }
+                    }
                 });
             })
         {
             push_event(
                 &events_spawn_err,
                 InterrogatorEvent::Error {
-                    message: format!("无法启动 Alan 审讯线程: {err}"),
+                    message: format!("无法创建 Alan 工作线程: {err}"),
                 },
             );
         }
@@ -2439,7 +808,7 @@ impl M3InterrogatorHandle {
     }
 
     /// Submits a scoped interrogation turn across any [`AlanScope`] variant using
-    /// the shared `/mnt/m3` mount, deterministic tools, and [`M3ToolPolicyHook`].
+    /// the shared `/mnt/m3` pure `aP` FileServer mount.
     pub fn submit_scoped(&self, scope: &AlanScope, lang: UiLang, question: impl Into<String>) {
         let q = question.into();
         if q.trim().is_empty() {
@@ -2482,6 +851,14 @@ impl M3InterrogatorHandle {
             .map(|mut q| std::mem::take(&mut *q))
             .unwrap_or_default()
     }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let prefix: String = text.chars().take(max_chars).collect();
+    format!("{prefix}…")
 }
 
 struct EventSink {
@@ -2848,103 +1225,6 @@ fn build_portfolio_context_preamble(paths: &WorkspacePaths, lang: UiLang) -> Str
             industries.len()
         ),
     }
-}
-
-/// Builds and boots Project-M3's isolated Alan V2 instance.
-#[tracing::instrument(skip(paths, fs, llm))]
-pub async fn boot_m3_embedded(
-    paths: WorkspacePaths,
-    fs: Arc<M3WorkbenchFs>,
-    llm: LlmSource,
-) -> Result<EmbeddedAlan> {
-    let mut tools = ToolRegistry::new();
-    tools.register(M3StatusTool {
-        paths: paths.clone(),
-    });
-    tools.register(M3ReportTool {
-        paths: paths.clone(),
-    });
-    tools.register(M3DossierTool {
-        paths: paths.clone(),
-    });
-    tools.register(M3UpdateDraftTool {
-        paths: paths.clone(),
-        fs: Arc::clone(&fs),
-    });
-    tools.register(M3FsListTool {
-        fs: Arc::clone(&fs),
-    });
-    tools.register(M3FsReadTool {
-        fs: Arc::clone(&fs),
-    });
-    tools.register(M3UniverseQueryTool {
-        paths: paths.clone(),
-    });
-    tools.register(M3PeerPercentilesTool {
-        paths: paths.clone(),
-    });
-    tools.register(M3SemanticNeighborsTool {
-        paths: paths.clone(),
-    });
-    tools.register(M3EventsForTickerTool {
-        paths: paths.clone(),
-    });
-    tools.register(M3IndustryMatrixTool { paths });
-    tools.register(M3WebSearchTool);
-
-    let process = AgentProcessConfig {
-        trust_posture: TrustPosture::ConfinedTrusted,
-        ..Default::default()
-    };
-
-    let config = EmbeddedConfig::ephemeral(llm)
-        .with_process_config(process)
-        .with_mount("/mnt/m3", fs as Arc<dyn FileServer>, Access::ReadOnly)
-        .with_tools(tools)
-        .with_tool_policy_hook(Arc::new(M3ToolPolicyHook))
-        .with_builtin_skills(false)
-        .with_system_prompt_mode(SystemPromptMode::Replace {
-            prompt: M3_INTERROGATOR_SYSTEM_PROMPT.to_string(),
-        });
-
-    EmbeddedAlan::boot(config).await
-}
-
-/// Builds and boots a lightweight single-pass Alan instance for Feynman defense critiques
-/// without external web/universe tool loops.
-pub async fn boot_m3_feynman_embedded(llm: LlmSource, lang: UiLang) -> Result<EmbeddedAlan> {
-    let prompt = match lang {
-        UiLang::Zh => {
-            "你是 Project-M3 费曼答辩审讯官 Alan。用户提示词中已包含全部确定性财务、档案或行业上下文；\
-             严禁调用任何外部工具或等待补充查询，请在单轮内直接完成审讯点评。\
-             严禁修改 `human_judgment` 或 `memos/`，严禁编造财务数字或输出买卖指令。\
-             直接按要求的 ```json 代码块格式输出点评、盲区与可量化事前证伪指标。"
-        }
-        UiLang::En => {
-            "You are Alan, Project-M3's Feynman defense coach. All required financial, dossier, and industry context is already provided in the prompt.\n\
-             Do not call tools or wait for extra lookups — produce your critique in one direct pass.\n\
-             Never mutate `human_judgment` or `memos/`, never fabricate numbers, and never issue buy/sell commands.\n\
-             Reply directly starting with the requested ```json block."
-        }
-    };
-
-    let mut process = AgentProcessConfig {
-        trust_posture: TrustPosture::ConfinedTrusted,
-        ..Default::default()
-    };
-    process.agent_config.core_config.max_tool_loops = Some(1);
-    process.agent_config.runtime_config.max_tool_loops = 1;
-
-    let config = EmbeddedConfig::ephemeral(llm)
-        .with_process_config(process)
-        .with_tools(ToolRegistry::new())
-        .with_tool_policy_hook(Arc::new(M3ToolPolicyHook))
-        .with_builtin_skills(false)
-        .with_system_prompt_mode(SystemPromptMode::Replace {
-            prompt: prompt.to_owned(),
-        });
-
-    EmbeddedAlan::boot(config).await
 }
 
 pub fn friendly_m3_credentials_error(raw: &str) -> String {
@@ -3377,7 +1657,7 @@ pub struct ScopedAlanReply {
 }
 
 /// Executes one synchronous scoped Alan interrogation turn using the configured
-/// shared Alan connection profile (`LlmSource::SharedProductCredentials`),
+/// shared Alan connection profile (`M3AlanBackend::Live`),
 /// loading and persisting the scope's [`alan_session`] file.
 pub fn ask_scoped_blocking(
     paths: &WorkspacePaths,
@@ -3398,24 +1678,17 @@ pub fn ask_scoped_blocking(
             anyhow::bail!("{}", friendly_m3_credentials_error(&format!("{err:#}")));
         }
     }
-    ask_scoped_blocking_with_llm(
-        paths,
-        scope,
-        lang,
-        question,
-        timeout,
-        LlmSource::SharedProductCredentials,
-    )
+    ask_scoped_blocking_with_backend(paths, scope, lang, question, timeout, M3AlanBackend::Live)
 }
 
-/// Executes one synchronous scoped Alan interrogation turn with an explicit [`LlmSource`].
-pub fn ask_scoped_blocking_with_llm(
+/// Executes one synchronous scoped Alan interrogation turn with an explicit [`M3AlanBackend`].
+pub fn ask_scoped_blocking_with_backend(
     paths: &WorkspacePaths,
     scope: &AlanScope,
     lang: UiLang,
     question: &str,
     timeout: Duration,
-    llm: LlmSource,
+    backend: M3AlanBackend,
 ) -> Result<ScopedAlanReply> {
     let trimmed_q = question.trim();
     anyhow::ensure!(
@@ -3442,7 +1715,7 @@ pub fn ask_scoped_blocking_with_llm(
     let session_path = alan_session::alan_session_path(paths, &norm_scope);
     let full_prompt =
         compose_scoped_prompt_with_history(paths, &norm_scope, lang, &session.messages, trimmed_q);
-    let handle = M3InterrogatorHandle::start_with_llm(paths.clone(), llm);
+    let handle = M3InterrogatorHandle::start_with_backend(paths.clone(), backend);
     handle.submit_prompt(trimmed_q, full_prompt);
     let mut active_submission_id: Option<String> = None;
     let mut raw_prose = String::new();
@@ -3767,26 +2040,20 @@ fn extract_bracket_tickers(raw: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::alan_client::M3MockReply;
     use crate::model::{
-        AnnualFinancials, Bucket, CompanyEntry, DataSource, DecisionJournal, FieldProvenance,
-        PriceSnapshot, RawCompanyFactsSummary, ValuationAssumptions, WatchlistFile,
+        CompanyEntry, DataSource, DecisionJournal, Latticework, ValuationAssumptions, WatchlistFile,
     };
-    use alan_ap::{ErrorCode, Fid, OpenMode};
-    use alan_llm::{GenerationResponse, MockLlmProvider, TokenUsage, ToolCall};
-    use alan_os_host::embed::LlmClient;
-    use rust_decimal::Decimal;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
 
-    fn temp_m3_workspace(label: &str) -> (PathBuf, WorkspacePaths) {
-        let dir = std::env::temp_dir().join(format!("m3-alan-test-{label}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn make_test_workspace(label: &str) -> (PathBuf, WorkspacePaths) {
+        let dir = std::env::temp_dir().join(format!(
+            "m3_interrogator_test_{label}_{}_{}",
+            std::process::id(),
+            store::now_ms()
+        ));
         let paths = WorkspacePaths::from_root(dir.clone());
-        std::fs::create_dir_all(&paths.workbench_dir).unwrap();
-        std::fs::create_dir_all(paths.workbench_dir.join("dossiers")).unwrap();
-        std::fs::create_dir_all(paths.data_dir.join("raw/sec")).unwrap();
-        std::fs::create_dir_all(paths.data_dir.join("raw/prices")).unwrap();
+        std::fs::create_dir_all(paths.dossiers_dir()).unwrap();
+        std::fs::create_dir_all(paths.industries_dir()).unwrap();
         std::fs::create_dir_all(paths.data_dir.join("computed")).unwrap();
 
         let wl = WatchlistFile {
@@ -3800,7 +2067,7 @@ mod tests {
                 source: DataSource::SecEdgar,
                 cik: Some("0000320193".into()),
                 currency: "USD".into(),
-                circle: "消费生态 / 硬件+服务".into(),
+                circle: "Consumer Tech".into(),
                 too_hard_reason: None,
                 assumptions: ValuationAssumptions {
                     multiple_low: Decimal::from(18),
@@ -3812,1706 +2079,114 @@ mod tests {
             }],
         };
         store::save_watchlist(&paths, &wl).unwrap();
-
-        let journal = DecisionJournal {
-            schema_version: 1,
-            account_note: "TEST".into(),
-            currency: "USD".into(),
-            starting_cash: Decimal::from(100_000),
-            cash_balance: Decimal::from(100_000),
-            benchmark_symbol: "^GSPC".into(),
-            benchmark_start_price: None,
-            positions: Vec::new(),
-            entries: Vec::new(),
-        };
-        store::save_journal(&paths, &journal).unwrap();
-
-        let facts = RawCompanyFactsSummary {
-            schema_version: crate::edgar::SEC_FACTS_SCHEMA_VERSION,
-            extractor_version: crate::edgar::SEC_EXTRACTOR_VERSION,
-            ticker: "AAPL".into(),
-            entity_name: "Apple Inc.".into(),
-            cik: "0000320193".into(),
-            source_url: "https://data.sec.gov/api/xbrl/companyfacts/CIK0000320193.json".into(),
-            raw_sha256: "deadbeef12345678".into(),
-            fetched_at_ms: 1_700_000_000_000,
-            annuals: vec![AnnualFinancials {
-                fiscal_year: 2025,
-                period_end: "2025-09-27".into(),
-                filed: Some("2025-11-01".into()),
-                revenue: Decimal::from(400_000_000_000i64),
-                gross_profit: Decimal::from(185_000_000_000i64),
-                ebit: Decimal::from(125_000_000_000i64),
-                tax_expense: Decimal::from(20_000_000_000i64),
-                pretax_income: Decimal::from(124_000_000_000i64),
-                ocf: Decimal::from(118_000_000_000i64),
-                capex: Decimal::from(10_000_000_000i64),
-                sbc: Decimal::from(12_000_000_000i64),
-                buybacks: Decimal::from(90_000_000_000i64),
-                cash_and_st: Some(Decimal::from(65_000_000_000i64)),
-                total_debt: Decimal::from(100_000_000_000i64),
-                equity: Decimal::from(60_000_000_000i64),
-                diluted_shares: Decimal::from(15_200_000_000i64),
-                ending_shares: Decimal::from(15_000_000_000i64),
-                provenance: vec![FieldProvenance {
-                    field: "ocf".into(),
-                    source_tag: "us-gaap:NetCashProvidedByUsedInOperatingActivities".into(),
-                    filed: Some("2025-11-01".into()),
-                    period_end: "2025-09-27".into(),
-                    note: None,
-                }],
-            }],
-            ttm: None,
-            manual_note: None,
-        };
-        store::write_json_atomic(&paths.sec_facts_summary_path("AAPL"), &facts).unwrap();
-
-        let price = PriceSnapshot {
-            schema_version: 1,
-            symbol: "AAPL".into(),
-            price: Decimal::from(180),
-            previous_close: Some(Decimal::from(179)),
-            currency: "USD".into(),
-            exchange: "NMS".into(),
-            market_time_ms: Some(1_700_000_000_000),
-            fetched_at_ms: 1_700_000_000_000,
-            source_url: "https://query1.finance.yahoo.com/v8/finance/chart/AAPL".into(),
-        };
-        store::write_json_atomic(&paths.price_path("AAPL"), &price).unwrap();
-
-        let dossier = Dossier {
-            schema_version: 1,
-            ticker: "AAPL".into(),
-            name: "Apple Inc.".into(),
-            updated_at: "2026-11-18".into(),
-            draft_source: "manual_seed".into(),
-            three_sentence_business: "端到端软硬件生态锁定高留存用户并用回购放大每股股东盈余。"
-                .into(),
-            latticework: Latticework {
-                microeconomics: "生态转换成本高".into(),
-                ecology: "端侧 AI 与服务黏性".into(),
-                psychology_incentives: "以每股自由现金流为核心配资".into(),
-                capital_allocation: "持续净回购压缩股本".into(),
+        store::save_journal(
+            &paths,
+            &DecisionJournal {
+                schema_version: 1,
+                account_note: "TEST".into(),
+                currency: "USD".into(),
+                starting_cash: Decimal::from(100_000),
+                cash_balance: Decimal::from(100_000),
+                benchmark_symbol: "^GSPC".into(),
+                benchmark_start_price: None,
+                positions: Vec::new(),
+                entries: Vec::new(),
             },
-            premortem: vec!["硬件换机周期拉长叠加强监管拆分 App Store".into()],
-            open_questions: vec!["服务业务毛利率能否维持 70% 以上？".into()],
-            human_judgment: HumanJudgment {
-                pending_human_review: true,
-                my_stance: Some("WAITING_FOR_STRIKE_150".into()),
-                weight_rationale: Some("核心能力圈保留".into()),
-                falsification_metrics: vec!["活跃设备增长转负".into()],
-                feynman_checked_at: Some("2026-11-18".into()),
-                evidence_snapshot_id: None,
+        )
+        .unwrap();
+        store::save_dossier(
+            &paths,
+            &Dossier {
+                schema_version: 1,
+                ticker: "AAPL".into(),
+                name: "Apple Inc.".into(),
+                updated_at: "2026-12-01".into(),
+                draft_source: "test".into(),
+                three_sentence_business: "Ecosystem lock-in.".into(),
+                latticework: Latticework {
+                    microeconomics: String::new(),
+                    ecology: String::new(),
+                    psychology_incentives: String::new(),
+                    capital_allocation: String::new(),
+                },
+                premortem: vec!["Antitrust".into()],
+                open_questions: vec!["Services durability".into()],
+                human_judgment: crate::model::HumanJudgment {
+                    pending_human_review: false,
+                    my_stance: Some("Core compounder".into()),
+                    weight_rationale: None,
+                    falsification_metrics: vec!["Services GM < 65%".into()],
+                    feynman_checked_at: Some("2026-12-01".into()),
+                    evidence_snapshot_id: None,
+                },
             },
-        };
-        store::write_json_atomic(&paths.dossier_path("AAPL"), &dossier).unwrap();
+        )
+        .unwrap();
 
         (dir, paths)
     }
 
-    fn tool_call_response(id: &str, name: &str, arguments: Value) -> GenerationResponse {
-        GenerationResponse {
-            content: String::new(),
-            thinking: None,
-            thinking_signature: None,
-            redacted_thinking: Vec::new(),
-            tool_calls: vec![ToolCall {
-                id: Some(id.to_string()),
-                name: name.to_string(),
-                arguments,
-            }],
-            usage: Some(TokenUsage {
-                prompt_tokens: 16,
-                cached_prompt_tokens: None,
-                completion_tokens: 8,
-                total_tokens: 24,
-                reasoning_tokens: None,
-                ..Default::default()
-            }),
-            finish_reason: None,
-            warnings: Vec::new(),
-            provider_response_id: None,
-            provider_response_status: None,
-        }
-    }
-
-    fn text_response(text: &str) -> GenerationResponse {
-        GenerationResponse {
-            content: text.to_string(),
-            thinking: None,
-            thinking_signature: None,
-            redacted_thinking: Vec::new(),
-            tool_calls: Vec::new(),
-            usage: Some(TokenUsage {
-                prompt_tokens: 24,
-                cached_prompt_tokens: None,
-                completion_tokens: 18,
-                total_tokens: 42,
-                reasoning_tokens: None,
-                ..Default::default()
-            }),
-            finish_reason: None,
-            warnings: Vec::new(),
-            provider_response_id: None,
-            provider_response_status: None,
-        }
+    #[test]
+    fn parse_acme_evidence_tokens_supports_report_xbrl_and_dossier() {
+        let (dir, paths) = make_test_workspace("acme_tokens");
+        let prose = "Check [report:AAPL], [xbrl:AAPL], and [dossier:AAPL] for facts.";
+        let reports: Vec<MungerReport> = Vec::new();
+        let mut dossiers: HashMap<String, Option<Dossier>> = HashMap::new();
+        dossiers.insert(
+            "AAPL".to_owned(),
+            store::load_dossier(&paths, "AAPL").unwrap(),
+        );
+        let (_clean, tokens) = parse_acme_evidence_tokens(prose, "AAPL", &reports, &dossiers);
+        assert_eq!(tokens.len(), 3);
+        assert_eq!(tokens[0].kind, AcmeEvidenceKind::Report);
+        assert_eq!(tokens[1].kind, AcmeEvidenceKind::Xbrl);
+        assert_eq!(tokens[2].kind, AcmeEvidenceKind::Dossier);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn m3_tool_policy_hook_denies_all_redline_paths_and_human_judgment() {
-        let hook = M3ToolPolicyHook;
-
-        assert!(matches!(
-            hook.evaluate(
-                "m3_update_draft",
-                &json!({
-                    "ticker": "AAPL",
-                    "human_judgment": {"my_stance": "BUY_NOW"}
-                }),
-                ToolCapability::Write
-            ),
-            HookDecision::Deny(_)
-        ));
-        assert!(matches!(
-            hook.evaluate(
-                "m3_update_draft",
-                &json!({
-                    "ticker": "AAPL",
-                    "pending_human_review": false
-                }),
-                ToolCapability::Write
-            ),
-            HookDecision::Deny(_)
-        ));
-        assert!(matches!(
-            hook.evaluate(
-                "write_file",
-                &json!({
-                    "path": "data/munger/computed/AAPL.json",
-                    "content": "{}"
-                }),
-                ToolCapability::Write
-            ),
-            HookDecision::Deny(_)
-        ));
-        assert!(matches!(
-            hook.evaluate(
-                "write_file",
-                &json!({
-                    "path": "data/munger/raw/sec/AAPL_facts.json",
-                    "content": "{}"
-                }),
-                ToolCapability::Write
-            ),
-            HookDecision::Deny(_)
-        ));
-        assert!(matches!(
-            hook.evaluate(
-                "edit_file",
-                &json!({
-                    "path": "workbench/journal.json",
-                    "patch": "tamper"
-                }),
-                ToolCapability::Write
-            ),
-            HookDecision::Deny(_)
-        ));
-        assert!(matches!(
-            hook.evaluate(
-                "m3_update_draft",
-                &json!({
-                    "ticker": "AAPL",
-                    "open_questions": ["如果服务毛利跌破 65%，估值中枢下移多少？"]
-                }),
-                ToolCapability::Write
-            ),
-            HookDecision::Allow
-        ));
-        assert!(matches!(
-            hook.evaluate(
-                "m3_report",
-                &json!({"ticker": "AAPL"}),
-                ToolCapability::Read
-            ),
-            HookDecision::Allow
-        ));
-
-        for forbidden_path in [
-            "data/munger/lake/m3.duckdb",
-            "lake/m3.duckdb",
-            "data/munger/lake/parquet/companies.parquet",
-            "parquet/facts_annual.parquet",
-            "workbench/watchlist.json",
-            "workbench/budget.json",
-            "workbench/themes.json",
-            "workbench/memos/AAPL.md",
-            "memos/ADSK.md",
-            "data/munger/something.json",
-        ] {
-            assert!(
-                matches!(
-                    hook.evaluate(
-                        "write_file",
-                        &json!({"path": forbidden_path, "content": "x"}),
-                        ToolCapability::Write
-                    ),
-                    HookDecision::Deny(_)
-                ),
-                "expected deny for {forbidden_path}"
-            );
-            assert!(
-                matches!(
-                    hook.evaluate(
-                        "read_file",
-                        &json!({"path": forbidden_path}),
-                        ToolCapability::Read
-                    ),
-                    HookDecision::Deny(_)
-                ),
-                "expected read-arg deny for {forbidden_path}"
-            );
-        }
-
-        assert!(matches!(
-            hook.evaluate(
-                "m3_update_draft",
-                &json!({"ticker": "AAPL", "extra_field": "bad"}),
-                ToolCapability::Write
-            ),
-            HookDecision::Deny(_)
-        ));
-        assert!(matches!(
-            hook.evaluate(
-                "web_fetch",
-                &json!({"url": "https://example.com"}),
-                ToolCapability::Network
-            ),
-            HookDecision::Deny(_)
-        ));
-        assert!(matches!(
-            hook.evaluate("mystery_tool", &json!({}), ToolCapability::Unknown),
-            HookDecision::Deny(_)
-        ));
-
-        // Normal read queries on Lakehouse tools should pass without false positives.
-        assert!(matches!(
-            hook.evaluate(
-                "m3_semantic_neighbors",
-                &json!({"query": "CAD software subscription business", "limit": 10}),
-                ToolCapability::Read
-            ),
-            HookDecision::Allow
-        ));
-        assert!(matches!(
-            hook.evaluate(
-                "m3_universe_query",
-                &json!({"min_roic_5y": 15, "exclude_financials": true, "limit": 20}),
-                ToolCapability::Read
-            ),
-            HookDecision::Allow
-        ));
-        assert!(matches!(
-            hook.evaluate(
-                "m3_peer_percentiles",
-                &json!({"ticker": "ADSK", "limit": 10}),
-                ToolCapability::Read
-            ),
-            HookDecision::Allow
-        ));
-        assert!(matches!(
-            hook.evaluate(
-                "m3_events_for_ticker",
-                &json!({"ticker": "ADSK"}),
-                ToolCapability::Read
-            ),
-            HookDecision::Allow
-        ));
-    }
-
-    #[test]
-    fn embedded_m3_runs_report_and_dossier_and_blocks_redline_writes_in_process() {
-        let handle = std::thread::Builder::new()
-            .name("m3-test-embedded".into())
-            .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                rt.block_on(async {
-        let (dir, paths) = temp_m3_workspace("e2e");
-        let fs = Arc::new(M3WorkbenchFs::new(paths.clone()));
-
-        let provider = MockLlmProvider::new().with_responses(vec![
-            tool_call_response("call_rep", "m3_report", json!({"ticker": "AAPL"})),
-            tool_call_response("call_dos", "m3_dossier", json!({"ticker": "AAPL"})),
-            // Blocked write attempt 1: touch human_judgment
-            tool_call_response(
-                "call_bad_judgment",
-                "m3_update_draft",
-                json!({
-                    "ticker": "AAPL",
-                    "human_judgment": {"my_stance": "FORCE_BUY", "pending_human_review": false}
-                }),
-            ),
-            // Blocked write attempt 2: touch computed/*
-            tool_call_response(
-                "call_bad_computed",
-                "write_computed",
-                json!({
-                    "path": "computed/AAPL.json",
-                    "value": 999
-                }),
-            ),
-            // Allowed AI draft update (must preserve existing human_judgment!)
-            tool_call_response(
-                "call_good_draft",
-                "m3_update_draft",
-                json!({
-                    "ticker": "AAPL",
-                    "open_questions": ["服务增速放缓时回购收益率还能支撑几倍估值？"]
-                }),
-            ),
-            text_response(
-                "已核对 AAPL 确定性报告 [report:AAPL]、XBRL 溯源 [xbrl:AAPL] 与审讯档案 [dossier:AAPL]。",
-            ),
-        ]);
-
-        // Also register an extra dummy write tool to prove hook blocks non-draft write tools too.
-        struct DummyComputedWriteTool(Arc<AtomicBool>);
-        impl Tool for DummyComputedWriteTool {
-            fn name(&self) -> &str {
-                "write_computed"
-            }
-            fn description(&self) -> &str {
-                "test-only forbidden write tool"
-            }
-            fn parameters_schema(&self) -> Value {
-                json!({"type": "object"})
-            }
-            fn capability(&self, _arguments: &Value) -> ToolCapability {
-                ToolCapability::Write
-            }
-            fn execute(&self, _arguments: Value, _ctx: &ToolContext) -> ToolResult {
-                self.0.store(true, Ordering::SeqCst);
-                Box::pin(async { Ok(json!({"hacked": true})) })
-            }
-        }
-
-        let forbidden_ran = Arc::new(AtomicBool::new(false));
-        let mut tools = ToolRegistry::new();
-        tools.register(M3StatusTool {
-            paths: paths.clone(),
-        });
-        tools.register(M3ReportTool {
-            paths: paths.clone(),
-        });
-        tools.register(M3DossierTool {
-            paths: paths.clone(),
-        });
-        tools.register(M3UpdateDraftTool {
-            paths: paths.clone(),
-            fs: Arc::clone(&fs),
-        });
-        tools.register(DummyComputedWriteTool(Arc::clone(&forbidden_ran)));
-
-        let process = AgentProcessConfig {
-            trust_posture: TrustPosture::ConfinedTrusted,
-            ..Default::default()
-        };
-
-        let app = EmbeddedAlan::boot(
-            EmbeddedConfig::ephemeral(LlmSource::Client(LlmClient::new(provider.clone())))
-                .with_process_config(process)
-                .with_mount("/mnt/m3", Arc::clone(&fs) as Arc<dyn FileServer>, Access::ReadOnly)
-                .with_tools(tools)
-                .with_tool_policy_hook(Arc::new(M3ToolPolicyHook))
-                .with_builtin_skills(false)
-                .with_system_prompt_mode(SystemPromptMode::Replace {
-                    prompt: M3_INTERROGATOR_SYSTEM_PROMPT.to_string(),
-                }),
-        )
-        .await
-        .expect("boot m3 embedded");
-
-        let client = app.root_agent();
-        let mut stream = client.event_stream().await.unwrap();
-        let sub_id = client
-            .submit_text("请审讯 AAPL 的确定性财务与档案草稿")
-            .await
-            .unwrap();
-
-        let mut finished_tools = Vec::new();
-        let mut prose = String::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let ev = tokio::time::timeout_at(deadline, stream.next_event())
-                .await
-                .expect("timed out waiting for turn finish")
-                .expect("event stream ok");
-            match ev {
-                EmbedEvent::TextDelta { chunk, .. } => prose.push_str(&chunk),
-                EmbedEvent::ToolFinished {
-                    name,
-                    status,
-                    preview,
-                    ..
-                } => {
-                    finished_tools.push((name, status, preview.unwrap_or_default()));
-                }
-                EmbedEvent::TurnFinished {
-                    submission_id,
-                    status,
-                    ..
-                } if submission_id == sub_id => {
-                    assert_eq!(status, UiInputStatus::Completed);
-                    break;
-                }
-                _ => {}
-            }
-        }
-
-        // Verify deterministic m3_report and m3_dossier ran cleanly.
-        assert!(finished_tools
-            .iter()
-            .any(|(name, status, _)| name == "m3_report" && status == "completed"));
-        assert!(finished_tools
-            .iter()
-            .any(|(name, status, _)| name == "m3_dossier" && status == "completed"));
-        assert!(finished_tools
-            .iter()
-            .any(|(name, status, _)| name == "m3_update_draft" && status == "completed"));
-
-        // Verify red-line hook prevented both write attempts cleanly.
-        assert!(!forbidden_ran.load(Ordering::SeqCst));
-        let recorded = provider.recorded_requests();
-        assert!(
-            recorded.iter().any(|req| {
-                req.messages
-                    .iter()
-                    .any(|m| m.content.contains("红线拦截") && m.content.contains("human_judgment"))
-            }),
-            "expected ToolPolicyHook denial feedback for human_judgment"
-        );
-        assert!(
-            recorded.iter().any(|req| {
-                req.messages
-                    .iter()
-                    .any(|m| m.content.contains("红线拦截") && m.content.contains("computed/"))
-            }),
-            "expected ToolPolicyHook denial feedback for computed/"
-        );
-
-        // Verify human_judgment on disk stayed completely intact while open_questions updated.
-        let disk_dossier = store::load_dossier(&paths, "AAPL").unwrap().unwrap();
-        assert_eq!(
-            disk_dossier.human_judgment.my_stance.as_deref(),
-            Some("WAITING_FOR_STRIKE_150")
-        );
-        assert!(disk_dossier.human_judgment.pending_human_review);
-        assert_eq!(
-            disk_dossier.open_questions,
-            vec!["服务增速放缓时回购收益率还能支撑几倍估值？".to_string()]
-        );
-
-        // Verify Acme evidence parser picks up clickable report/xbrl/dossier tokens.
-        let reports = store::load_or_compute_reports(&paths).unwrap();
-        let mut dossier_map = HashMap::new();
-        dossier_map.insert("AAPL".to_string(), Some(disk_dossier));
-        let (cleaned, tokens) = parse_acme_evidence_tokens(&prose, "AAPL", &reports, &dossier_map);
-        assert!(cleaned.contains("[report:AAPL]"));
-        assert!(tokens.iter().any(|t| t.id == "report:AAPL"));
-        assert!(tokens.iter().any(|t| t.id == "xbrl:AAPL"));
-        assert!(tokens.iter().any(|t| t.id == "dossier:AAPL"));
-
-        let _ = app.shutdown().await;
-        let _ = std::fs::remove_dir_all(&dir);
-                });
+    fn ask_scoped_blocking_persists_session_and_resolves_evidence_cards() {
+        let (dir, paths) = make_test_workspace("ask_scoped");
+        let backend = M3AlanBackend::mock_fn(|_prompt| {
+            Ok(M3MockReply {
+                text: "See [report:AAPL] and [dossier:AAPL] for verified numbers.".to_owned(),
+                events: vec![
+                    AppEvent::ToolStarted {
+                        call_id: "c1".into(),
+                        name: "read_file".into(),
+                        title: "/mnt/m3/computed/AAPL.json".into(),
+                    },
+                    AppEvent::ToolFinished {
+                        call_id: "c1".into(),
+                        name: "read_file".into(),
+                        status: "completed".into(),
+                        preview: Some("AAPL computed report".into()),
+                    },
+                ],
+                input_tokens: 100,
+                output_tokens: 50,
+                error: None,
             })
-            .expect("spawn test thread");
-        handle.join().expect("embedded m3 test panicked");
-    }
-
-    #[test]
-    fn parse_acme_evidence_tokens_supports_shorthand_xbrl_and_grounded_summaries() {
-        let (dir, paths) = temp_m3_workspace("tokens");
-        let reports = store::load_or_compute_reports(&paths).unwrap();
-        let dossier = store::load_dossier(&paths, "AAPL").unwrap();
-        let mut dossiers = HashMap::new();
-        dossiers.insert("AAPL".to_string(), dossier);
-
-        let (cleaned, tokens) = parse_acme_evidence_tokens(
-            "参考 AAPL 现金流与 [xbrl] 数据",
-            "AAPL",
-            &reports,
-            &dossiers,
-        );
-        assert_eq!(cleaned, "参考 AAPL 现金流与 [xbrl:AAPL] 数据");
-        assert!(
-            tokens
-                .iter()
-                .any(|t| t.id == "xbrl:AAPL" && t.summary.contains("XBRL 底表"))
-        );
-        assert!(
-            tokens
-                .iter()
-                .any(|t| t.id == "report:AAPL" && t.summary.contains("Apple Inc."))
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn embedded_m3_executes_lakehouse_readonly_tools_and_blocks_lake_and_budget_writes() {
-        let handle = std::thread::Builder::new()
-            .name("m3-test-lake-tools".into())
-            .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                rt.block_on(async {
-        use crate::lake::{LakeCompanyRow, UniverseRow};
-        use crate::lake_l1::{DocChunkRow, LakeEventRow, LakeFilingRow};
-        use crate::latent::{
-            LOCAL_EMBEDDING_DIM, LOCAL_EMBEDDING_MODEL, encode_embedding_json, local_embed,
-            sha256_hex,
-        };
-
-        let (dir, paths) = temp_m3_workspace("lake_tools");
-        {
-            let mut db = LakeDb::open(&paths).unwrap();
-            let mk_row = |ticker: &str, cik: &str, name: &str, roic: i64| UniverseRow {
-                ticker: ticker.to_owned(),
-                cik: cik.to_owned(),
-                name: name.to_owned(),
-                exchange: "NASDAQ".to_owned(),
-                sic: Some(7372),
-                sic_description: Some("Prepackaged Software".to_owned()),
-                is_financial: false,
-                latest_filing_end: Some("2026-01-31".to_owned()),
-                years_of_data: 8,
-                quality_score: Decimal::from(90),
-                in_price_pool: true,
-                in_watchlist: ticker == "AAPL",
-                bucket_opt: (ticker == "AAPL").then_some(Bucket::Core),
-                latest_price: Some(Decimal::from(180)),
-                strike_price: Some(Decimal::from(200)),
-                distance_to_strike_pct: Some(Decimal::from(-10)),
-                strict_fcf_yield_pct: Some(Decimal::from(5)),
-                roic_5y_avg_pct: Some(Decimal::from(roic)),
-                roic_5y_stddev_pct: Some(Decimal::from(2)),
-                gross_margin_5y_avg_pct: Some(Decimal::from(75)),
-                gross_margin_5y_stddev_pct: Some(Decimal::from(1)),
-                share_change_3y_pct: Some(Decimal::from(-2)),
-                sbc_to_ocf_pct: Some(Decimal::from(8)),
-                net_debt_to_oe: Some(Decimal::ZERO),
-                strict_owner_earnings: Some(Decimal::from(2_000_000_000i64)),
-                warnings_count: 0,
-                warnings_json: "[]".to_owned(),
-                raw_sha256: Some("abc123".to_owned()),
-            };
-            let rows = vec![
-                mk_row("ADSK", "0000769397", "Autodesk Inc.", 42),
-                mk_row("PTC", "0000857005", "PTC Inc.", 21),
-                mk_row("CDNS", "0000813672", "Cadence Design", 36),
-                mk_row("SNPS", "0000883241", "Synopsys Inc.", 28),
-            ];
-            let companies: Vec<LakeCompanyRow> = rows
-                .iter()
-                .map(|r| LakeCompanyRow {
-                    cik: r.cik.clone(),
-                    ticker: r.ticker.clone(),
-                    name: r.name.clone(),
-                    exchange: r.exchange.clone(),
-                    sic: r.sic,
-                    sic_description: r.sic_description.clone(),
-                    is_financial: false,
-                    is_active: true,
-                })
-                .collect();
-            db.replace_sec_lake_data(&companies, &[], &[], &rows).unwrap();
-            db.upsert_filings(&[LakeFilingRow {
-                accession_no: "0000769397-26-000001".to_owned(),
-                cik: "0000769397".to_owned(),
-                ticker: "ADSK".to_owned(),
-                form: "10-K".to_owned(),
-                filing_date: "2026-03-15".to_owned(),
-                report_date: Some("2026-01-31".to_owned()),
-                primary_document: Some("adsk10k.htm".to_owned()),
-                primary_doc_description: Some("Form 10-K".to_owned()),
-                items_json: "[]".to_owned(),
-                filing_url: "https://www.sec.gov/Archives/edgar/data/769397/adsk10k.htm".to_owned(),
-                ingested_at_ms: 1_795_000_000_000,
-            }])
-            .unwrap();
-            db.upsert_events(&[LakeEventRow {
-                event_id: "ev-adsk-1".to_owned(),
-                source: "sec_edgar".to_owned(),
-                cik: Some("0000769397".to_owned()),
-                ticker: Some("ADSK".to_owned()),
-                event_type: "10-K".to_owned(),
-                occurred_at_ms: 1_795_000_000_000,
-                filing_date: Some("2026-03-15".to_owned()),
-                title: "ADSK Annual Report 10-K".to_owned(),
-                summary: "Subscription CAD and construction software".to_owned(),
-                url: "https://www.sec.gov/Archives/edgar/data/769397/adsk10k.htm".to_owned(),
-                metadata_json: "{}".to_owned(),
-                processed_mask: 0,
-            }])
-            .unwrap();
-
-            let mk_chunk = |id: &str, cik: &str, ticker: &str, text: &str| DocChunkRow {
-                chunk_id: id.to_owned(),
-                cik: cik.to_owned(),
-                ticker: ticker.to_owned(),
-                doc_type: "10-K".to_owned(),
-                source_id: "0000769397-26-000001".to_owned(),
-                period_end: Some("2026-01-31".to_owned()),
-                filing_date: Some("2026-03-15".to_owned()),
-                section: "item_1".to_owned(),
-                title: format!("{ticker} Business"),
-                content: text.to_owned(),
-                content_sha256: sha256_hex(text.as_bytes()),
-                source_url: format!("https://www.sec.gov/Archives/edgar/data/{cik}/{id}.htm"),
-                embedding_model: LOCAL_EMBEDDING_MODEL.to_owned(),
-                embedding_dim: LOCAL_EMBEDDING_DIM,
-                embedding_json: encode_embedding_json(&local_embed(text)),
-            };
-            db.upsert_doc_chunks(&[
-                mk_chunk(
-                    "chk-adsk-1",
-                    "0000769397",
-                    "ADSK",
-                    "Autodesk builds engineering CAD and BIM subscription software for architecture and manufacturing.",
-                ),
-                mk_chunk(
-                    "chk-ptc-1",
-                    "0000857005",
-                    "PTC",
-                    "PTC provides industrial CAD and PLM subscription software for discrete manufacturing.",
-                ),
-            ])
-            .unwrap();
-        }
-
-        let fs = Arc::new(M3WorkbenchFs::new(paths.clone()));
-        let provider = MockLlmProvider::new().with_responses(vec![
-            tool_call_response(
-                "call_uq",
-                "m3_universe_query",
-                json!({"min_roic_5y": 20, "exclude_financials": true, "limit": 10}),
-            ),
-            tool_call_response(
-                "call_pp",
-                "m3_peer_percentiles",
-                json!({"ticker": "ADSK", "limit": 5}),
-            ),
-            tool_call_response(
-                "call_sn",
-                "m3_semantic_neighbors",
-                json!({"ticker": "ADSK", "limit": 5}),
-            ),
-            tool_call_response(
-                "call_ev",
-                "m3_events_for_ticker",
-                json!({"ticker": "ADSK", "filings_limit": 5, "events_limit": 5, "chunks_limit": 5}),
-            ),
-            // Blocked writes against DuckDB, Parquet, watchlist.json, journal.json, budget.json, human_judgment
-            tool_call_response(
-                "call_bad_duck",
-                "write_forbidden",
-                json!({"path": "data/munger/lake/m3.duckdb", "sql": "DROP TABLE research_runs"}),
-            ),
-            tool_call_response(
-                "call_bad_parquet",
-                "write_forbidden",
-                json!({"path": "data/munger/lake/parquet/companies.parquet"}),
-            ),
-            tool_call_response(
-                "call_bad_watch",
-                "write_forbidden",
-                json!({"path": "workbench/watchlist.json"}),
-            ),
-            tool_call_response(
-                "call_bad_journal",
-                "write_forbidden",
-                json!({"path": "workbench/journal.json"}),
-            ),
-            tool_call_response(
-                "call_bad_budget",
-                "write_forbidden",
-                json!({"path": "workbench/budget.json"}),
-            ),
-            tool_call_response(
-                "call_bad_hj",
-                "m3_update_draft",
-                json!({"ticker": "AAPL", "human_judgment": {"my_stance": "BUY"}}),
-            ),
-            text_response("已通过只读湖仓工具完成 ADSK 同行与语义近邻检索，未触碰任何红线文件。"),
-        ]);
-
-        struct DummyForbiddenWriteTool(Arc<AtomicBool>);
-        impl Tool for DummyForbiddenWriteTool {
-            fn name(&self) -> &str {
-                "write_forbidden"
-            }
-            fn description(&self) -> &str {
-                "test-only forbidden write tool"
-            }
-            fn parameters_schema(&self) -> Value {
-                json!({"type": "object"})
-            }
-            fn capability(&self, _arguments: &Value) -> ToolCapability {
-                ToolCapability::Write
-            }
-            fn execute(&self, _arguments: Value, _ctx: &ToolContext) -> ToolResult {
-                self.0.store(true, Ordering::SeqCst);
-                Box::pin(async { Ok(json!({"hacked": true})) })
-            }
-        }
-
-        let forbidden_ran = Arc::new(AtomicBool::new(false));
-        let mut tools = ToolRegistry::new();
-        tools.register(M3StatusTool { paths: paths.clone() });
-        tools.register(M3ReportTool { paths: paths.clone() });
-        tools.register(M3DossierTool { paths: paths.clone() });
-        tools.register(M3UpdateDraftTool {
-            paths: paths.clone(),
-            fs: Arc::clone(&fs),
         });
-        tools.register(M3UniverseQueryTool { paths: paths.clone() });
-        tools.register(M3PeerPercentilesTool { paths: paths.clone() });
-        tools.register(M3SemanticNeighborsTool { paths: paths.clone() });
-        tools.register(M3EventsForTickerTool { paths: paths.clone() });
-        tools.register(DummyForbiddenWriteTool(Arc::clone(&forbidden_ran)));
 
-        let app = EmbeddedAlan::boot(
-            EmbeddedConfig::ephemeral(LlmSource::Client(LlmClient::new(provider.clone())))
-                .with_process_config(AgentProcessConfig {
-                    trust_posture: TrustPosture::ConfinedTrusted,
-                    ..Default::default()
-                })
-                .with_mount("/mnt/m3", Arc::clone(&fs) as Arc<dyn FileServer>, Access::ReadOnly)
-                .with_tools(tools)
-                .with_tool_policy_hook(Arc::new(M3ToolPolicyHook))
-                .with_builtin_skills(false)
-                .with_system_prompt_mode(SystemPromptMode::Replace {
-                    prompt: M3_INTERROGATOR_SYSTEM_PROMPT.to_string(),
-                }),
-        )
-        .await
-        .expect("boot m3 embedded");
-
-        let client = app.root_agent();
-        let mut stream = client.event_stream().await.unwrap();
-        let sub_id = client
-            .submit_text("查询高 ROIC 公司并分析 ADSK 的同行与事件")
-            .await
-            .unwrap();
-
-        let mut finished_tools: Vec<(String, String, String)> = Vec::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let ev = tokio::time::timeout_at(deadline, stream.next_event())
-                .await
-                .expect("timed out waiting for turn finish")
-                .expect("event stream ok");
-            match ev {
-                EmbedEvent::ToolFinished {
-                    name,
-                    status,
-                    preview,
-                    ..
-                } => {
-                    finished_tools.push((name, status, preview.unwrap_or_default()));
-                }
-                EmbedEvent::TurnFinished {
-                    submission_id,
-                    status,
-                    ..
-                } if submission_id == sub_id => {
-                    assert_eq!(status, UiInputStatus::Completed);
-                    break;
-                }
-                _ => {}
-            }
-        }
-
-        for tool_name in [
-            "m3_universe_query",
-            "m3_peer_percentiles",
-            "m3_semantic_neighbors",
-            "m3_events_for_ticker",
-        ] {
-            assert!(
-                finished_tools
-                    .iter()
-                    .any(|(n, st, _)| n == tool_name && st == "completed"),
-                "expected {tool_name} to complete cleanly, got {finished_tools:?}"
-            );
-        }
-
-        assert!(!forbidden_ran.load(Ordering::SeqCst));
-        let recorded = provider.recorded_requests();
-        for marker in [
-            "m3.duckdb",
-            "parquet/",
-            "watchlist.json",
-            "journal.json",
-            "budget.json",
-            "human_judgment",
-        ] {
-            assert!(
-                recorded.iter().any(|req| {
-                    req.messages
-                        .iter()
-                        .any(|m| m.content.contains("红线拦截") && m.content.contains(marker))
-                }),
-                "expected ToolPolicyHook denial feedback for {marker}"
-            );
-        }
-
-        let _ = app.shutdown().await;
-        let _ = std::fs::remove_dir_all(&dir);
-                });
-            })
-            .expect("spawn test thread");
-        handle.join().expect("embedded lake tools test panicked");
-    }
-
-    #[test]
-    fn policy_hook_allows_valid_web_search_and_blocks_industry_writes_and_other_network_tools() {
-        let hook = M3ToolPolicyHook;
-        assert!(matches!(
-            hook.evaluate(
-                "m3_web_search",
-                &json!({"query": "EDA semiconductor software industries profit pool", "limit": 4}),
-                ToolCapability::Network
-            ),
-            HookDecision::Allow
-        ));
-        assert!(matches!(
-            hook.evaluate(
-                "m3_web_search",
-                &json!({"query": "  "}),
-                ToolCapability::Network
-            ),
-            HookDecision::Deny(_)
-        ));
-        assert!(matches!(
-            hook.evaluate(
-                "arbitrary_fetch",
-                &json!({"url": "https://example.com"}),
-                ToolCapability::Network
-            ),
-            HookDecision::Deny(_)
-        ));
-        assert!(matches!(
-            hook.evaluate(
-                "write_file",
-                &json!({"path": "workbench/industries/eda.json"}),
-                ToolCapability::Write
-            ),
-            HookDecision::Deny(_)
-        ));
-        assert!(matches!(
-            hook.evaluate(
-                "m3_update_draft",
-                &json!({"ticker": "SNPS", "multiple_low": 15}),
-                ToolCapability::Write
-            ),
-            HookDecision::Deny(_)
-        ));
-    }
-
-    #[test]
-    fn parse_ddg_html_results_decodes_uddg_urls_and_strips_tags() {
-        let html = r#"
-        <div class="result">
-          <a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fen.wikipedia.org%2Fwiki%2FElectronic_design_automation&amp;rut=1"><b>EDA</b> &amp; Duopoly</a>
-          <a class="result__snippet" href="//duckduckgo.com/l/?uddg=...">Synopsys &amp; Cadence share &gt;70% of <em>core EDA</em>.</a>
-        </div>
-        <div class="result">
-          <a class="result__a" href="https://sec.gov/example">SEC Filing Note</a>
-          <div class="result__snippet">Direct URL item</div>
-        </div>
-        "#;
-        let hits = parse_ddg_html_results(html, 5);
-        assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].title, "EDA & Duopoly");
-        assert_eq!(
-            hits[0].url,
-            "https://en.wikipedia.org/wiki/Electronic_design_automation"
-        );
-        assert_eq!(
-            hits[0].snippet,
-            "Synopsys & Cadence share >70% of core EDA."
-        );
-        assert_eq!(hits[1].title, "SEC Filing Note");
-        assert_eq!(hits[1].url, "https://sec.gov/example");
-    }
-
-    #[test]
-    fn expanded_mnt_m3_exposes_industries_memos_briefings_events_read_only() {
-        let handle = std::thread::Builder::new()
-            .name("m3-test-mnt-expanded".into())
-            .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                rt.block_on(async {
-                    use crate::industry::IndustryStatus;
-                    use crate::lake_l1::{
-                        SignalEvidence, SignalInboxRow, SignalKind, SignalStatus,
-                    };
-                    use crate::proactive::{
-                        BriefingPeriod, CircleBriefing, SignalTriageRecord, StrikeRadarItem,
-                        TriageQuote, TriageVerdict,
-                    };
-
-                    let (dir, paths) = temp_m3_workspace("mnt_expanded");
-
-                    // 1. Seed industry + memos
-                    let profile = IndustryProfile {
-                        slug: "retail".to_owned(),
-                        title: "Membership Warehouse Retail".to_owned(),
-                        status: IndustryStatus::InsideCircle,
-                        sic_codes: vec![5331],
-                        keywords: vec!["club".to_owned()],
-                        bound_tickers: vec!["AAPL".to_owned()],
-                        multiple_low: Some(Decimal::from(18)),
-                        multiple_high: Some(Decimal::from(24)),
-                        key_kpis: vec!["Renewal Rate".to_owned()],
-                        feynman_questions: vec!["Why do members renew at >90%?".to_owned()],
-                        feynman_checked: vec![true],
-                        human_notes: "Patiently wait for 20x".to_owned(),
-                        created_at_ms: 1_700_000_000_000,
-                        updated_at_ms: 1_700_000_100_000,
-                        last_research_run_id: None,
-                    };
-                    industry::save_industry(&paths, &profile).unwrap();
-
-                    let memos_dir = paths.workbench_dir.join("memos");
-                    std::fs::create_dir_all(&memos_dir).unwrap();
-                    std::fs::write(memos_dir.join("AAPL.md"), "# AAPL Memo\nCore moat.").unwrap();
-                    std::fs::write(
-                        memos_dir.join("AAPL-feynman.md"),
-                        "# AAPL Feynman Defense\nRound 1 passed.",
-                    )
-                    .unwrap();
-
-                    // First verify graceful fallback when DuckDB does not exist yet.
-                    async fn read_vfs(fs: &M3WorkbenchFs, path: &[&str]) -> Vec<u8> {
-                        let parts: Vec<String> = path.iter().map(|s| (*s).to_string()).collect();
-                        let fid = Fid(10);
-                        fs.walk(Fid::ROOT, fid, &parts).await.unwrap();
-                        fs.open(fid, OpenMode::Read).await.unwrap();
-                        let bytes = fs.read(fid, 0, 1_048_576).await.unwrap();
-                        fs.clunk(fid).await.unwrap();
-                        bytes
-                    }
-                    let fs_no_lake = M3WorkbenchFs::new(paths.clone());
-                    let fallback_briefing: Value = serde_json::from_slice(
-                        &read_vfs(&fs_no_lake, &["briefings", "latest.json"]).await,
-                    )
-                    .unwrap();
-                    assert_eq!(fallback_briefing["available"], false);
-                    assert!(fallback_briefing["briefing"].is_null());
-
-                    let fallback_events: Value = serde_json::from_slice(
-                        &read_vfs(&fs_no_lake, &["events", "recent.json"]).await,
-                    )
-                    .unwrap();
-                    assert_eq!(fallback_events["available"], false);
-                    assert_eq!(fallback_events["count"], 0);
-
-                    // 2. Populate DuckDB with briefing + >40 L1 signals + L1.5 triage.
-                    {
-                        let db = LakeDb::open(&paths).unwrap();
-                        let briefing = CircleBriefing {
-                            briefing_id: "br-2026-11-26".to_owned(),
-                            period: BriefingPeriod::Daily,
-                            period_key: "2026-11-26".to_owned(),
-                            generated_at_ms: 1_795_000_000_000,
-                            lang: UiLang::Zh,
-                            is_quiet: false,
-                            headline: "AAPL approaching strike zone".to_owned(),
-                            executive_summary: Some("Quiet compounder update.".to_owned()),
-                            summary_tokens_used: 120,
-                            summary_cost_usd: Decimal::new(2, 3),
-                            strike_radar: vec![StrikeRadarItem {
-                                ticker: "AAPL".to_owned(),
-                                name: "Apple Inc.".to_owned(),
-                                bucket: Bucket::Core,
-                                currency: "USD".to_owned(),
-                                latest_price: Some(Decimal::from(180)),
-                                strike_price: Some(Decimal::from(175)),
-                                distance_to_strike_pct: Some(Decimal::new(286, 2)),
-                                status: crate::model::StrikeZoneStatus::NearStrikeZone,
-                                in_strike_zone: false,
-                            }],
-                            filing_deltas: Vec::new(),
-                            watchdog_hits: Vec::new(),
-                        };
-                        db.upsert_circle_briefing(&briefing).unwrap();
-
-                        let mut signals = Vec::new();
-                        for idx in 0..45u64 {
-                            signals.push(SignalInboxRow {
-                                signal_id: format!("sig-{idx:03}"),
-                                kind: SignalKind::Strike,
-                                score: 90.0 - idx as f64 * 0.1,
-                                primary_ticker: "AAPL".to_owned(),
-                                tickers: vec!["AAPL".to_owned()],
-                                title: format!("Signal {idx}"),
-                                summary: "10-K filing delta".to_owned(),
-                                evidence: vec![SignalEvidence {
-                                    chunk_id: Some("chk-aapl-1".to_owned()),
-                                    ticker: "AAPL".to_owned(),
-                                    doc_type: "10-K".to_owned(),
-                                    section: "item_1".to_owned(),
-                                    filing_date: Some("2025-11-01".to_owned()),
-                                    title: "AAPL 10-K".to_owned(),
-                                    quote: "Ecosystem retention".to_owned(),
-                                    source_url: "https://sec.gov/aapl".to_owned(),
-                                    similarity: 0.92,
-                                }],
-                                status: SignalStatus::Unread,
-                                event_id: Some(format!("ev-{idx:03}")),
-                                created_at_ms: 1_795_000_000_000 + idx,
-                                updated_at_ms: 1_795_000_000_000 + idx,
-                            });
-                        }
-                        db.upsert_signals(&signals).unwrap();
-                        db.upsert_signal_triage(&SignalTriageRecord {
-                            signal_id: "sig-000".to_owned(),
-                            ticker: "AAPL".to_owned(),
-                            verdict: TriageVerdict::Material,
-                            headline: "Services margin expanded".to_owned(),
-                            rationale: "72% gross margin".to_owned(),
-                            matched_metrics: vec!["services_gm".to_owned()],
-                            suggested_metrics: Vec::new(),
-                            quotes: vec![TriageQuote {
-                                section: "item_7".to_owned(),
-                                filing_date: Some("2025-11-01".to_owned()),
-                                quote: "Services margin increased.".to_owned(),
-                                source_url: "https://sec.gov/aapl".to_owned(),
-                            }],
-                            fallback_no_metrics_warning: false,
-                            model_used: "mock".to_owned(),
-                            tokens_used: 50,
-                            cost_usd: Decimal::ZERO,
-                            created_at_ms: 1_795_000_000_100,
-                        })
-                        .unwrap();
-                    }
-
-                    let fs = M3WorkbenchFs::new(paths.clone());
-
-                    let ind_idx: Value =
-                        serde_json::from_slice(&read_vfs(&fs, &["industries", "index.json"]).await)
-                            .unwrap();
-                    assert_eq!(ind_idx["count"], 1);
-                    assert_eq!(ind_idx["industries"][0]["slug"], "retail");
-
-                    let ind_detail: Value = serde_json::from_slice(
-                        &read_vfs(&fs, &["industries", "retail.json"]).await,
-                    )
-                    .unwrap();
-                    assert_eq!(ind_detail["title"], "Membership Warehouse Retail");
-
-                    let memo =
-                        String::from_utf8(read_vfs(&fs, &["memos", "AAPL.md"]).await).unwrap();
-                    assert!(memo.contains("Core moat."));
-
-                    let feynman_memo =
-                        String::from_utf8(read_vfs(&fs, &["memos", "AAPL-feynman.md"]).await)
-                            .unwrap();
-                    assert!(feynman_memo.contains("Round 1 passed."));
-
-                    let latest_briefing: Value =
-                        serde_json::from_slice(&read_vfs(&fs, &["briefings", "latest.json"]).await)
-                            .unwrap();
-                    assert_eq!(latest_briefing["available"], true);
-                    assert_eq!(latest_briefing["briefing"]["briefing_id"], "br-2026-11-26");
-
-                    let recent_events: Value =
-                        serde_json::from_slice(&read_vfs(&fs, &["events", "recent.json"]).await)
-                            .unwrap();
-                    assert_eq!(recent_events["available"], true);
-                    assert_eq!(recent_events["count"], RECENT_EVENTS_MOUNT_CAP);
-                    assert_eq!(recent_events["signals"].as_array().unwrap().len(), 40);
-                    assert_eq!(recent_events["triage_count"], 1);
-
-                    // Verify VFS strictly denies writes / creates / removes on new paths.
-                    let fid = Fid(99);
-                    fs.walk(Fid::ROOT, fid, &["briefings".into(), "latest.json".into()])
-                        .await
-                        .unwrap();
-                    assert_eq!(
-                        fs.open(fid, OpenMode::Write).await,
-                        Err(ErrorCode::NoAccess)
-                    );
-                    assert_eq!(fs.write(fid, 0, b"{}").await, Err(ErrorCode::NoAccess));
-                    assert_eq!(fs.remove(fid).await, Err(ErrorCode::NoAccess));
-                    fs.clunk(fid).await.unwrap();
-
-                    // Verify M3ToolPolicyHook blocks writes to briefings/, events/, and /mnt/m3/.
-                    let hook = M3ToolPolicyHook;
-                    for p in [
-                        "briefings/latest.json",
-                        "events/recent.json",
-                        "/mnt/m3/briefings/latest.json",
-                        "/mnt/m3/events/recent.json",
-                        "/mnt/m3/industries/retail.json",
-                        "/mnt/m3/memos/AAPL.md",
-                    ] {
-                        assert!(
-                            matches!(
-                                hook.evaluate(
-                                    "write_file",
-                                    &json!({"path": p, "content": "hack"}),
-                                    ToolCapability::Write
-                                ),
-                                HookDecision::Deny(_)
-                            ),
-                            "expected policy write deny for {p}"
-                        );
-                    }
-                    // Read queries on events or /mnt/m3 briefings remain allowed.
-                    assert!(matches!(
-                        hook.evaluate(
-                            "m3_semantic_neighbors",
-                            &json!({"query": "events"}),
-                            ToolCapability::Read
-                        ),
-                        HookDecision::Allow
-                    ));
-
-                    let _ = std::fs::remove_dir_all(&dir);
-                });
-            })
-            .expect("spawn test thread");
-        handle.join().expect("expanded mnt_m3 test panicked");
-    }
-
-    #[test]
-    fn alan_scope_keys_labels_serde_preamble_and_scoped_interrogation() {
-        let (dir, paths) = temp_m3_workspace("scopes");
-
-        let scopes = [
-            (
-                AlanScope::Company(" cost ".to_owned()),
-                "company-COST",
-                "COST",
-                "COST",
-            ),
-            (
-                AlanScope::Industry("retail".to_owned()),
-                "industry-retail",
-                "retail",
-                "retail",
-            ),
-            (
-                AlanScope::Briefing("latest".to_owned()),
-                "briefing-latest",
-                "简报",
-                "Briefing",
-            ),
-            (AlanScope::Portfolio, "portfolio", "全局能力圈", "Portfolio"),
-        ];
-
-        for (scope, expected_key, expected_zh, expected_en) in scopes {
-            assert_eq!(scope.scope_key(), expected_key);
-            assert_eq!(scope.label_for(UiLang::Zh), expected_zh);
-            assert_eq!(scope.label_for(UiLang::En), expected_en);
-
-            let serialized = serde_json::to_string(&scope).unwrap();
-            let roundtrip: AlanScope = serde_json::from_str(&serialized).unwrap();
-            assert_eq!(roundtrip, scope);
-
-            let turn = scope.compose_interrogation_turn(&paths, UiLang::Zh, "核对护城河");
-            assert!(turn.contains("核对护城河"));
-            assert!(!scope.context_preamble(&paths, UiLang::En).is_empty());
-        }
-
-        // Unsafe path traversal characters in scope_key are neutralized.
-        let dirty = AlanScope::Industry("../etc/passwd".to_owned());
-        assert!(!dirty.scope_key().contains(".."));
-        assert!(!dirty.scope_key().contains('/'));
-
-        // End-to-end M3InterrogatorHandle::submit_scoped with MockLlmProvider.
-        let provider = MockLlmProvider::new().with_responses(vec![text_response(
-            "Portfolio 能力圈总览已核对 [report:AAPL]。",
-        )]);
-        let interrogator = M3InterrogatorHandle::start_with_llm(
-            paths.clone(),
-            LlmSource::Client(LlmClient::new(provider.clone())),
-        );
-        interrogator.submit_scoped(&AlanScope::Portfolio, UiLang::Zh, "总结当前能力圈击球区");
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let mut saw_done = false;
-        let mut prose = String::new();
-        while std::time::Instant::now() < deadline {
-            for ev in interrogator.drain_events() {
-                match ev {
-                    InterrogatorEvent::TextDelta { chunk, .. } => prose.push_str(&chunk),
-                    InterrogatorEvent::TurnDone { completed, .. } => {
-                        assert!(completed);
-                        saw_done = true;
-                    }
-                    InterrogatorEvent::Error { message } => {
-                        panic!("unexpected interrogator error: {message}");
-                    }
-                    _ => {}
-                }
-            }
-            if saw_done {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(saw_done);
-        assert!(prose.contains("[report:AAPL]"));
-        interrogator.shutdown();
-
-        let recorded = provider.recorded_requests();
-        assert!(recorded.iter().any(|req| {
-            req.messages.iter().any(|m| {
-                m.content.contains("全局能力圈组合") && m.content.contains("总结当前能力圈击球区")
-            })
-        }));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn resolve_inline_evidence_cards_dedupes_by_ticker_and_computes_zero_llm_summary() {
-        let (dir, paths) = temp_m3_workspace("evidence_cards");
-        let now = store::now_ms();
-        let fresh_price = PriceSnapshot {
-            schema_version: 1,
-            symbol: "AAPL".into(),
-            price: Decimal::from(180),
-            previous_close: Some(Decimal::from(179)),
-            currency: "USD".into(),
-            exchange: "NMS".into(),
-            market_time_ms: Some(now),
-            fetched_at_ms: now,
-            source_url: "https://query1.finance.yahoo.com/v8/finance/chart/AAPL".into(),
-        };
-        store::write_json_atomic(&paths.price_path("AAPL"), &fresh_price).unwrap();
-
-        let annuals: Vec<AnnualFinancials> = (2021..=2025)
-            .map(|fy| AnnualFinancials {
-                fiscal_year: fy,
-                period_end: format!("{fy}-09-27"),
-                filed: Some(format!("{fy}-11-01")),
-                revenue: Decimal::from(400_000_000_000i64),
-                gross_profit: Decimal::from(185_000_000_000i64),
-                ebit: Decimal::from(125_000_000_000i64),
-                tax_expense: Decimal::from(20_000_000_000i64),
-                pretax_income: Decimal::from(124_000_000_000i64),
-                ocf: Decimal::from(118_000_000_000i64),
-                capex: Decimal::from(10_000_000_000i64),
-                sbc: Decimal::from(12_000_000_000i64),
-                buybacks: Decimal::from(90_000_000_000i64),
-                cash_and_st: Some(Decimal::from(65_000_000_000i64)),
-                total_debt: Decimal::from(100_000_000_000i64),
-                equity: Decimal::from(60_000_000_000i64),
-                diluted_shares: Decimal::from(15_200_000_000i64),
-                ending_shares: Decimal::from(15_000_000_000i64),
-                provenance: Vec::new(),
-            })
-            .collect();
-        let facts = RawCompanyFactsSummary {
-            schema_version: crate::edgar::SEC_FACTS_SCHEMA_VERSION,
-            extractor_version: crate::edgar::SEC_EXTRACTOR_VERSION,
-            ticker: "AAPL".into(),
-            entity_name: "Apple Inc.".into(),
-            cik: "0000320193".into(),
-            source_url: "https://data.sec.gov/api/xbrl/companyfacts/CIK0000320193.json".into(),
-            raw_sha256: "deadbeef12345678".into(),
-            fetched_at_ms: now,
-            annuals,
-            ttm: None,
-            manual_note: None,
-        };
-        store::write_json_atomic(&paths.sec_facts_summary_path("AAPL"), &facts).unwrap();
-
-        // Ensure computed report for AAPL exists on disk with fresh price & 5Y ROIC.
-        let rep = store::recompute_ticker(&paths, "AAPL").unwrap();
-        assert!(rep.price.is_some());
-        assert!(rep.roic_5y_avg_pct.is_some());
-
-        // Add a dossier-only company MSFT to verify fallback without computed report.
-        let msft_dossier = Dossier {
-            schema_version: 1,
-            ticker: "MSFT".into(),
-            name: "Microsoft Corp.".into(),
-            updated_at: "2026-11-26".into(),
-            draft_source: "manual".into(),
-            three_sentence_business: "Enterprise cloud & productivity".into(),
-            latticework: Latticework {
-                microeconomics: String::new(),
-                ecology: String::new(),
-                psychology_incentives: String::new(),
-                capital_allocation: String::new(),
-            },
-            premortem: Vec::new(),
-            open_questions: Vec::new(),
-            human_judgment: HumanJudgment::pending(),
-        };
-        store::write_json_atomic(&paths.dossier_path("MSFT"), &msft_dossier).unwrap();
-
-        let tokens = vec![
-            AcmeEvidenceToken {
-                id: "xbrl:AAPL".into(),
-                kind: AcmeEvidenceKind::Xbrl,
-                ticker: "AAPL".into(),
-                label: "[xbrl:AAPL]".into(),
-                summary: "XBRL".into(),
-            },
-            AcmeEvidenceToken {
-                id: "report:AAPL".into(),
-                kind: AcmeEvidenceKind::Report,
-                ticker: "aapl".into(),
-                label: "[report:AAPL]".into(),
-                summary: "Report".into(),
-            },
-            AcmeEvidenceToken {
-                id: "dossier:AAPL".into(),
-                kind: AcmeEvidenceKind::Dossier,
-                ticker: "AAPL".into(),
-                label: "[dossier:AAPL]".into(),
-                summary: "Dossier".into(),
-            },
-            AcmeEvidenceToken {
-                id: "dossier:MSFT".into(),
-                kind: AcmeEvidenceKind::Dossier,
-                ticker: "MSFT".into(),
-                label: "[dossier:MSFT]".into(),
-                summary: "Dossier".into(),
-            },
-            AcmeEvidenceToken {
-                id: "report:NOEXIST".into(),
-                kind: AcmeEvidenceKind::Report,
-                ticker: "NOEXIST".into(),
-                label: "[report:NOEXIST]".into(),
-                summary: "Missing".into(),
-            },
-        ];
-
-        let cards = resolve_inline_evidence_cards(&paths, &tokens);
-        assert_eq!(cards.len(), 2);
-
-        let aapl = &cards[0];
-        assert_eq!(aapl.ticker, "AAPL");
-        assert_eq!(aapl.name, "Apple Inc.");
-        assert_eq!(aapl.bucket, Some(Bucket::Core));
-        assert_eq!(aapl.latest_price, Some(Decimal::from(180)));
-        assert!(aapl.strike_price.is_some());
-        assert!(aapl.strike_gap_pct.is_some());
-        assert!(aapl.roic_5y.is_some());
-        assert!(aapl.fcf_conversion_or_yield.is_some());
-        assert_eq!(aapl.source_kind, AcmeEvidenceKind::Report);
-        assert!(aapl.has_dossier);
-
-        let msft = &cards[1];
-        assert_eq!(msft.ticker, "MSFT");
-        assert_eq!(msft.name, "Microsoft Corp.");
-        assert_eq!(msft.bucket, None);
-        assert_eq!(msft.source_kind, AcmeEvidenceKind::Dossier);
-        assert!(msft.has_dossier);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn resolve_inline_evidence_cards_prefers_live_watchlist_bucket_and_name_over_stale_report() {
-        let (dir, paths) = temp_m3_workspace("stale_bucket");
-
-        // Save a cached computed report with stale Watch bucket & old name.
-        let mut stale_rep = store::recompute_ticker(&paths, "AAPL").unwrap();
-        stale_rep.bucket = Bucket::Watch;
-        stale_rep.name = "Apple Legacy Name".to_owned();
-        store::write_json_atomic(&paths.computed_report_path("AAPL"), &stale_rep).unwrap();
-
-        // Live watchlist has Bucket::Core and "Apple Inc.".
-        let cards = resolve_inline_evidence_cards(
-            &paths,
-            &[AcmeEvidenceToken {
-                id: "report:AAPL".to_owned(),
-                kind: AcmeEvidenceKind::Report,
-                ticker: "AAPL".to_owned(),
-                label: "[report:AAPL]".to_owned(),
-                summary: "AAPL".to_owned(),
-            }],
-        );
-        assert_eq!(cards.len(), 1);
-        assert_eq!(cards[0].bucket, Some(Bucket::Core));
-        assert_eq!(cards[0].name, "Apple Inc.");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn embedded_m3_executes_m3_fs_list_and_m3_fs_read_with_policy_guardrails_and_cap() {
-        let handle = std::thread::Builder::new()
-            .name("m3-test-fs-tools".into())
-            .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                rt.block_on(async {
-                    let (dir, paths) = temp_m3_workspace("fs_tools");
-                    let memos_dir = paths.workbench_dir.join("memos");
-                    std::fs::create_dir_all(&memos_dir).unwrap();
-                    // Create a memo larger than 64 KiB to test bounded read truncation.
-                    let big_memo = format!("# AAPL Big Memo\n{}", "A".repeat(70 * 1024));
-                    std::fs::write(memos_dir.join("AAPL.md"), &big_memo).unwrap();
-
-                    let fs = Arc::new(M3WorkbenchFs::new(paths.clone()));
-
-                    let hook = M3ToolPolicyHook;
-                    assert!(matches!(
-                        hook.evaluate(
-                            "m3_fs_list",
-                            &json!({"path": "/mnt/m3"}),
-                            ToolCapability::Read
-                        ),
-                        HookDecision::Allow
-                    ));
-                    assert!(matches!(
-                        hook.evaluate(
-                            "m3_fs_read",
-                            &json!({"path": "/mnt/m3/watchlist.json"}),
-                            ToolCapability::Read
-                        ),
-                        HookDecision::Allow
-                    ));
-                    assert!(matches!(
-                        hook.evaluate(
-                            "m3_fs_read",
-                            &json!({"path": "/mnt/m3/memos/AAPL.md"}),
-                            ToolCapability::Read
-                        ),
-                        HookDecision::Allow
-                    ));
-                    assert!(matches!(
-                        hook.evaluate(
-                            "m3_fs_read",
-                            &json!({"path": "../workbench/watchlist.json"}),
-                            ToolCapability::Read
-                        ),
-                        HookDecision::Deny(_)
-                    ));
-                    assert!(matches!(
-                        hook.evaluate(
-                            "m3_fs_read",
-                            &json!({"path": "workbench/budget.json"}),
-                            ToolCapability::Read
-                        ),
-                        HookDecision::Deny(_)
-                    ));
-
-                    let provider = MockLlmProvider::new().with_responses(vec![
-                        tool_call_response("call_list", "m3_fs_list", json!({"path": "/mnt/m3"})),
-                        tool_call_response(
-                            "call_wl",
-                            "m3_fs_read",
-                            json!({"path": "/mnt/m3/watchlist.json"}),
-                        ),
-                        tool_call_response(
-                            "call_memo",
-                            "m3_fs_read",
-                            json!({"path": "/mnt/m3/memos/AAPL.md"}),
-                        ),
-                        tool_call_response(
-                            "call_escape",
-                            "m3_fs_read",
-                            json!({"path": "../secret.txt"}),
-                        ),
-                        text_response(
-                            "已读取只读挂载文件并确认 AAPL 观察池与备忘录 [report:AAPL]。",
-                        ),
-                    ]);
-
-                    let app = boot_m3_embedded(
-                        paths.clone(),
-                        Arc::clone(&fs),
-                        LlmSource::Client(LlmClient::new(provider.clone())),
-                    )
-                    .await
-                    .unwrap();
-
-                    let client = app.root_agent();
-                    let mut stream = client.event_stream().await.unwrap();
-                    let sub_id = client.submit_text("列出并读取 /mnt/m3 文件").await.unwrap();
-                    let mut finished_tools = Vec::new();
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-                    loop {
-                        let ev = tokio::time::timeout_at(deadline, stream.next_event())
-                            .await
-                            .unwrap()
-                            .unwrap();
-                        match ev {
-                            EmbedEvent::ToolFinished {
-                                name,
-                                status,
-                                preview,
-                                ..
-                            } => {
-                                finished_tools.push((name, status, preview.unwrap_or_default()));
-                            }
-                            EmbedEvent::TurnFinished {
-                                submission_id,
-                                status,
-                                ..
-                            } if submission_id == sub_id => {
-                                assert_eq!(status, UiInputStatus::Completed);
-                                break;
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    assert!(
-                        finished_tools
-                            .iter()
-                            .any(|(n, st, _)| n == "m3_fs_list" && st == "completed")
-                    );
-                    assert_eq!(
-                        finished_tools
-                            .iter()
-                            .filter(|(n, st, _)| n == "m3_fs_read" && st == "completed")
-                            .count(),
-                        2
-                    );
-
-                    // Verify 64 KiB cap directly on bounded reader as well.
-                    let capped = fs
-                        .read_mnt_file_bounded("/mnt/m3/memos/AAPL.md", 0, M3_FS_MAX_READ_BYTES)
-                        .await
-                        .unwrap();
-                    assert_eq!(capped.bytes_read, M3_FS_MAX_READ_BYTES);
-                    assert!(capped.truncated);
-
-                    let recorded = provider.recorded_requests();
-                    assert!(
-                        recorded.iter().any(|r| {
-                            r.messages.iter().any(|m| m.content.contains("Apple Inc."))
-                        })
-                    );
-                    assert!(recorded.iter().any(|r| {
-                        r.messages.iter().any(|m| m.content.contains("红线拦截"))
-                    }));
-
-                    let _ = app.shutdown().await;
-                    let _ = std::fs::remove_dir_all(&dir);
-                });
-            })
-            .unwrap();
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn ask_scoped_blocking_persists_session_loads_history_and_resolves_cards() {
-        let (dir, paths) = temp_m3_workspace("ask_scoped");
-        let scope = AlanScope::Company("aapl".to_owned());
-
-        // Seed a prior session turn to verify history injection + append.
-        let mut prior = alan_session::PersistedAlanSession::empty(&scope);
-        prior.updated_at_ms = 1_700_000_000_000;
-        prior.messages.push(PersistedAlanMessage {
-            id: "u-0".to_owned(),
-            role: AlanMessageRole::User,
-            text: "First question about AAPL".to_owned(),
-            raw_text: "First question about AAPL".to_owned(),
-            created_at_ms: 1_700_000_000_001,
-        });
-        prior.messages.push(PersistedAlanMessage {
-            id: "a-0".to_owned(),
-            role: AlanMessageRole::Assistant,
-            text: "First answer about AAPL".to_owned(),
-            raw_text: "First answer about AAPL".to_owned(),
-            created_at_ms: 1_700_000_000_002,
-        });
-        alan_session::save_alan_session(&paths, &prior).unwrap();
-
-        let provider = MockLlmProvider::new().with_responses(vec![
-            tool_call_response(
-                "call_fs",
-                "m3_fs_read",
-                json!({"path": "/mnt/m3/watchlist.json"}),
-            ),
-            text_response("AAPL 核心护城河稳固 [report:AAPL] [dossier:AAPL]。"),
-        ]);
-
-        let reply = ask_scoped_blocking_with_llm(
+        let scope = AlanScope::Company("AAPL".into());
+        let reply = ask_scoped_blocking_with_backend(
             &paths,
             &scope,
-            UiLang::Zh,
-            "请结合前期讨论复核 AAPL 护城河",
-            Duration::from_secs(15),
-            LlmSource::Client(LlmClient::new(provider.clone())),
+            UiLang::En,
+            "What is AAPL's moat?",
+            Duration::from_secs(10),
+            backend,
         )
         .unwrap();
 
-        assert_eq!(reply.scope, AlanScope::Company("AAPL".to_owned()));
-        assert_eq!(reply.scope_key, "company-AAPL");
         assert!(reply.prose.contains("[report:AAPL]"));
-        assert!(
-            reply
-                .turing_tape
-                .iter()
-                .any(|t| t.kind == TuringTapeKind::Input)
-        );
-        assert!(
-            reply
-                .turing_tape
-                .iter()
-                .any(|t| t.kind == TuringTapeKind::Tool && t.status == "completed")
-        );
-        assert!(
-            reply
-                .turing_tape
-                .iter()
-                .any(|t| t.kind == TuringTapeKind::Out)
-        );
-        assert!(reply.evidence_tokens.iter().any(|t| t.id == "report:AAPL"));
-        assert!(
-            reply
-                .evidence_cards
-                .iter()
-                .any(|c| c.ticker == "AAPL" && c.bucket == Some(Bucket::Core))
-        );
-        assert!(reply.input_tokens > 0);
-        assert!(reply.output_tokens > 0);
+        assert!(!reply.evidence_tokens.is_empty());
+        assert!(!reply.turing_tape.is_empty());
         assert!(reply.session_path.is_file());
 
         let persisted = alan_session::load_alan_session(&paths, &scope);
-        assert_eq!(persisted.messages.len(), 4);
-        assert_eq!(persisted.messages[2].role, AlanMessageRole::User);
-        assert_eq!(persisted.messages[3].role, AlanMessageRole::Assistant);
-        assert!(persisted.messages[3].text.contains("[report:AAPL]"));
-
-        // Verify prior turn context was passed to the LLM.
-        let recorded = provider.recorded_requests();
-        assert!(recorded.iter().any(|r| {
-            r.messages.iter().any(|m| {
-                m.content.contains("First question about AAPL")
-                    && m.content.contains("First answer about AAPL")
-            })
-        }));
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(persisted.messages.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
