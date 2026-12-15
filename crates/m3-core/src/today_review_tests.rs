@@ -1068,5 +1068,41 @@ fn audit_04_revocation_advances_jv_and_legacy_ep1_resolution_migrates() -> Resul
     );
 
     let _ = fs::remove_dir_all(&mig_paths.repo_root);
+
+    // 3. Upgraded workspace with legacy `price_reached` resolution where the FIRST post-upgrade
+    //    observation is recovery (45 > 40) MUST record closed ep1 so a subsequent drop (38)
+    //    opens fresh pending ep2 rather than silently inheriting the legacy resolution!
+    let rec_first_paths = temp_ws("audit-04-legacy-recovery-first");
+    seed_confirmed_qhms_and_plan(&rec_first_paths)?;
+    write_json_atomic(&today_reviews_path(&rec_first_paths), &legacy_ledger)?;
+    let run_rec_first = |price: i64, ts: u64| -> Result<TodayReviewQueue> {
+        let mut prices = BTreeMap::new();
+        prices.insert("QHMS".to_owned(), Decimal::from(price));
+        build_today_review_queue(
+            &rec_first_paths,
+            &TodayReviewInput {
+                now_ms: ts,
+                scoped_tickers: vec!["QHMS".to_owned()],
+                current_prices: prices,
+                ..TodayReviewInput::default()
+            },
+        )
+    };
+    let _ = run_rec_first(45, now + 1_000)?;
+    let q_reentry = run_rec_first(38, now + 2_000)?;
+    let reentry_item = q_reentry
+        .pending_items
+        .iter()
+        .find(|i| i.source_id == "willing_price")
+        .context(
+            "expected fresh pending ep2 when recovery 45 was first post-upgrade observation",
+        )?;
+    assert_eq!(reentry_item.source_revision, "ep2");
+    assert_eq!(
+        reentry_item.item_key,
+        "plan_due:QHMS:willing_price:ep2:jv1:pv1"
+    );
+    let _ = fs::remove_dir_all(&rec_first_paths.repo_root);
+
     Ok(())
 }

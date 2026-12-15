@@ -732,12 +732,19 @@ fn sync_price_episodes(
         return Ok(ledger);
     }
     let mut probe = ledger.price_episodes.clone();
-    if !apply_price_episode_observations(&mut probe, observations, current_ms) {
+    if !apply_price_episode_observations(&mut probe, &ledger.resolutions, observations, current_ms)
+    {
         return Ok(ledger);
     }
     with_today_reviews_lock(paths, || {
         let mut latest = load_today_review_ledger(paths)?;
-        if apply_price_episode_observations(&mut latest.price_episodes, observations, current_ms) {
+        let resolutions_snapshot = latest.resolutions.clone();
+        if apply_price_episode_observations(
+            &mut latest.price_episodes,
+            &resolutions_snapshot,
+            observations,
+            current_ms,
+        ) {
             write_json_atomic(&today_reviews_path(paths), &latest)?;
         }
         Ok(latest)

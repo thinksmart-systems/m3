@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::parse_decimal_token;
 use crate::today_review::{
-    ConditionCheckOutcome, PriceVsWillingSummary, ReviewCategory, TodayReviewItem,
-    TodayReviewLedger, build_item_key,
+    ConditionCheckOutcome, PriceVsWillingSummary, ReviewCategory, ReviewResolutionRecord,
+    TodayReviewItem, TodayReviewLedger, build_item_key,
 };
 use crate::understanding::{CompanyUnderstandingRecord, JudgmentStatus};
 use crate::valuation_plan::{ValuationPlanVersion, WaitingTrigger};
@@ -126,10 +126,25 @@ pub(crate) fn confirmed_judgment_version(record: Option<&CompanyUnderstandingRec
         .unwrap_or(0)
 }
 
+fn has_legacy_willing_resolution(
+    resolutions: &BTreeMap<String, ReviewResolutionRecord>,
+    ticker: &str,
+    plan_version: u64,
+) -> bool {
+    let canonical = ticker.trim().to_ascii_uppercase();
+    let prefix_active = format!("plan_due:{canonical}:valuation_plan:price_reached:jv");
+    let prefix_paused = format!("plan_due:{canonical}:valuation_plan:price_reached_paused:jv");
+    let suffix = format!(":pv{plan_version}");
+    resolutions.keys().any(|k| {
+        k.ends_with(&suffix) && (k.starts_with(&prefix_active) || k.starts_with(&prefix_paused))
+    })
+}
+
 fn apply_single_channel(
     episodes: &mut BTreeMap<String, PriceEpisodeState>,
     key: String,
     active: bool,
+    seed_closed_ep1_on_inactive: bool,
     current_price: Decimal,
     now_ms: u64,
 ) -> bool {
@@ -175,6 +190,18 @@ fn apply_single_channel(
         } else {
             false
         }
+    } else if seed_closed_ep1_on_inactive {
+        episodes.insert(
+            key,
+            PriceEpisodeState {
+                episode_seq: 1,
+                currently_triggered: false,
+                last_observed_price: current_price,
+                triggered_price: current_price,
+                updated_at_ms: now_ms,
+            },
+        );
+        true
     } else {
         false
     }
@@ -183,6 +210,7 @@ fn apply_single_channel(
 /// Applies all observed price-crossing transitions in place, returning `true` if any state changed.
 pub(crate) fn apply_price_episode_observations(
     episodes: &mut BTreeMap<String, PriceEpisodeState>,
+    resolutions: &BTreeMap<String, ReviewResolutionRecord>,
     observations: &[PriceEpisodeObservation],
     now_ms: u64,
 ) -> bool {
@@ -194,12 +222,27 @@ pub(crate) fn apply_price_episode_observations(
                 obs.plan_version,
                 PriceTriggerKind::WillingPrice,
             );
-            changed |=
-                apply_single_channel(episodes, key, willing_active, obs.current_price, now_ms);
+            let seed_closed = !willing_active
+                && has_legacy_willing_resolution(resolutions, &obs.ticker, obs.plan_version);
+            changed |= apply_single_channel(
+                episodes,
+                key,
+                willing_active,
+                seed_closed,
+                obs.current_price,
+                now_ms,
+            );
         }
         if let Some(alert_active) = obs.alert_active {
             let key = episode_key(&obs.ticker, obs.plan_version, PriceTriggerKind::AlertPrice);
-            changed |= apply_single_channel(episodes, key, alert_active, obs.current_price, now_ms);
+            changed |= apply_single_channel(
+                episodes,
+                key,
+                alert_active,
+                false,
+                obs.current_price,
+                now_ms,
+            );
         }
     }
     changed
