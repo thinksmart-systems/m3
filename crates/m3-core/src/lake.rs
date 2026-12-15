@@ -5727,9 +5727,37 @@ mod tests {
         }
     }
 
+    const BROAD_SCREEN_LIMIT: usize = 5_000;
+
     #[test]
-    fn watermarks_parquet_roundtrip_screening_and_peers_work_under_100ms() {
-        let paths = temp_paths("roundtrip");
+    fn watermarks_parquet_roundtrip_screening_and_peers_work() {
+        check_lake_roundtrip("roundtrip", LakeDb::screen_universe);
+    }
+
+    #[test]
+    #[ignore = "latency benchmark; run isolated via `cargo test -p m3-core -- --ignored`"]
+    fn watermarks_parquet_roundtrip_screening_and_peers_latency_under_100ms() {
+        check_lake_roundtrip("latency", |db, filter| {
+            let start = Instant::now();
+            let rows = db.screen_universe(filter)?;
+            let elapsed = start.elapsed();
+            // The 5,000-row query has a release-only latency target.
+            if filter.limit != BROAD_SCREEN_LIMIT || !cfg!(debug_assertions) {
+                assert!(
+                    elapsed.as_millis() < 100,
+                    "limit={} took {elapsed:?}",
+                    filter.limit
+                );
+            }
+            Ok(rows)
+        });
+    }
+
+    fn check_lake_roundtrip(
+        tag: &str,
+        run_screen: impl Fn(&LakeDb, &UniverseFilter) -> Result<Vec<UniverseRow>>,
+    ) {
+        let paths = temp_paths(tag);
         let mut db = LakeDb::open(&paths).unwrap();
 
         let wm = SyncWatermark {
@@ -5898,7 +5926,7 @@ mod tests {
             }),
         ];
 
-        // Scale-test 5,000 synthetic companies for <100ms query latency verification.
+        // Both tests screen the same 5,005 companies.
         for i in 0..5_000u32 {
             let t = format!("SYN{i:04}");
             let cik = format!("{:010}", 9_000_000 + i);
@@ -5983,47 +6011,27 @@ mod tests {
         assert!(!exact_bound_hits.iter().any(|r| r.ticker == "ADSK"));
         assert!(exact_bound_hits.iter().any(|r| r.ticker == "ADBE"));
 
-        // Screen excludes financials by default, respects filters, and runs <100ms on 5,005 rows
-        let t0 = Instant::now();
-        let screened = db
-            .screen_universe(&UniverseFilter {
-                min_roic_5y: Some(Decimal::from(20)),
-                max_sbc_to_ocf: Some(Decimal::from(25)),
-                exclude_financials: true,
-                strike_zone_only: true,
-                sort_by: UniverseSortBy::Roic5yAvg,
-                sort_asc: false,
-                limit: 50,
-                ..Default::default()
-            })
-            .unwrap();
-        let elapsed = t0.elapsed();
-        assert!(
-            elapsed.as_millis() < 100,
-            "screen took too long: {elapsed:?}"
-        );
+        let screen = |filter| run_screen(&db, &filter).unwrap();
+        let screened = screen(UniverseFilter {
+            min_roic_5y: Some(Decimal::from(20)),
+            max_sbc_to_ocf: Some(Decimal::from(25)),
+            exclude_financials: true,
+            strike_zone_only: true,
+            sort_by: UniverseSortBy::Roic5yAvg,
+            sort_asc: false,
+            limit: 50,
+            ..Default::default()
+        });
         assert!(!screened.iter().any(|r| r.ticker == "BAC"));
         assert_eq!(screened[0].ticker, "ADBE");
         assert!(screened.iter().any(|r| r.ticker == "PTC"));
 
-        // Verify broad 5,000-row query timing and coherent Parquet manifest.
-        let t5000 = Instant::now();
-        let broad = db
-            .screen_universe(&UniverseFilter {
-                exclude_financials: true,
-                limit: 5_000,
-                ..Default::default()
-            })
-            .unwrap();
-        let elapsed_5000 = t5000.elapsed();
+        let broad = screen(UniverseFilter {
+            exclude_financials: true,
+            limit: BROAD_SCREEN_LIMIT,
+            ..Default::default()
+        });
         assert_eq!(broad.len(), 5_000);
-        #[cfg(not(debug_assertions))]
-        assert!(
-            elapsed_5000.as_millis() < 100,
-            "limit=5000 release query took too long: {elapsed_5000:?}"
-        );
-        #[cfg(debug_assertions)]
-        let _ = elapsed_5000;
 
         let manifest = LakeDb::read_parquet_manifest(&paths).unwrap().unwrap();
         assert_eq!(manifest.files.len(), 4);
@@ -6084,20 +6092,12 @@ mod tests {
         assert!(ptc.in_watchlist);
         assert_eq!(ptc.bucket_opt, Some(Bucket::Core));
 
-        let t_broad = Instant::now();
-        let broad_one = db
-            .screen_universe(&UniverseFilter {
-                exclude_financials: false,
-                limit: 1,
-                ..Default::default()
-            })
-            .unwrap();
-        let broad_elapsed = t_broad.elapsed();
+        let broad_one = screen(UniverseFilter {
+            exclude_financials: false,
+            limit: 1,
+            ..Default::default()
+        });
         assert_eq!(broad_one.len(), 1);
-        assert!(
-            broad_elapsed.as_millis() < 100,
-            "broad query took too long: {broad_elapsed:?}"
-        );
 
         drop(db);
         let _ = fs::remove_dir_all(&paths.repo_root);

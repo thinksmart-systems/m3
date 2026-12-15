@@ -23,6 +23,10 @@ test:
         cargo test --workspace --locked; \
     fi
 
+# Run the lake screening latency test in isolation
+perf-check:
+    cargo test -p m3-core -- --ignored --test-threads=1
+
 # Check Rust source-file size ratchet (<= 1,500 lines for new files)
 source-size:
     ./scripts/check-rust-source-size.sh
