@@ -41,6 +41,7 @@ pub mod method_study;
 pub mod method_study_cases;
 pub mod model;
 pub mod operating_monitor;
+pub mod operating_monitor_classify;
 pub mod proactive;
 pub mod research;
 pub mod starter;

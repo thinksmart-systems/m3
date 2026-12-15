@@ -54,6 +54,8 @@ pub(crate) fn cmd_monitor(paths: &WorkspacePaths, args: &[String]) -> Result<Val
     let data = match action {
         "define" => {
             let condition = OperatingCondition {
+                source_wording: None,
+                check_mode: Default::default(),
                 condition_id: required("--id")?.into(),
                 description: required("--description")?.into(),
                 metric: metric(required("--metric")?)?,

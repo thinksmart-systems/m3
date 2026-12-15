@@ -303,6 +303,8 @@ fn qinghe_membership_store_full_p0_through_p4_acceptance_flow() -> Result<()> {
     let cond = define_operating_condition(
         &paths,
         OperatingCondition {
+            source_wording: None,
+            check_mode: Default::default(),
             condition_id: "member_renewal_2q_drop".to_owned(),
             ticker: "QHMS".to_owned(),
             linked_judgment_version: Some(1),
@@ -685,6 +687,8 @@ fn operating_monitor_preserves_challenged_history_and_distinct_condition_ids() -
         let _ = define_operating_condition(
             &paths,
             OperatingCondition {
+                source_wording: None,
+                check_mode: Default::default(),
                 condition_id: id.to_owned(),
                 ticker: "QHMS".to_owned(),
                 linked_judgment_version: None,

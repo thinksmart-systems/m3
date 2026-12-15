@@ -1,5 +1,6 @@
 #![deny(clippy::float_arithmetic)]
 //! Local premise checks. Observations are supplied for each check, never inferred from a plan.
+pub use crate::operating_monitor_classify::ConditionCheckMode;
 use crate::{
     Ticker, WorkspacePaths,
     model::{parse_decimal_token, serde_decimal_opt},
@@ -79,6 +80,7 @@ impl OperatingMetricKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ComparisonOp {
+    NoComparison,
     LessThan,
     LessThanOrEqual,
     GreaterThan,
@@ -93,6 +95,10 @@ pub struct OperatingCondition {
     pub ticker: String,
     pub linked_judgment_version: Option<u64>,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_wording: Option<String>,
+    #[serde(default)]
+    pub check_mode: ConditionCheckMode,
     pub metric: OperatingMetricKind,
     pub op: ComparisonOp,
     #[serde(default, with = "serde_decimal_opt")]
@@ -102,7 +108,7 @@ pub struct OperatingCondition {
 }
 
 impl OperatingCondition {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         let id = self.condition_id.trim();
         ensure!(
             !id.is_empty() && id == self.condition_id && !self.description.trim().is_empty(),
@@ -113,7 +119,9 @@ impl OperatingCondition {
             "judgment version must be positive"
         );
         self.metric.validate()?;
+        self.validate_mode()?;
         match self.op {
+            ComparisonOp::NoComparison => {}
             ComparisonOp::DropsConsecutivePeriods { periods } => {
                 ensure!(
                     periods > 0 && self.threshold.is_none(),
@@ -390,45 +398,35 @@ fn is_active_confirmed_eligible_judgment(
         && rec.history.last().is_some_and(|v| v.version == version)
 }
 
-fn validate_linked_judgment_version(
+fn lock_linked_judgment(
     paths: &WorkspacePaths,
     ticker: &str,
     linked_version: u64,
-) -> Result<()> {
+) -> Result<fs::File> {
+    let dir = crate::understanding::understanding_dir(paths);
+    ensure!(
+        guarded(&dir, true)?,
+        "no understanding record exists for {ticker}"
+    );
+    let path = dir.join(".understanding.lock");
+    guarded(&path, false)?;
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    lock.lock_shared()?;
     let rec = crate::understanding::load_understanding(paths, ticker)?.with_context(|| {
         format!(
             "cannot link operating condition for {ticker} to judgment v{linked_version}: no understanding record exists"
         )
     })?;
-    let matched = rec
-        .history
-        .iter()
-        .find(|v| v.version == linked_version)
-        .with_context(|| {
-            format!(
-                "cannot link operating condition for {ticker} to non-existent judgment v{linked_version}"
-            )
-        })?;
-    ensure!(
-        matched.status == crate::understanding::JudgmentStatus::Confirmed,
-        "cannot link operating condition for {ticker} to judgment v{linked_version} with status `{}` (must be `confirmed`)",
-        matched.status
-    );
-    ensure!(
-        matched.origin == crate::understanding::JudgmentOrigin::HumanDirect
-            && matched.confirmed_at_ms.is_some(),
-        "cannot link operating condition for {ticker} to judgment v{linked_version}: requires human_direct confirmation"
-    );
-    ensure!(
-        matched.understanding == crate::understanding::UnderstandingLevel::Understood
-            && matched.willing_to_own == crate::understanding::OwnershipWillingness::Yes,
-        "cannot link operating condition for {ticker} to judgment v{linked_version}: requires understood + willing_to_own=yes"
-    );
     ensure!(
         is_active_confirmed_eligible_judgment(&rec, linked_version),
-        "cannot link operating condition for {ticker} to superseded or inactive judgment v{linked_version}"
+        "cannot link {ticker} to judgment v{linked_version}: requires active human_direct confirmation, understood and willing_to_own=yes"
     );
-    Ok(())
+    Ok(lock)
 }
 
 /// Append a distinct condition under the store lock. IDs cannot overwrite existing assumptions.
@@ -438,9 +436,6 @@ pub fn define_operating_condition(
 ) -> Result<OperatingCondition> {
     condition.ticker = Ticker::parse(&condition.ticker)?.into_inner();
     condition.validate()?;
-    if let Some(linked_ver) = condition.linked_judgment_version {
-        validate_linked_judgment_version(paths, &condition.ticker, linked_ver)?;
-    }
     let dir = directory(paths)?;
     fs::create_dir_all(&dir)?;
     let lock_path = dir.join(".store.lock");
@@ -458,6 +453,11 @@ pub fn define_operating_condition(
             .any(|c| c.condition_id == condition.condition_id),
         "condition ID already defined"
     );
+    // Keep the active version stable from A1 validation through the atomic append.
+    let _judgment_lock = condition
+        .linked_judgment_version
+        .map(|v| lock_linked_judgment(paths, &condition.ticker, v))
+        .transpose()?;
     condition.created_at_ms = store::now_ms();
     conditions.push(condition.clone());
     store::write_json_atomic(&dir.join(format!("{}.json", condition.ticker)), &conditions)?;
@@ -564,6 +564,12 @@ fn evaluate(
         missing_metric: condition.metric.clone(),
         reason: reason.into(),
     };
+    if condition.check_mode == ConditionCheckMode::ManualFilingRead {
+        return manual(&format!(
+            "Read the primary filing: {}",
+            condition.description
+        ));
+    }
     let mut rows = series.into_iter().flatten().rev();
     let Some((&latest_period, latest)) = rows.next() else {
         return manual("metric not disclosed as of check date");
@@ -593,7 +599,7 @@ fn evaluate(
                 ComparisonOp::LessThanOrEqual => observed_value <= t,
                 ComparisonOp::GreaterThan => observed_value > t,
                 ComparisonOp::GreaterThanOrEqual => observed_value >= t,
-                ComparisonOp::DropsConsecutivePeriods { .. } => false,
+                ComparisonOp::DropsConsecutivePeriods { .. } | ComparisonOp::NoComparison => false,
             }
         }
         (ComparisonOp::DropsConsecutivePeriods { periods }, _) => {
@@ -667,6 +673,9 @@ pub fn evaluate_operating_conditions_with_options(
     let mut results = Vec::new();
     let mut challenged = Vec::new();
     for condition in conditions {
+        if condition.check_mode == ConditionCheckMode::RecordOnly {
+            continue;
+        }
         let verdict = evaluate(
             paths,
             &provenance_index,
@@ -723,7 +732,7 @@ pub fn evaluate_operating_conditions_with_options(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::valuation_plan::{
         OwnerWaitingPlan, SaveValuationPlanRequest, load_valuation_history, save_valuation_plan,
@@ -781,7 +790,7 @@ mod tests {
         Ok(snap.snapshot_id)
     }
 
-    fn workspace() -> Result<WorkspacePaths> {
+    pub(crate) fn workspace() -> Result<WorkspacePaths> {
         let paths = WorkspacePaths::from_root(store::atomic_temp_path(
             &std::env::temp_dir().join("m3-monitor"),
         ));
@@ -809,6 +818,8 @@ mod tests {
         threshold: Option<i32>,
     ) -> OperatingCondition {
         OperatingCondition {
+            source_wording: None,
+            check_mode: Default::default(),
             ticker: "qhms".into(),
             condition_id: "premise".into(),
             linked_judgment_version: None,
@@ -821,7 +832,11 @@ mod tests {
         }
     }
 
-    fn row(metric: &OperatingMetricKind, period: &str, value: Option<i32>) -> MetricObservation {
+    pub(crate) fn row(
+        metric: &OperatingMetricKind,
+        period: &str,
+        value: Option<i32>,
+    ) -> MetricObservation {
         MetricObservation {
             ticker: "QHMS".into(),
             metric: metric.clone(),

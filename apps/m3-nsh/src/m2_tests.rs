@@ -60,7 +60,7 @@ fn run_in_core<T: 'static>(
 
 fn pump_until(
     core: &mut Core<ApproxTextEngine>,
-    pred: impl Fn(&mut Core<ApproxTextEngine>) -> bool,
+    mut pred: impl FnMut(&mut Core<ApproxTextEngine>) -> bool,
 ) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !pred(core) {
@@ -222,6 +222,193 @@ fn load_cost_company(core: &mut Core<ApproxTextEngine>, paths: WorkspacePaths) -
         })
     });
     m2
+}
+
+fn monitor_company_store(paths: &WorkspacePaths) -> crate::stores::AppStore {
+    let app = crate::stores::AppStore::new(paths.clone());
+    app.lang.set(UiLang::En);
+    app.company_open.set(true);
+    app.selected_ticker.set("COST".into());
+    app.m2.understanding_ticker.set(Some("COST".into()));
+    app.m2
+        .understanding_record
+        .set(understanding::load_understanding(paths, "COST").unwrap());
+    app
+}
+
+#[test]
+fn monitor_company_without_a_report_shows_the_saved_note_and_its_mode() {
+    use m3_core::operating_monitor::{
+        ConditionCheckMode, OperatingCondition, define_operating_condition,
+    };
+    use nsh_core::{
+        MountItem,
+        element::{Props, Root},
+        prelude::*,
+    };
+
+    #[derive(Clone, PartialEq, Props)]
+    struct CompanyProps {
+        root: Prop<SharedString>,
+    }
+
+    #[component]
+    fn Company(props: CompanyProps) -> impl IntoElement {
+        let paths = WorkspacePaths::from_root(props.root.get().to_string().into());
+        crate::views::company::company_view(monitor_company_store(&paths))
+    }
+
+    let paths = temp_empty_workspace("monitor_company");
+    seed_cost_plan(&paths);
+    let note = OperatingCondition::from_wording(
+        "note".into(),
+        "COST",
+        1,
+        "Do customers return?".into(),
+        ConditionCheckMode::RecordOnly,
+        None,
+    )
+    .unwrap();
+    define_operating_condition(&paths, note).unwrap();
+    let root = paths.repo_root.display().to_string();
+    let mut core = Core::new(ApproxTextEngine, size(px(1380.0), px(880.0)));
+    core.mount_root(&Root::new::<Company>(move || CompanyProps {
+        root: root.clone().into(),
+    }));
+    let mut labels = Vec::new();
+    pump_until(&mut core, |c| {
+        if let Some(batch) = c.commit() {
+            for item in batch.items {
+                if let MountItem::Text { text, .. } = item {
+                    labels.push(text.text.clone());
+                }
+            }
+        }
+        labels.iter().any(|s| s == "Do customers return?")
+    });
+    assert!(labels.iter().any(|s| s.contains("Record only")));
+    assert!(labels.iter().any(|s| s == "Add a doubt"));
+    fs::remove_dir_all(paths.repo_root).unwrap();
+}
+
+#[test]
+fn monitor_sign_off_is_single_use_and_cannot_follow_the_user_across_contexts() {
+    use crate::stores::monitor_store::MonitorStore;
+    use m3_core::operating_monitor::{ConditionCheckMode, list_operating_conditions};
+
+    let first = temp_empty_workspace("monitor_a");
+    let second = temp_empty_workspace("monitor_b");
+    for paths in [&first, &second] {
+        seed_cost_plan(paths);
+    }
+    let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
+    let initial = first.clone();
+    let (app, editor) = run_in_core(&mut core, 1, move || {
+        create_root(|| {
+            let app = monitor_company_store(&initial);
+            (app, MonitorStore::new(app))
+        })
+        .1
+    });
+    let wait = |core: &mut Core<ApproxTextEngine>| {
+        pump_until(core, move |c| run_in_core(c, 2, move || !editor.busy.get()));
+    };
+    let review = move || {
+        editor.open();
+        editor.wording.set("Cash per share declining?".into());
+        editor.mode.set(ConditionCheckMode::AutoCheckable);
+        editor.value.set("3.000000000000000001".into());
+        editor.review();
+        assert!(editor.reviewed.get().is_some());
+    };
+    let rejected = move || {
+        editor.save();
+        assert!(editor.error.get().is_some());
+        assert!(editor.reviewed.get().is_none());
+    };
+    wait(&mut core);
+    run_in_core(&mut core, 3, move || {
+        review();
+        editor.close();
+        editor.open();
+        rejected();
+        review();
+        editor.withdraw();
+        rejected();
+        review();
+        editor.wording.set("Changed assumption".into());
+        rejected();
+        review();
+        app.selected_ticker.set("MCO".into());
+        rejected();
+        app.selected_ticker.set("COST".into());
+    });
+    wait(&mut core);
+    let next = second.clone();
+    run_in_core(&mut core, 4, move || {
+        review();
+        app.paths.set(next); // Same ticker, same eligible v1. Only the workspace changed.
+    });
+    run_in_core(&mut core, 5, move || {
+        assert!(!editor.editing());
+        assert!(editor.reviewed.get().is_none());
+        rejected();
+    });
+    wait(&mut core);
+    for paths in [&first, &second] {
+        assert!(list_operating_conditions(paths, "COST").unwrap().is_empty());
+    }
+    run_in_core(&mut core, 6, move || {
+        review();
+        editor.save();
+    });
+    wait(&mut core);
+    let saved = list_operating_conditions(&second, "COST").unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(
+        saved[0].threshold,
+        Some(Decimal::new(3_000_000_000_000_000_001, 18))
+    );
+    assert_eq!(saved[0].linked_judgment_version, Some(1));
+    run_in_core(&mut core, 7, move || {
+        rejected();
+        review();
+    });
+    let revised = understanding::confirm_understanding(
+        &second,
+        &ConfirmUnderstandingRequest {
+            ticker: "COST".into(),
+            expected_version: 1,
+            origin: JudgmentOrigin::HumanDirect,
+            understanding: UnderstandingLevel::Understood,
+            willing_to_own: OwnershipWillingness::Yes,
+            notes: SixQuestionNotes::default(),
+            change_summary: "Revised thesis".into(),
+            evidence_snapshot_id: None,
+        },
+    )
+    .unwrap();
+    run_in_core(&mut core, 8, move || {
+        app.m2.understanding_record.set(Some(revised));
+        rejected();
+        review();
+    });
+    let revoked = understanding::revoke_understanding(
+        &second,
+        "COST",
+        2,
+        JudgmentOrigin::HumanDirect,
+        "Check the premise",
+    )
+    .unwrap();
+    run_in_core(&mut core, 9, move || {
+        app.m2.understanding_record.set(Some(revoked));
+        rejected();
+    });
+    wait(&mut core);
+    assert_eq!(list_operating_conditions(&second, "COST").unwrap(), saved);
+    fs::remove_dir_all(first.repo_root).unwrap();
+    fs::remove_dir_all(second.repo_root).unwrap();
 }
 
 #[test]
