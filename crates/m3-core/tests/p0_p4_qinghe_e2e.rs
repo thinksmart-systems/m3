@@ -816,6 +816,34 @@ fn operating_monitor_preserves_challenged_history_and_distinct_condition_ids() -
     assert!(intact_report.active_challenges.is_empty());
     assert_eq!(intact_report.challenged_history.len(), 2);
 
+    // A NEW observation from the SAME source_sha256 with a different observed_value/evidence_ref
+    // MUST produce a distinct verdict fingerprint so prior resolution cannot silently suppress it!
+    let _ = evaluate_operating_conditions(
+        &paths,
+        "QHMS",
+        &[MetricObservation {
+            ticker: "QHMS".to_owned(),
+            metric: OperatingMetricKind::CapexToOcf,
+            fiscal_period: "2026Q4".to_owned(),
+            disclosed_at_date: "2026-08-12".to_owned(),
+            value: Some(Decimal::new(85, 2)),
+            source_sha256: "e".repeat(64),
+            source_ref: "2026Q2 10-Q footnote 9".to_owned(),
+        }],
+        now + 5_000,
+    )?;
+    let q_new_evidence = build_today_review_from_workspace(&paths, now + 5_500)?;
+    let new_op_items: Vec<_> = q_new_evidence
+        .pending_items
+        .iter()
+        .filter(|i| i.category == ReviewCategory::OperatingChange && i.ticker == "QHMS")
+        .collect();
+    assert_eq!(
+        new_op_items.len(),
+        2,
+        "different observed_value/evidence_ref from same source_sha256 must surface fresh pending items"
+    );
+
     let _ = fs::remove_dir_all(&paths.repo_root);
     Ok(())
 }

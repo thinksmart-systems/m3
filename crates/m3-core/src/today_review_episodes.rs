@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::Result;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::model::parse_decimal_token;
 use crate::operating_monitor::{self, OperatingConditionVerdict};
@@ -495,7 +496,25 @@ fn challenged_verdict_to_signal(
     };
     let source_id = encode_condition_source_id(condition_id);
     let sha_prefix: String = source_sha256.chars().take(16).collect();
-    let source_revision = format!("sha256_{sha_prefix}");
+    let mut hasher = Sha256::new();
+    hasher.update(source_sha256.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(observed_value.normalize().to_string().as_bytes());
+    hasher.update(b"\0");
+    if let Some(t) = threshold {
+        hasher.update(t.normalize().to_string().as_bytes());
+    }
+    hasher.update(b"\0");
+    hasher.update(evidence_ref.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(prior_assumption.as_bytes());
+    let digest = hasher.finalize();
+    let mut fp_hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut fp_hex, "{byte:02x}");
+    }
+    let source_revision = format!("verdict_{fp_hex}");
     let evidence = match threshold {
         Some(t) => format!(
             "observed={} vs threshold={} ({evidence_ref}; sha256={sha_prefix})",
