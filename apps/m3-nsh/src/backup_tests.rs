@@ -644,6 +644,26 @@ fn b5_corrupt_backup_is_rejected_and_original_workspace_stays_byte_for_byte_inta
             .contains("outside active workspace")
     );
 
+    // A manifest-valid backup containing malformed JSON in watchlist.json or inbox_triage.json
+    // MUST fail verification rather than silently passing as EmptyInBoth.
+    let corrupt_json_src = temp_dir("corrupt_json_src");
+    let corrupt_json_bundle = temp_dir("corrupt_json_bundle");
+    let corrupt_json_target = temp_dir("corrupt_json_target");
+    let corrupt_paths = WorkspacePaths::from_root(corrupt_json_src.clone());
+    fs::create_dir_all(&corrupt_paths.workbench_dir).unwrap();
+    fs::write(corrupt_paths.watchlist_path(), b"{ not valid json").unwrap();
+    m3_core::backup::create_workspace_backup(&corrupt_paths, &corrupt_json_bundle).unwrap();
+    let corrupt_json_err = crate::stores::backup_store::restore_backup_to_empty_dir_and_verify(
+        &corrupt_paths,
+        &corrupt_json_bundle,
+        &corrupt_json_target,
+    )
+    .expect_err("must propagate invalid watchlist JSON instead of returning EmptyInBoth");
+    assert!(corrupt_json_err.to_string().contains("watchlist"));
+
+    let _ = fs::remove_dir_all(&corrupt_json_src);
+    let _ = fs::remove_dir_all(&corrupt_json_bundle);
+    let _ = fs::remove_dir_all(&corrupt_json_target);
     let _ = fs::remove_dir_all(&source_root);
     let _ = fs::remove_dir_all(&backup_root);
     let _ = fs::remove_dir_all(&target_root);

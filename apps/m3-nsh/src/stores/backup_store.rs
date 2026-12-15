@@ -15,7 +15,7 @@ use anyhow::{Context, Result, ensure};
 use m3_core::backup::{self, BackupCreateReport, BackupVerifyReport, RestoreMode};
 use m3_core::durable_research;
 use m3_core::evidence_snapshot;
-use m3_core::lake_l1::SignalStatus;
+use m3_core::lake_l1::{SignalInboxRow, SignalStatus};
 use m3_core::model::Bucket;
 use m3_core::storage::{self, CleanupPolicy, StorageCategory, StorageCleanupAudit};
 use m3_core::store::{self, WorkspacePaths};
@@ -182,31 +182,64 @@ struct RejectionFingerprint {
     reason: String,
 }
 
+#[derive(serde::Deserialize)]
+struct InboxTriageFileMirror {
+    #[serde(rename = "schema_version")]
+    _schema_version: u32,
+    signals: BTreeMap<String, SignalInboxRow>,
+}
+
 fn collect_rejections(paths: &WorkspacePaths) -> Result<Vec<RejectionFingerprint>> {
     let mut out = Vec::new();
-    if let Ok(wl) = store::load_watchlist(paths) {
-        for company in wl.companies {
-            if company.bucket == Bucket::TooHard {
-                out.push(RejectionFingerprint {
-                    source: "watchlist_too_hard",
-                    key: company.ticker,
-                    reason: company.too_hard_reason.unwrap_or_default(),
-                });
+    let wl_path = paths.watchlist_path();
+    match fs::symlink_metadata(&wl_path) {
+        Ok(_) => {
+            let wl = store::load_watchlist(paths)
+                .with_context(|| format!("failed to read watchlist {}", wl_path.display()))?;
+            for company in wl.companies {
+                if company.bucket == Bucket::TooHard {
+                    out.push(RejectionFingerprint {
+                        source: "watchlist_too_hard",
+                        key: company.ticker,
+                        reason: company.too_hard_reason.unwrap_or_default(),
+                    });
+                }
             }
         }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(anyhow::Error::new(err)
+                .context(format!("failed to stat watchlist {}", wl_path.display())));
+        }
     }
-    let (_, triaged) = durable_research::list_triaged_inbox_filtered(
-        paths,
-        Some(SignalStatus::TooHard),
-        None,
-        usize::MAX,
-    );
-    for sig in triaged {
-        out.push(RejectionFingerprint {
-            source: "inbox_too_hard",
-            key: format!("{}:{}", sig.primary_ticker, sig.signal_id),
-            reason: sig.title,
-        });
+
+    let triage_path = durable_research::inbox_triage_path(paths);
+    match fs::symlink_metadata(&triage_path) {
+        Ok(_) => {
+            let file: InboxTriageFileMirror =
+                store::read_json(&triage_path).with_context(|| {
+                    format!(
+                        "failed to read durable inbox triage {}",
+                        triage_path.display()
+                    )
+                })?;
+            for sig in file.signals.into_values() {
+                if sig.status == SignalStatus::TooHard {
+                    out.push(RejectionFingerprint {
+                        source: "inbox_too_hard",
+                        key: format!("{}:{}", sig.primary_ticker, sig.signal_id),
+                        reason: sig.title,
+                    });
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(anyhow::Error::new(err).context(format!(
+                "failed to stat durable inbox triage {}",
+                triage_path.display()
+            )));
+        }
     }
     let u_dir = understanding::understanding_dir(paths);
     if let Ok(entries) = fs::read_dir(&u_dir) {
@@ -725,6 +758,14 @@ impl BackupStore {
     /// Cancels any staged cleanup confirmation without deleting files.
     pub fn cancel_pending_cleanup(self) {
         self.pending_cleanup_category.set(None);
+    }
+
+    /// Re-runs the read-only Cleanup Dry-Run Preview after an asynchronous cache cleanup finishes,
+    /// only if a preview is currently loaded for the active workspace.
+    pub fn refresh_cleanup_preview_if_loaded(self, paths: WorkspacePaths) {
+        if self.cleanup_preview.with_untracked(|p| p.is_some()) {
+            self.run_cleanup_dry_run(paths, m3_core::app_config::updater_dir().ok(), None);
+        }
     }
 
     /// Validates that a cleanup category has an active dry-run preview AND explicit user

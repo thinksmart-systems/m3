@@ -1595,6 +1595,8 @@ impl AppStore {
                     Ok((freed, report)) => {
                         if self.paths.get_untracked().repo_root == expected_root {
                             self.storage_report.set(Some(report));
+                            let p = self.paths.get_untracked();
+                            self.backup.refresh_cleanup_preview_if_loaded(p);
                             if matches!(
                                 category,
                                 StorageCategory::DuckDbLakehouse | StorageCategory::QuotesAndCache
@@ -1604,17 +1606,12 @@ impl AppStore {
                                 self.reload_inbox_from_lake();
                             }
                         }
-                        self.set_info_notice(format!(
-                            "{} {}",
-                            l.t("已释放", "Freed"),
-                            storage::format_bytes(freed)
-                        ));
+                        let b = storage::format_bytes(freed);
+                        self.set_info_notice(format!("{} {b}", l.t("已释放", "Freed")));
                     }
                     Err(err) => {
-                        self.set_error_notice(format!(
-                            "{}: {err}",
-                            l.t("清理失败", "Cleanup failed")
-                        ));
+                        let fail = l.t("清理失败", "Cleanup failed");
+                        self.set_error_notice(format!("{fail}: {err}"));
                     }
                 }
             },

@@ -431,11 +431,6 @@ fn render_cleanup_dry_run_card(store: AppStore) -> View {
                                         store.backup.take_confirmed_cleanup(staged)
                                     {
                                         store.clean_storage_category(confirmed);
-                                        store.backup.run_cleanup_dry_run(
-                                            store.paths.get_untracked(),
-                                            app_config::updater_dir().ok(),
-                                            None,
-                                        );
                                     }
                                 },
                             )),
