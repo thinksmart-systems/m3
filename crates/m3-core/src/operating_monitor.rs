@@ -282,9 +282,11 @@ fn persist_latest_operating_report(
                     checked_at_ms: prior.checked_at_ms,
                     verdict: res.verdict.clone(),
                 };
-                active
-                    .entry(res.condition_id.clone())
-                    .or_insert(rec.clone());
+                if res.stale_judgment_link_note.is_none() {
+                    active
+                        .entry(res.condition_id.clone())
+                        .or_insert(rec.clone());
+                }
                 if !carried
                     .iter()
                     .any(|h| h.condition_id == res.condition_id && h.verdict == res.verdict)
@@ -298,6 +300,12 @@ fn persist_latest_operating_report(
         (BTreeMap::new(), Vec::new())
     };
     for res in &report.results {
+        if res.stale_judgment_link_note.is_some() {
+            // A condition bound to a revoked/superseded judgment must clear any active Today
+            // signal regardless of the current verdict (even `NeedsManualVerification`), while
+            // preserving immutable `challenged_history`.
+            active_challenges.remove(&res.condition_id);
+        }
         match &res.verdict {
             OperatingConditionVerdict::PremiseChallenged { .. } => {
                 let rec = ChallengedVerdictRecord {
@@ -305,11 +313,7 @@ fn persist_latest_operating_report(
                     checked_at_ms: report.checked_at_ms,
                     verdict: res.verdict.clone(),
                 };
-                if res.stale_judgment_link_note.is_some() {
-                    // A condition bound to a revoked/superseded judgment must not keep an active
-                    // Today trigger alive to pause a newer plan, while preserving audit history.
-                    active_challenges.remove(&res.condition_id);
-                } else {
+                if res.stale_judgment_link_note.is_none() {
                     active_challenges.insert(res.condition_id.clone(), rec.clone());
                 }
                 if !history
@@ -325,7 +329,7 @@ fn persist_latest_operating_report(
                 active_challenges.remove(&res.condition_id);
             }
             OperatingConditionVerdict::NeedsManualVerification { .. } => {
-                // Missing/incomplete observations NEVER clear an existing active challenge.
+                // Missing/incomplete observations NEVER clear a non-stale active challenge.
             }
         }
     }
@@ -992,6 +996,25 @@ mod tests {
         let saved = define_operating_condition(&p, linked)?;
         assert_eq!(saved.linked_judgment_version, Some(eligible_ver));
 
+        // Trigger an active challenge while `eligible_ver` is still active so `active_challenges`
+        // is populated before revocation.
+        let active_challenge_report = evaluate_operating_conditions(
+            &p,
+            "QHMS",
+            &[MetricObservation {
+                ticker: "QHMS".into(),
+                metric: CapexToOcf,
+                fiscal_period: "FY2023".into(),
+                disclosed_at_date: "2024-02-15".into(),
+                value: Some(Decimal::from(75)),
+                source_sha256: "cd".repeat(32),
+                source_ref: "FY2023 10-K".into(),
+            }],
+            NOW,
+        )?;
+        assert_eq!(active_challenge_report.active_challenges.len(), 1);
+        assert_eq!(active_challenge_report.challenged_history.len(), 1);
+
         // 2c. Revoke that judgment -> trying to bind a new condition to the revoked OR superseded
         //     version MUST be rejected!
         let revoked = revoke_understanding(
@@ -1074,6 +1097,18 @@ mod tests {
                 .waiting_plan
                 .needs_review
         );
+
+        // Even an empty-observation (`NeedsManualVerification`) check on the stale condition MUST
+        // keep `active_challenges` empty (never resurrecting the stale prior challenge) while
+        // preserving immutable `challenged_history`!
+        let empty_after_stale = evaluate_operating_conditions(&p, "QHMS", &[], NOW + 1_000)?;
+        assert!(empty_after_stale.active_challenges.is_empty());
+        assert!(
+            empty_after_stale.results[0]
+                .stale_judgment_link_note
+                .is_some()
+        );
+        assert!(!empty_after_stale.challenged_history.is_empty());
 
         fs::remove_dir_all(p.repo_root)?;
         Ok(())
