@@ -11,7 +11,6 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
-use chrono::{Datelike, NaiveDate, TimeZone, Utc};
 use duckdb::{Connection, OptionalExt, params};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -21,6 +20,7 @@ use crate::lake_l1::{L1Summary, SignalInboxRow, SignalKind, SignalStatus, read_s
 use crate::lake_l2::{MonthlyBudgetUsage, ResearchRunRow, ResearchRunStatus};
 use crate::proactive::{self, BriefingPeriod, CircleBriefing, SignalTriageRecord, TriageVerdict};
 use crate::store::{self, WorkspacePaths};
+use crate::usage_ledger;
 
 const DURABLE_RESEARCH_SCHEMA_VERSION: u32 = 1;
 static STORE_WRITE_MUTEX: Mutex<()> = Mutex::new(());
@@ -978,22 +978,25 @@ pub fn list_research_runs(
     Ok(rows)
 }
 
-/// Aggregates monthly UTC token/cost consumption and rolling 7-day auto-triggered run count.
+/// Shared research and companion usage for the UTC month. Run counts and
+/// the rolling 7-day auto-trigger quota apply only to research runs.
 pub fn monthly_budget_usage(
     paths: &WorkspacePaths,
     legacy_conn: Option<&Connection>,
     as_of_ms: u64,
 ) -> Result<MonthlyBudgetUsage> {
-    let (month_utc, month_start_ms, next_month_start_ms) = utc_month_bounds_ms(as_of_ms);
+    let (month_utc, month_start_ms, next_month_start_ms) =
+        usage_ledger::utc_month_bounds_ms(as_of_ms);
+    let companion = usage_ledger::companion_monthly_usage(paths, as_of_ms)?;
     let mut usage = MonthlyBudgetUsage {
         month_utc,
         total_runs: 0,
         completed_runs: 0,
         blocked_runs: 0,
         failed_runs: 0,
-        total_input_tokens: 0,
-        total_output_tokens: 0,
-        total_cost_usd: Decimal::ZERO,
+        total_input_tokens: companion.total_input_tokens,
+        total_output_tokens: companion.total_output_tokens,
+        total_cost_usd: companion.total_cost_usd,
         weekly_auto_runs: 0,
     };
 
@@ -1011,7 +1014,9 @@ pub fn monthly_budget_usage(
             }
             usage.total_input_tokens = usage.total_input_tokens.saturating_add(row.input_tokens);
             usage.total_output_tokens = usage.total_output_tokens.saturating_add(row.output_tokens);
-            usage.total_cost_usd += row.cost_usd.max(Decimal::ZERO);
+            usage.total_cost_usd = usage
+                .total_cost_usd
+                .saturating_add(row.cost_usd.max(Decimal::ZERO));
         }
 
         if row.started_at_ms >= week_start_ms
@@ -1409,47 +1414,10 @@ impl LakeDb {
         monthly_proactive_usage(&self.paths, Some(&self.conn), month_start_ms)
     }
 
-    /// Sums combined AI tokens and USD cost across L2 Deep Research and Proactive Alan for the UTC
-    /// month starting at `month_start_ms`.
+    /// Shared research, companion, triage and briefing usage for the UTC month.
     pub fn monthly_total_ai_usage(&self, month_start_ms: u64) -> Result<(u64, Decimal)> {
-        let research = self.monthly_budget_usage(month_start_ms)?;
-        let (proactive_tokens, proactive_usd) = self.monthly_proactive_usage(month_start_ms)?;
-        let total_tokens = research
-            .total_input_tokens
-            .saturating_add(research.total_output_tokens)
-            .saturating_add(proactive_tokens);
-        let total_usd = (research.total_cost_usd + proactive_usd).normalize();
-        Ok((total_tokens, total_usd))
+        proactive::combined_monthly_usage(self, month_start_ms)
     }
-}
-
-fn utc_month_bounds_ms(as_of_ms: u64) -> (String, u64, u64) {
-    let clamped = i64::try_from(as_of_ms).unwrap_or(i64::MAX);
-    let Some(dt) = Utc.timestamp_millis_opt(clamped).single() else {
-        return ("1970-01".to_owned(), 0, 2_678_400_000);
-    };
-    let year = dt.year();
-    let month = dt.month();
-    let month_utc = format!("{year:04}-{month:02}");
-
-    let start_date = NaiveDate::from_ymd_opt(year, month, 1);
-    let (next_year, next_month) = if month == 12 {
-        (year + 1, 1)
-    } else {
-        (year, month + 1)
-    };
-    let next_date = NaiveDate::from_ymd_opt(next_year, next_month, 1);
-
-    let start_ms = start_date
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .map(|ndt| Utc.from_utc_datetime(&ndt).timestamp_millis().max(0) as u64)
-        .unwrap_or(0);
-    let next_ms = next_date
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .map(|ndt| Utc.from_utc_datetime(&ndt).timestamp_millis().max(0) as u64)
-        .unwrap_or_else(|| start_ms.saturating_add(31 * 86_400_000));
-
-    (month_utc, start_ms, next_ms)
 }
 
 #[cfg(test)]

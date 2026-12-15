@@ -634,7 +634,7 @@ fn load_and_recover_companions_unlocked(
         row.settled_at_ms = Some(now);
         row.reclaimed_after_crash = true;
         row.note
-            .get_or_insert_with(|| "Interrupted companion call; reconcile provider usage.".into());
+            .get_or_insert_with(|| "Interrupted companion call. Recorded amounts may be reservation bounds. Reconcile provider usage.".into());
         changed = true;
     }
     if changed {
@@ -687,7 +687,7 @@ pub(crate) fn reserve_companion(
         if cfg.monthly_budget_usd <= Decimal::ZERO {
             return Ok(None);
         }
-        let usage = summarize_entries(&map, now);
+        let usage = summarize_entries(map.values(), now);
         let gate = budget::evaluate_budget_gate(
             &cfg,
             usage
@@ -717,9 +717,11 @@ pub(crate) fn reserve_companion(
                 reserved_at_ms: now,
                 started_at_ms: None,
                 settled_at_ms: None,
-                input_tokens: 0,
-                output_tokens: 0,
-                cost_usd: Decimal::ZERO,
+                // Hold the checked bounds while in flight. Settlement replaces
+                // them with provider usage or releases an undispatched call.
+                input_tokens: input_bound,
+                output_tokens: output_bound,
+                cost_usd: cost,
                 reclaimed_after_crash: false,
                 note: None,
             },
@@ -804,11 +806,27 @@ pub fn summarize_monthly_ledger(
     paths: &WorkspacePaths,
     as_of_ms: u64,
 ) -> Result<UsageLedgerSummary> {
-    Ok(summarize_entries(&load_ledger_map(paths)?, as_of_ms))
+    Ok(summarize_entries(
+        load_ledger_map(paths)?.values(),
+        as_of_ms,
+    ))
 }
 
-fn summarize_entries(
-    entries: &BTreeMap<String, UsageLedgerEntry>,
+/// Only companion calls lack a separate durable usage store. Research, triage,
+/// and briefing ledger rows mirror amounts already included by their readers.
+pub(crate) fn companion_monthly_usage(
+    paths: &WorkspacePaths,
+    as_of_ms: u64,
+) -> Result<UsageLedgerSummary> {
+    let entries = load_ledger_map(paths)?;
+    let companions = entries
+        .values()
+        .filter(|row| row.kind == UsageTaskKind::Companion);
+    Ok(summarize_entries(companions, as_of_ms))
+}
+
+fn summarize_entries<'a>(
+    entries: impl Iterator<Item = &'a UsageLedgerEntry>,
     as_of_ms: u64,
 ) -> UsageLedgerSummary {
     let (month_utc, start_ms, end_ms) = utc_month_bounds_ms(as_of_ms);
@@ -825,7 +843,7 @@ fn summarize_entries(
         total_cost_usd: Decimal::ZERO,
     };
 
-    for entry in entries.values() {
+    for entry in entries {
         let ts = entry.settled_at_ms.unwrap_or(entry.reserved_at_ms);
         if ts < start_ms || ts >= end_ms {
             continue;
@@ -860,7 +878,7 @@ fn summarize_entries(
     summary
 }
 
-fn utc_month_bounds_ms(as_of_ms: u64) -> (String, u64, u64) {
+pub(crate) fn utc_month_bounds_ms(as_of_ms: u64) -> (String, u64, u64) {
     let clamped = i64::try_from(as_of_ms).unwrap_or(i64::MAX);
     let Some(dt) = Utc.timestamp_millis_opt(clamped).single() else {
         return ("1970-01".to_owned(), 0, 2_678_400_000);
