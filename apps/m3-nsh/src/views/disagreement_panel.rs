@@ -241,6 +241,7 @@ fn follow_up_form(state: DisagreementStore, id: String, l: UiLang) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::views::understanding_evidence_view::confirm_with_viewed_excerpts;
     use anyhow::{Context, Result};
     use m3_core::{
         WorkspacePaths, alan_companion::*, alan_disagreement::load_disagreements,
@@ -315,11 +316,12 @@ mod tests {
     }
 
     #[test]
-    fn company_keeps_disagreement_and_appends_business_evidence() -> Result<()> {
+    fn company_keeps_excerpt_only_disagreement_and_appends_business_evidence() -> Result<()> {
         let root = store::atomic_temp_path(&std::env::temp_dir().join("c4-panel"));
         let paths =
             WorkspacePaths::from_root(m3_core::app_config::ensure_initialized_workspace(&root)?);
-        confirm_understanding(
+        let passage = "Members renewed despite lower introductory discounts.";
+        let confirmed = confirm_with_viewed_excerpts(
             &paths,
             &ConfirmUnderstandingRequest {
                 ticker: "QHMS".into(),
@@ -334,7 +336,20 @@ mod tests {
                 change_summary: String::new(),
                 evidence_snapshot_id: None,
             },
-        )?;
+            &[BoundPrimaryExcerpt {
+                ticker: "QHMS".into(),
+                filing_period: "FY2025".into(),
+                form_type: "10-K".into(),
+                section_label: "Membership".into(),
+                excerpt_text: passage.into(),
+                surrounding_context: String::new(),
+                source_url: None,
+                source_sha256: None,
+                captured_at_ms: store::now_ms(),
+            }],
+        )
+        .map_err(anyhow::Error::msg)?;
+        assert!(confirmed.history[0].evidence_snapshot_id.is_none());
         let text = "New stores opened.";
         let scope = serde_json::from_value(json!({
             "ticker":"QHMS","question":"Why?",
@@ -374,9 +389,16 @@ mod tests {
         clear_companion_chat_history(&paths, "QHMS")?;
         let records = load_disagreements(&paths, "QHMS")?;
         let saved = records.first().context("missing saved disagreement")?;
+        let refs = &saved.comparison.human_evidence_refs;
+        assert!(
+            refs.iter()
+                .any(|r| r.contains(passage) && r.contains("Membership"))
+        );
         assert_eq!(saved.human_disposition, Disposition::MaintainedOwnView);
         assert_eq!(saved.subsequent_quarter_updates.len(), 1);
         let reopened = wait_for(&mut mount(&paths), "Renewals fell");
+        assert!(reopened.contains_key(&refs.join("\n")));
+        assert!(!reopened.contains_key("Not recorded"));
         for expected in [
             keep,
             "Low prices retain members",

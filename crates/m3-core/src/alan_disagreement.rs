@@ -167,6 +167,19 @@ pub fn available_comparisons(paths: &WorkspacePaths, ticker: &str) -> Result<Vec
     if wording.is_empty() {
         return Ok(vec![]);
     }
+    // Freeze the owner's filing passages alongside the optional calculation snapshot.
+    let mut human_evidence_refs: Vec<_> = owner.evidence_snapshot_id.iter().cloned().collect();
+    for excerpt in understanding::validate_bound_excerpts(ticker.as_str(), &owner.bound_excerpts)? {
+        let mut reference = format!(
+            "{} · {} · {}\n{}",
+            excerpt.form_type, excerpt.filing_period, excerpt.section_label, excerpt.excerpt_text
+        );
+        if let Some(url) = excerpt.source_url {
+            reference.push('\n');
+            reference.push_str(&url);
+        }
+        human_evidence_refs.push(reference);
+    }
     let mut choices = Vec::new();
     for finding in alan_companion::load_companion(paths, ticker.as_str())?.persisted_findings {
         let finding_id = if let Some(host) = &finding.host {
@@ -196,7 +209,7 @@ pub fn available_comparisons(paths: &WorkspacePaths, ticker: &str) -> Result<Vec
                 ticker: ticker.clone(),
                 bound_judgment_version: owner.version,
                 human_wording: wording.clone(),
-                human_evidence_refs: owner.evidence_snapshot_id.iter().cloned().collect(),
+                human_evidence_refs: human_evidence_refs.clone(),
                 alan_finding_id: finding_id.clone(),
                 alan_strongest_counterexample: counter,
                 alan_verified_citations: output.citations.clone(),
@@ -338,8 +351,12 @@ mod tests {
     use DisagreementDisposition::*;
     use serde_json::json;
 
-    fn confirm(paths: &WorkspacePaths, version: u64) -> Result<()> {
-        confirm_understanding(
+    fn confirm(
+        paths: &WorkspacePaths,
+        version: u64,
+        excerpts: &[BoundPrimaryExcerpt],
+    ) -> Result<()> {
+        confirm_understanding_with_excerpts(
             paths,
             &ConfirmUnderstandingRequest {
                 ticker: "QHMS".into(),
@@ -355,6 +372,7 @@ mod tests {
                 change_summary: format!("Thesis after v{version}"),
                 evidence_snapshot_id: None,
             },
+            excerpts,
         )?;
         Ok(())
     }
@@ -370,7 +388,7 @@ mod tests {
         company.cik = None;
         let report = crate::calculator::build_report(&company, None, None, 1);
         store::write_json_atomic(&paths.computed_report_path("QHMS"), &report)?;
-        confirm(&paths, 0)?;
+        confirm(&paths, 0, &[])?;
         let text = "We opened new clubs.";
         let scope = serde_json::from_value(json!({
             "ticker":"QHMS","question":"What changed?",
@@ -407,7 +425,7 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(before, fs::read(&path)?);
-        confirm(&paths, 1)?;
+        confirm(&paths, 1, &[])?;
         for q in ["2026-Q1", "2026-Q2"] {
             append_quarter_follow_up(&paths, "QHMS", &id, follow_up(q))?;
         }
@@ -445,11 +463,43 @@ mod tests {
     }
 
     #[test]
+    fn filing_passages_and_calculation_snapshot_stay_with_the_signed_version() -> Result<()> {
+        let (paths, _) = fixture()?;
+        let excerpt = BoundPrimaryExcerpt {
+            ticker: "QHMS".into(),
+            filing_period: "FY2025".into(),
+            form_type: "10-K".into(),
+            section_label: "Membership".into(),
+            excerpt_text: "Most members renewed.".into(),
+            surrounding_context: String::new(),
+            source_url: Some("https://example.invalid/filing".into()),
+            source_sha256: None,
+            captured_at_ms: store::now_ms(),
+        };
+        confirm(&paths, 1, &[excerpt])?;
+        let id = available_comparisons(&paths, "QHMS")?[0].id()?;
+        record_disagreement(&paths, "QHMS", &id, MaintainedOwnView)?;
+        confirm(&paths, 2, &[])?;
+        let saved = load_disagreements(&paths, "QHMS")?;
+        let comparison = &saved[0].comparison;
+        assert_eq!(comparison.bound_judgment_version, 2);
+        let refs = &comparison.human_evidence_refs;
+        assert_eq!(refs.len(), 2);
+        crate::evidence_snapshot::verify_evidence_snapshot(&paths, &refs[0])?;
+        assert_eq!(
+            refs[1],
+            "10-K · FY2025 · Membership\nMost members renewed.\nhttps://example.invalid/filing"
+        );
+        fs::remove_dir_all(paths.repo_root)?;
+        Ok(())
+    }
+
+    #[test]
     fn refuses_stale_or_cross_company_selection_and_forged_source_text() -> Result<()> {
         let (paths, id) = fixture()?;
         let save = |ticker: &str| record_disagreement(&paths, ticker, &id, NeedsMoreEvidence);
         assert!(save("OTHER").is_err());
-        confirm(&paths, 1)?;
+        confirm(&paths, 1, &[])?;
         assert!(save("QHMS").is_err());
         let next = available_comparisons(&paths, "QHMS")?[0].id()?;
         let file = paths.workbench_dir.join("companion/QHMS.json");
