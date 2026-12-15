@@ -20,7 +20,7 @@ use m3_core::model::Bucket;
 use m3_core::storage::{self, CleanupPolicy, StorageCategory, StorageCleanupAudit};
 use m3_core::store::{self, WorkspacePaths};
 use m3_core::understanding::{
-    self, JudgmentOrigin, JudgmentStatus, OwnershipWillingness, UnderstandingLevel,
+    self, JudgmentOrigin, OwnershipWillingness, UnderstandingLevel, UnderstandingVersion,
 };
 use m3_core::usage_ledger;
 use m3_core::valuation_plan;
@@ -256,15 +256,19 @@ fn collect_rejections(paths: &WorkspacePaths) -> Result<Vec<RejectionFingerprint
             else {
                 continue;
             };
-            if let Some(latest) = record.history.last()
-                && (latest.willing_to_own == OwnershipWillingness::No
-                    || latest.understanding == UnderstandingLevel::NotYet)
-            {
-                out.push(RejectionFingerprint {
-                    source: "understanding_rejection",
-                    key: format!("{}@v{}", record.ticker, latest.version),
-                    reason: format!("{}/{}", latest.understanding, latest.willing_to_own),
-                });
+            for ver in record.history {
+                if ver.willing_to_own == OwnershipWillingness::No
+                    || ver.understanding == UnderstandingLevel::NotYet
+                {
+                    out.push(RejectionFingerprint {
+                        source: "understanding_rejection",
+                        key: format!("{}@v{}", record.ticker, ver.version),
+                        reason: format!(
+                            "{}/{}/{}",
+                            ver.status, ver.understanding, ver.willing_to_own
+                        ),
+                    });
+                }
             }
         }
     }
@@ -272,20 +276,9 @@ fn collect_rejections(paths: &WorkspacePaths) -> Result<Vec<RejectionFingerprint
     Ok(out)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ConfirmedSignOffFingerprint {
-    ticker: String,
-    version: u64,
-    understanding: UnderstandingLevel,
-    willing_to_own: OwnershipWillingness,
-    confirmed_at_ms: u64,
-    change_summary: String,
-    evidence_snapshot_id: Option<String>,
-}
-
 fn collect_confirmed_signoffs(
     paths: &WorkspacePaths,
-) -> Result<BTreeMap<(String, u64), ConfirmedSignOffFingerprint>> {
+) -> Result<BTreeMap<(String, u64), UnderstandingVersion>> {
     let mut out = BTreeMap::new();
     let u_dir = understanding::understanding_dir(paths);
     let Ok(entries) = fs::read_dir(&u_dir) else {
@@ -305,22 +298,8 @@ fn collect_confirmed_signoffs(
             continue;
         };
         for ver in record.history {
-            if ver.status == JudgmentStatus::Confirmed
-                && ver.origin == JudgmentOrigin::HumanDirect
-                && let Some(confirmed_at_ms) = ver.confirmed_at_ms
-            {
-                out.insert(
-                    (record.ticker.clone(), ver.version),
-                    ConfirmedSignOffFingerprint {
-                        ticker: record.ticker.clone(),
-                        version: ver.version,
-                        understanding: ver.understanding,
-                        willing_to_own: ver.willing_to_own,
-                        confirmed_at_ms,
-                        change_summary: ver.change_summary,
-                        evidence_snapshot_id: ver.evidence_snapshot_id,
-                    },
-                );
+            if ver.origin == JudgmentOrigin::HumanDirect && ver.confirmed_at_ms.is_some() {
+                out.insert((record.ticker.clone(), ver.version), ver);
             }
         }
     }
