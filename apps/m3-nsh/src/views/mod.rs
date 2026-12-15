@@ -5,6 +5,7 @@ pub mod backup_restore_panel;
 pub mod baskets;
 pub mod chart;
 pub mod company;
+pub mod disagreement_panel;
 pub mod discovery_panel;
 pub mod inbox;
 pub mod industry;

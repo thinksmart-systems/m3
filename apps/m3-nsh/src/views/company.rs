@@ -230,7 +230,8 @@ pub fn company_view(store: AppStore) -> impl IntoElement {
         .child(dynamic(move || {
             let l = store.lang.get();
             let Some(rep) = active_report(store) else {
-                let empty = empty_company_state(store, l);
+                let empty = empty_company_state(store, l)
+                    .child(super::disagreement_panel::disagreement_panel(store));
                 return crate::views::understanding_panel::m2_empty_company_fallback(store, empty);
             };
             let body_pane = match store.company_view_tab.get() {
@@ -871,13 +872,12 @@ fn financials_memo_body(
 
     // 4. Historical Multi-Year Financials Table
     canvas_col = canvas_col.child(render_multi_year_table(rep, l));
-
     // 5. Living Research Memo & Folded 4-Lens Deep Research (async trigger, zero inline chat)
     canvas_col = canvas_col.child(living_memo_and_deep_research_card(store, &rep.ticker));
-
     // 6. Human Judgment · Feynman Gate & Pre-Falsification Metrics CRUD
-    canvas_col = canvas_col.child(human_judgment_card(store, &rep.ticker, metric_draft));
-
+    let canvas_col = canvas_col
+        .child(human_judgment_card(store, &rep.ticker, metric_draft))
+        .child(super::disagreement_panel::disagreement_panel(store));
     super::operating_conditions_panel::with_conditions(store, canvas_col)
 }
 
