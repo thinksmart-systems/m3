@@ -523,34 +523,72 @@ fn challenged_verdict_to_signal(
     })
 }
 
-/// Loads persisted `PremiseChallenged` verdicts (including append-only `challenged_history` so
-/// subsequent missing-data checks never erase unresolved challenges) for all scoped tickers
-/// and projects them into deterministic `OperatingChange` review signals.
+/// Returns true when the exact `(ticker, source_id, source_revision)` operating challenge was
+/// already resolved by the owner on an earlier `(jv, pv)` before the owner revised their
+/// judgment or valuation plan, so revising a plan does not re-trigger and re-pause in a loop.
+fn already_resolved_on_prior_version(
+    ledger: &TodayReviewLedger,
+    ticker: &str,
+    source_id: &str,
+    source_revision: &str,
+    current_jv: u64,
+    current_pv: u64,
+) -> bool {
+    let prefix = format!(
+        "operating_change:{}:{}:{}:jv",
+        ticker.trim().to_ascii_uppercase(),
+        source_id.trim(),
+        source_revision.trim()
+    );
+    let current_key = build_item_key(
+        "operating_change",
+        ticker,
+        source_id,
+        source_revision,
+        current_jv,
+        current_pv,
+    );
+    if ledger.resolutions.contains_key(&current_key) {
+        return false;
+    }
+    ledger
+        .resolutions
+        .keys()
+        .any(|k| k.starts_with(&prefix) && !ledger.pending_plan_pauses.contains_key(k))
+}
+
+/// Loads active `PremiseChallenged` verdicts (`active_challenges`, which survive subsequent
+/// missing-data checks while clearing on `Intact`, separate from immutable `challenged_history`)
+/// for all scoped tickers and projects them into deterministic `OperatingChange` review signals.
 pub(crate) fn load_operating_monitor_signals(
     paths: &WorkspacePaths,
     scoped_tickers: &BTreeSet<String>,
 ) -> Result<Vec<ReviewFilingSignal>> {
+    let ledger = crate::today_review::load_today_review_ledger(paths)?;
     let mut signals = Vec::new();
     for ticker in scoped_tickers {
         let Some(report) = operating_monitor::load_latest_operating_report(paths, ticker)? else {
             continue;
         };
-        for record in &report.challenged_history {
+        let current_jv = confirmed_judgment_version(
+            crate::understanding::load_understanding(paths, ticker)?.as_ref(),
+        );
+        let current_pv = crate::valuation_plan::load_valuation_history(paths, ticker)?
+            .map(|h| h.current_version)
+            .unwrap_or(0);
+        for record in report.active_challenges.values() {
             if let Some(sig) = challenged_verdict_to_signal(
                 ticker,
                 &record.condition_id,
                 record.checked_at_ms,
                 &record.verdict,
-            ) {
-                signals.push(sig);
-            }
-        }
-        for result in &report.results {
-            if let Some(sig) = challenged_verdict_to_signal(
+            ) && !already_resolved_on_prior_version(
+                &ledger,
                 ticker,
-                &result.condition_id,
-                report.checked_at_ms,
-                &result.verdict,
+                &sig.source_id,
+                &sig.source_revision,
+                current_jv,
+                current_pv,
             ) {
                 signals.push(sig);
             }

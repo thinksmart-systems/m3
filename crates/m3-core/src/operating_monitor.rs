@@ -184,6 +184,10 @@ pub struct OperatingMonitorReport {
     pub results: Vec<OperatingConditionResult>,
     /// Current paused version, including an existing pause on repeat checks.
     pub paused_plan_version: Option<u64>,
+    /// Currently active (not yet cleared by a subsequent `Intact` check) challenged verdicts
+    /// keyed by `condition_id`. Preserved across `NeedsManualVerification` (missing-data) checks.
+    #[serde(default)]
+    pub active_challenges: BTreeMap<String, ChallengedVerdictRecord>,
     /// Append-only audit history of all `PremiseChallenged` verdicts ever recorded for this ticker.
     #[serde(default)]
     pub challenged_history: Vec<ChallengedVerdictRecord>,
@@ -256,47 +260,66 @@ fn persist_latest_operating_report(
     let reports_dir = reports_directory(paths)?;
     fs::create_dir_all(&reports_dir)?;
     let path = reports_dir.join(format!("{}.json", report.ticker));
-    let mut history = if guarded(&path, false)? {
+    let (mut active_challenges, mut history) = if guarded(&path, false)? {
         let prior: OperatingMonitorReport = store::read_json(&path)?;
         ensure!(
             prior.ticker == report.ticker,
             "operating report ticker mismatch"
         );
+        let mut active = prior.active_challenges;
         let mut carried = prior.challenged_history;
         for res in prior.results {
             if matches!(
                 res.verdict,
                 OperatingConditionVerdict::PremiseChallenged { .. }
-            ) && !carried
-                .iter()
-                .any(|h| h.condition_id == res.condition_id && h.verdict == res.verdict)
-            {
-                carried.push(ChallengedVerdictRecord {
-                    condition_id: res.condition_id,
+            ) {
+                let rec = ChallengedVerdictRecord {
+                    condition_id: res.condition_id.clone(),
                     checked_at_ms: prior.checked_at_ms,
-                    verdict: res.verdict,
-                });
+                    verdict: res.verdict.clone(),
+                };
+                active
+                    .entry(res.condition_id.clone())
+                    .or_insert(rec.clone());
+                if !carried
+                    .iter()
+                    .any(|h| h.condition_id == res.condition_id && h.verdict == res.verdict)
+                {
+                    carried.push(rec);
+                }
             }
         }
-        carried
+        (active, carried)
     } else {
-        Vec::new()
+        (BTreeMap::new(), Vec::new())
     };
     for res in &report.results {
-        if matches!(
-            res.verdict,
-            OperatingConditionVerdict::PremiseChallenged { .. }
-        ) && !history
-            .iter()
-            .any(|h| h.condition_id == res.condition_id && h.verdict == res.verdict)
-        {
-            history.push(ChallengedVerdictRecord {
-                condition_id: res.condition_id.clone(),
-                checked_at_ms: report.checked_at_ms,
-                verdict: res.verdict.clone(),
-            });
+        match &res.verdict {
+            OperatingConditionVerdict::PremiseChallenged { .. } => {
+                let rec = ChallengedVerdictRecord {
+                    condition_id: res.condition_id.clone(),
+                    checked_at_ms: report.checked_at_ms,
+                    verdict: res.verdict.clone(),
+                };
+                active_challenges.insert(res.condition_id.clone(), rec.clone());
+                if !history
+                    .iter()
+                    .any(|h| h.condition_id == res.condition_id && h.verdict == res.verdict)
+                {
+                    history.push(rec);
+                }
+            }
+            OperatingConditionVerdict::Intact { .. } => {
+                // Clear active signal once primary-source evidence confirms the premise is intact,
+                // while preserving the immutable `challenged_history` audit trail.
+                active_challenges.remove(&res.condition_id);
+            }
+            OperatingConditionVerdict::NeedsManualVerification { .. } => {
+                // Missing/incomplete observations NEVER clear an existing active challenge.
+            }
         }
     }
+    report.active_challenges = active_challenges;
     report.challenged_history = history;
     store::write_json_atomic(&path, report)?;
     Ok(())
@@ -546,6 +569,7 @@ pub fn evaluate_operating_conditions_with_options(
         checked_at_ms: now_ms,
         results,
         paused_plan_version,
+        active_challenges: BTreeMap::new(),
         challenged_history: Vec::new(),
     };
     if pause_plan_on_challenge {

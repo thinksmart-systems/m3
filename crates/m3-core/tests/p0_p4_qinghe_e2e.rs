@@ -717,6 +717,105 @@ fn operating_monitor_preserves_challenged_history_and_distinct_condition_ids() -
     );
     assert_ne!(op_items[0].item_key, op_items[1].item_key);
 
+    // Resolving both challenges and saving a revised, unpaused valuation plan MUST NOT re-emit
+    // the already-addressed challenges or re-pause the revised plan; and a subsequent `Intact`
+    // check clears `active_challenges` while preserving immutable `challenged_history`!
+    let _ = save_valuation_plan(
+        &paths,
+        &SaveValuationPlanRequest {
+            ticker: "QHMS".to_owned(),
+            expected_version: 0,
+            scenarios: vec![ValuationScenarioInput {
+                label: "conservative".to_owned(),
+                per_share_owner_earnings: Some(Decimal::from(3)),
+                multiple: Some(Decimal::from(15)),
+                assumptions_source: "FY2025 10-K".to_owned(),
+                maintenance_capex_note: None,
+            }],
+            waiting_plan: OwnerWaitingPlan {
+                willing_price: Some(Decimal::from(40)),
+                waiting_reason: "Initial plan".to_owned(),
+                needs_review: true,
+                ..OwnerWaitingPlan::default()
+            },
+            formula_description: None,
+        },
+    )?;
+    let q_with_plan = build_today_review_from_workspace(&paths, now + 2_500)?;
+    for item in q_with_plan
+        .pending_items
+        .iter()
+        .filter(|i| i.category == ReviewCategory::OperatingChange && i.ticker == "QHMS")
+    {
+        let _ = resolve_today_review_item(
+            &paths,
+            &item.item_key,
+            "QHMS",
+            ReviewResolution::Revise,
+            "Lowered willing price to reflect higher CapEx",
+        )?;
+    }
+    let revised_v2 = save_valuation_plan(
+        &paths,
+        &SaveValuationPlanRequest {
+            ticker: "QHMS".to_owned(),
+            expected_version: 1,
+            scenarios: vec![ValuationScenarioInput {
+                label: "conservative".to_owned(),
+                per_share_owner_earnings: Some(Decimal::new(25, 1)),
+                multiple: Some(Decimal::from(14)),
+                assumptions_source: "2026Q2 10-Q revised".to_owned(),
+                maintenance_capex_note: None,
+            }],
+            waiting_plan: OwnerWaitingPlan {
+                willing_price: Some(Decimal::from(32)),
+                waiting_reason: "Revised lower willing price".to_owned(),
+                needs_review: false,
+                ..OwnerWaitingPlan::default()
+            },
+            formula_description: None,
+        },
+    )?;
+    assert_eq!(revised_v2.version, 2);
+    assert!(!revised_v2.waiting_plan.needs_review);
+
+    let q_after_revise = build_today_review_from_workspace(&paths, now + 3_000)?;
+    assert!(
+        q_after_revise
+            .pending_items
+            .iter()
+            .all(|i| i.category != ReviewCategory::OperatingChange),
+        "already-resolved challenge must not re-emit or re-pause revised valuation plan"
+    );
+    let plan_after_revise =
+        load_valuation_history(&paths, "QHMS")?.context("expected revised plan")?;
+    assert_eq!(plan_after_revise.current_version, 2);
+    assert!(
+        !plan_after_revise
+            .versions
+            .last()
+            .context("expected v2")?
+            .waiting_plan
+            .needs_review
+    );
+
+    let intact_report = evaluate_operating_conditions(
+        &paths,
+        "QHMS",
+        &[MetricObservation {
+            ticker: "QHMS".to_owned(),
+            metric: OperatingMetricKind::CapexToOcf,
+            fiscal_period: "2026Q3".to_owned(),
+            disclosed_at_date: "2026-11-10".to_owned(),
+            value: Some(Decimal::new(35, 2)),
+            source_sha256: "f".repeat(64),
+            source_ref: "2026Q3 10-Q".to_owned(),
+        }],
+        now + 4_000,
+    )?;
+    assert!(intact_report.active_challenges.is_empty());
+    assert_eq!(intact_report.challenged_history.len(), 2);
+
     let _ = fs::remove_dir_all(&paths.repo_root);
     Ok(())
 }
