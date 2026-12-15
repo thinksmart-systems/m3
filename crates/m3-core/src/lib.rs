@@ -9,6 +9,7 @@
 pub mod alan_client;
 pub mod alan_companion;
 pub mod alan_connection;
+pub mod alan_disagreement;
 pub mod alan_eval;
 pub mod alan_interrogator;
 pub mod alan_session;

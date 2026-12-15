@@ -3,6 +3,7 @@
 pub mod app_store;
 pub mod async_bridge;
 pub mod backup_store;
+pub mod disagreement_store;
 pub mod discovery_store;
 pub mod m2_store;
 pub mod monitor_store;
