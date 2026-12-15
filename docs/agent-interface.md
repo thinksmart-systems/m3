@@ -101,7 +101,33 @@ m3 valuation history AAPL
 # 15. P4 “今天”日常复查队列（经营变化先于价格提醒、去重、诚实平静态与本人处理留痕）
 m3 today status
 m3 today resolve <ITEM_KEY> --action maintain|revise|reject|wait --note "复查理由或等待下次披露说明"
+
+# 16. P5 单公司陪读，离线核验与保存
+m3 companion verify ABC --scope-file scope.json --response-file response.json
+m3 companion show ABC
+m3 companion clear-chat ABC
 ```
+
+#### `m3 companion` 离线契约
+
+调用方先选定同一公司的原文，再提供以下两份 UTF-8 JSON 文件。三条命令均不联网、不启动 Alan、不读取连接凭据。原有 `m3 alan` 会话不受影响。
+
+`scope.json` 中的 `sha256` 是对片段 `text` 原始 UTF-8 字节计算的小写十六进制摘要。片段 ID 在本次授权内唯一，`source_ref` 仅作出处标记。可选的 `evidence_snapshot_id` 必须指向工作区内可验证的同公司快照。可选的 `prior_understanding` 仅含 `ticker`、`version`、`change_summary`。
+
+```json
+{"ticker":"ABC","question":"What could explain growth?","connection_policy":{"selected_profile":"offline"},"approved_excerpts":[{"ticker":"ABC","excerpt_id":"x","source_ref":"Report","text":"New stores","sha256":"ff280aaccc8b678eaef5f1084e974e5cb38e6439fc83497e93f43e4ae14a9fdf"}]}
+```
+
+`response.json` 必须提供全部五个字段。引用须包含同公司代码、片段 ID 和非空连续原文。
+
+```json
+{"supporting_points":[],"counterevidence":["Expansion"],"unknowns":["Cohorts"],"next_question":"Retention?","citations":[{"ticker":"ABC","excerpt_id":"x","quote":"New stores"}]}
+```
+
+- `ok` 表示命令是否执行成功。核验结果见 `data.status`。仅 `completed` 追加写入 `workbench/companion/<TICKER>.json`。格式错误、缺少引用、引文不符或越权均返回 `needs_verification`，保留此前记录。
+- `data.output.citations[].status` 逐条标记 `verified_primary_source`、`unverified_needs_check` 或 `cross_company_rejected`。授权材料越界见 `data.rejected_read`。核验只证明引文与获准片段逐字一致，原件真实性由提供者确认，模型观点仍属草稿。
+- `show` 读取记录，`clear-chat` 仅清空 `chat_history`。核验通过的来源、反例、未知、下一问和快照链接保留在 `persisted_findings`。本人判断始终独立存放。
+- 只有调用内核模型后端才检查额度。`quota_state` 默认 `unknown`，仅 `known_available` 可提交。额度耗尽、连接退役或要求付费回退均停止，`allow_paid_fallback` 默认 `false`。
 
 #### `m3 universe` 子命令契约
 

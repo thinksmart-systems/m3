@@ -7,6 +7,7 @@
 //! and platform-agnostic configuration/update state via [`M3Paths`].
 
 pub mod alan_client;
+pub mod alan_companion;
 pub mod alan_connection;
 pub mod alan_interrogator;
 pub mod alan_session;

@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 mod backup_cmd;
+mod companion_cmd;
 mod discovery_cmd;
 mod evidence_cmd;
 mod help;
@@ -131,9 +132,7 @@ pub fn run_cli_args(args: &[String]) -> Result<i32> {
         let res = discovery_cmd::cmd_discovery_standalone(&forwarded[1..]);
         return Ok(print_cli_result(res, format));
     }
-    if !forwarded.is_empty()
-        && let Some(standalone) = run_standalone(&forwarded)
-    {
+    if let Some(standalone) = run_standalone(&forwarded) {
         return Ok(print_cli_result(standalone, format));
     }
     let repo_root = store::resolve_repo_root()?;
@@ -224,6 +223,7 @@ pub fn run(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value>
         "understanding" => understanding_cmd::cmd_understanding(paths, rest),
         "valuation" => valuation_plan_cmd::cmd_valuation(paths, rest),
         "today" => today_cmd::cmd_today(paths, rest),
+        "companion" => companion_cmd::cmd_companion(paths, rest),
         "start" => cmd_start(paths),
         _ => anyhow::bail!("unknown command `{sub}`; run 'm3 --help' to see available commands"),
     }

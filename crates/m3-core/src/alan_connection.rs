@@ -457,7 +457,7 @@ fn resolve_profile_readiness(
     }
 }
 
-fn sanitize_profile_id(raw: &str) -> Result<String> {
+pub(crate) fn sanitize_profile_id(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     ensure!(!trimmed.is_empty(), "Profile ID must not be empty");
     let valid = trimmed

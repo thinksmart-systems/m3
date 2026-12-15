@@ -23,8 +23,9 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         tmp, path,
         "atomic temp sibling path must never alias target path"
     );
+    // Never follow or clean up a pre-existing sibling (including a symlink).
+    let mut file = File::create_new(&tmp).with_context(|| format!("create {}", tmp.display()))?;
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = File::create(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
