@@ -595,10 +595,12 @@ fn evaluate_cash_option(
     let yield_rate = annual_yield_pct / Decimal::from(PCT_MULTIPLIER);
     let days_per_year = Decimal::from(DAYS_PER_YEAR);
 
-    // Track principal and accrued simple interest separately so cashflow event boundaries never
-    // capitalize accrued interest into the interest-bearing principal.
+    // Track principal, unwithdrawn interest balance, and lifetime earned interest separately so
+    // cashflow boundaries never capitalize interest and withdrawing interest never erases earned
+    // yield from the report.
     let mut principal = starting_capital;
-    let mut accrued_yield = Decimal::ZERO;
+    let mut unwithdrawn_yield = Decimal::ZERO;
+    let mut lifetime_yield_earned = Decimal::ZERO;
     let mut prev_date = start_date;
 
     for cf in cashflows {
@@ -611,13 +613,15 @@ fn evaluate_cash_option(
             };
         };
         let elapsed_days = (cf_date - prev_date).num_days().max(0);
-        accrued_yield += principal * yield_rate * Decimal::from(elapsed_days) / days_per_year;
+        let seg_yield = principal * yield_rate * Decimal::from(elapsed_days) / days_per_year;
+        unwithdrawn_yield += seg_yield;
+        lifetime_yield_earned += seg_yield;
         let next_principal = principal + cf.amount_usd;
         if next_principal >= Decimal::ZERO {
             principal = next_principal;
         } else {
             let deficit = -next_principal;
-            if deficit > accrued_yield {
+            if deficit > unwithdrawn_yield {
                 return OptionOutcome::Incomplete {
                     starting_capital_usd: starting_capital,
                     gross_contributed_capital_usd: gross_contributed,
@@ -626,16 +630,18 @@ fn evaluate_cash_option(
                 };
             }
             principal = Decimal::ZERO;
-            accrued_yield -= deficit;
+            unwithdrawn_yield -= deficit;
         }
         prev_date = cf_date;
     }
 
     let tail_days = (end_date - prev_date).num_days().max(0);
-    accrued_yield += principal * yield_rate * Decimal::from(tail_days) / days_per_year;
+    let tail_yield = principal * yield_rate * Decimal::from(tail_days) / days_per_year;
+    unwithdrawn_yield += tail_yield;
+    lifetime_yield_earned += tail_yield;
 
-    let ending_value_usd = (principal + accrued_yield).round_dp(4);
-    let cash_yield_earned_usd = accrued_yield.round_dp(4);
+    let ending_value_usd = (principal + unwithdrawn_yield).round_dp(4);
+    let cash_yield_earned_usd = lifetime_yield_earned.round_dp(4);
     let net_gain_usd = (ending_value_usd - net_contributed).round_dp(4);
     let total_return_pct = if gross_contributed > Decimal::ZERO {
         (net_gain_usd * Decimal::from(PCT_MULTIPLIER) / gross_contributed).round_dp(4)
@@ -807,14 +813,17 @@ fn evaluate_equity_option(
     }
     let mut shares = (starting_capital - init_fee) / sp;
     let mut total_fees = init_fee;
-    let mut dividends_received = Decimal::ZERO;
+    let mut lifetime_dividends_received = Decimal::ZERO;
+    let mut available_dividend_cash = Decimal::ZERO;
     let mut div_idx = 0usize;
 
     for cf in cashflows {
         let cf_date = parse_canonical_date(&cf.date, "cashflow.date")?;
         // Credit all distributions with ex_date <= cf_date before mutating shares on cf_date.
         while div_idx < dated_dividends.len() && dated_dividends[div_idx].0 <= cf_date {
-            dividends_received += shares * dated_dividends[div_idx].2;
+            let div_cash = shares * dated_dividends[div_idx].2;
+            lifetime_dividends_received += div_cash;
+            available_dividend_cash += div_cash;
             div_idx += 1;
         }
         let Some(&cf_price) = inp.price_at_cashflow.get(&cf.date) else {
@@ -842,49 +851,63 @@ fn evaluate_equity_option(
             total_fees += cf_fee;
         } else {
             let withdraw_abs = cf.amount_usd.abs();
-            let exit_rate = inp.exit_fee_bps / bps_div;
-            if exit_rate >= Decimal::ONE {
-                return Ok(OptionOutcome::Incomplete {
-                    starting_capital_usd: starting_capital,
-                    gross_contributed_capital_usd: gross_contributed,
-                    net_contributed_capital_usd: net_contributed,
-                    data_gaps: vec![format!("withdrawal_fee_infeasible:{ticker}:{}", cf.date)],
-                });
+            // Consume unspent credited dividend cash before selling shares.
+            let from_div = available_dividend_cash.min(withdraw_abs);
+            available_dividend_cash -= from_div;
+            let remaining_withdraw = withdraw_abs - from_div;
+            if remaining_withdraw > Decimal::ZERO {
+                let exit_rate = inp.exit_fee_bps / bps_div;
+                if exit_rate >= Decimal::ONE {
+                    return Ok(OptionOutcome::Incomplete {
+                        starting_capital_usd: starting_capital,
+                        gross_contributed_capital_usd: gross_contributed,
+                        net_contributed_capital_usd: net_contributed,
+                        data_gaps: vec![format!("withdrawal_fee_infeasible:{ticker}:{}", cf.date)],
+                    });
+                }
+                let gross_proceeds =
+                    (remaining_withdraw + inp.exit_fee_flat_usd) / (Decimal::ONE - exit_rate);
+                let cf_fee = gross_proceeds - remaining_withdraw;
+                let shares_needed = gross_proceeds / cf_price;
+                if shares_needed > shares {
+                    return Ok(OptionOutcome::Incomplete {
+                        starting_capital_usd: starting_capital,
+                        gross_contributed_capital_usd: gross_contributed,
+                        net_contributed_capital_usd: net_contributed,
+                        data_gaps: vec![format!(
+                            "insufficient_shares_for_withdrawal:{ticker}:{}",
+                            cf.date
+                        )],
+                    });
+                }
+                shares -= shares_needed;
+                total_fees += cf_fee;
             }
-            let gross_proceeds =
-                (withdraw_abs + inp.exit_fee_flat_usd) / (Decimal::ONE - exit_rate);
-            let cf_fee = gross_proceeds - withdraw_abs;
-            let shares_needed = gross_proceeds / cf_price;
-            if shares_needed > shares {
-                return Ok(OptionOutcome::Incomplete {
-                    starting_capital_usd: starting_capital,
-                    gross_contributed_capital_usd: gross_contributed,
-                    net_contributed_capital_usd: net_contributed,
-                    data_gaps: vec![format!(
-                        "insufficient_shares_for_withdrawal:{ticker}:{}",
-                        cf.date
-                    )],
-                });
-            }
-            shares -= shares_needed;
-            total_fees += cf_fee;
         }
     }
 
     while div_idx < dated_dividends.len() {
-        dividends_received += shares * dated_dividends[div_idx].2;
+        let div_cash = shares * dated_dividends[div_idx].2;
+        lifetime_dividends_received += div_cash;
+        available_dividend_cash += div_cash;
         div_idx += 1;
     }
     if dated_dividends.is_empty() {
-        dividends_received += shares * dps;
+        let div_cash = shares * dps;
+        lifetime_dividends_received += div_cash;
+        available_dividend_cash += div_cash;
     }
     let gross_equity_value = shares * ep;
-    let exit_fee = (gross_equity_value * inp.exit_fee_bps / bps_div) + inp.exit_fee_flat_usd;
+    let exit_fee = if shares > Decimal::ZERO {
+        (gross_equity_value * inp.exit_fee_bps / bps_div) + inp.exit_fee_flat_usd
+    } else {
+        Decimal::ZERO
+    };
     total_fees += exit_fee;
 
-    let ending_value_usd = (gross_equity_value + dividends_received - exit_fee).round_dp(4);
+    let ending_value_usd = (gross_equity_value + available_dividend_cash - exit_fee).round_dp(4);
     let fees_paid_usd = total_fees.round_dp(4);
-    let dividends_received_usd = dividends_received.round_dp(4);
+    let dividends_received_usd = lifetime_dividends_received.round_dp(4);
     let net_gain_usd = (ending_value_usd - net_contributed).round_dp(4);
     let total_return_pct = if gross_contributed > Decimal::ZERO {
         (net_gain_usd * Decimal::from(PCT_MULTIPLIER) / gross_contributed).round_dp(4)

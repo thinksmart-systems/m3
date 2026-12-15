@@ -576,6 +576,105 @@ fn dated_dividends_decoupled_cash_yield_and_grossed_up_withdrawal_fees_are_exact
         other => bail!("expected Incomplete for 100% exit fee withdrawal, got {other:?}"),
     }
 
+    // 4. Full cash withdrawal preserves lifetime cash_yield_earned_usd ($1,000, not $0).
+    let cash_full_wd = evaluate_cash_option(
+        Decimal::from(10_000),
+        parse_canonical_date("2025-01-01", "s")?,
+        parse_canonical_date("2026-01-01", "e")?,
+        &[CashflowEvent {
+            date: "2026-01-01".to_owned(),
+            amount_usd: Decimal::from(-11_000),
+            note: None,
+        }],
+        Decimal::from(10),
+    );
+    match cash_full_wd {
+        OptionOutcome::Complete {
+            cash_yield_earned_usd,
+            ending_value_usd,
+            net_gain_usd,
+            ..
+        } => {
+            assert_eq!(cash_yield_earned_usd, Decimal::from(1_000));
+            assert_eq!(ending_value_usd, Decimal::ZERO);
+            assert_eq!(net_gain_usd, Decimal::from(1_000));
+        }
+        other => bail!("expected Complete full cash withdrawal, got {other:?}"),
+    }
+
+    // 5. Full share liquidation skips final flat exit fee (fees=$10, ending=$0, not fees=$20 / -$10).
+    let mut flat_in = asset_input(100, 100, 0, 0);
+    flat_in.exit_fee_flat_usd = Decimal::from(10);
+    flat_in
+        .price_at_cashflow
+        .insert("2025-07-01".to_owned(), Decimal::from(100));
+    let flat_out = evaluate_equity_option(
+        "COST",
+        Decimal::from(10_000),
+        parse_canonical_date("2025-01-01", "s")?,
+        parse_canonical_date("2026-01-01", "e")?,
+        &[CashflowEvent {
+            date: "2025-07-01".to_owned(),
+            amount_usd: Decimal::from(-9_990),
+            note: None,
+        }],
+        Some(&flat_in),
+        None,
+        0,
+    )?;
+    match flat_out {
+        OptionOutcome::Complete {
+            fees_paid_usd,
+            ending_value_usd,
+            shares_held: Some(sh),
+            ..
+        } => {
+            assert_eq!(sh, Decimal::ZERO);
+            assert_eq!(fees_paid_usd, Decimal::from(10));
+            assert_eq!(ending_value_usd, Decimal::ZERO);
+        }
+        other => bail!("expected Complete full liquidation without double flat fee, got {other:?}"),
+    }
+
+    // 6. Credited dividend cash ($1,000) funds an $11,000 withdrawal alongside 100 shares @ $100.
+    let mut div_wd_in = asset_input(100, 100, 0, 0);
+    div_wd_in.dividend_events = vec![DividendEvent {
+        ex_date: "2025-06-01".to_owned(),
+        amount_per_share: Decimal::from(10),
+    }];
+    div_wd_in
+        .price_at_cashflow
+        .insert("2025-07-01".to_owned(), Decimal::from(100));
+    let div_wd_out = evaluate_equity_option(
+        "COST",
+        Decimal::from(10_000),
+        parse_canonical_date("2025-01-01", "s")?,
+        parse_canonical_date("2026-01-01", "e")?,
+        &[CashflowEvent {
+            date: "2025-07-01".to_owned(),
+            amount_usd: Decimal::from(-11_000),
+            note: None,
+        }],
+        Some(&div_wd_in),
+        None,
+        0,
+    )?;
+    match div_wd_out {
+        OptionOutcome::Complete {
+            dividends_received_usd,
+            ending_value_usd,
+            net_gain_usd,
+            shares_held: Some(sh),
+            ..
+        } => {
+            assert_eq!(sh, Decimal::ZERO);
+            assert_eq!(dividends_received_usd, Decimal::from(1_000));
+            assert_eq!(ending_value_usd, Decimal::ZERO);
+            assert_eq!(net_gain_usd, Decimal::from(1_000));
+        }
+        other => bail!("expected Complete dividend-funded withdrawal, got {other:?}"),
+    }
+
     let _ = fs::remove_dir_all(&paths.repo_root);
     Ok(())
 }
