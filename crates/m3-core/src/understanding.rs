@@ -534,30 +534,60 @@ fn confirm_understanding_with_mode(
     })?;
 
     // Released understanding lock before touching valuation_plan lock (avoids lock-order inversion).
+    // The judgment write is already durably committed: never conceal a committed judgment change
+    // behind a best-effort valuation-plan pause error (and `evaluate_plan_trigger_checked` still
+    // fails closed to `PausedNeedsReview` at evaluation time if the valuation file is unreadable).
     if req.understanding != UnderstandingLevel::Understood
         || req.willing_to_own != OwnershipWillingness::Yes
     {
-        let _ = crate::valuation_plan::pause_valuation_plan_for_review(
+        if let Err(err) = crate::valuation_plan::pause_valuation_plan_for_review(
             paths,
             &ticker,
             &format!(
                 "Owner understanding changed to {}/{} (v{})",
                 req.understanding, req.willing_to_own, updated.current_version
             ),
-        )?;
-    } else if let Some(plan_hist) = crate::valuation_plan::load_valuation_history(paths, &ticker)?
-        && let Some(latest_plan) = plan_hist.versions.last()
-        && let Some(linked_ver) = latest_plan.waiting_plan.linked_judgment_version
-        && linked_ver != updated.current_version
-    {
-        let _ = crate::valuation_plan::pause_valuation_plan_for_review(
-            paths,
-            &ticker,
-            &format!(
-                "Linked understanding v{} was superseded by v{}",
-                linked_ver, updated.current_version
-            ),
-        )?;
+        ) {
+            tracing::warn!(
+                ticker = %ticker,
+                version = updated.current_version,
+                error = %err,
+                "judgment committed but best-effort valuation plan pause failed"
+            );
+        }
+    } else {
+        match crate::valuation_plan::load_valuation_history(paths, &ticker) {
+            Ok(Some(plan_hist)) => {
+                if let Some(latest_plan) = plan_hist.versions.last()
+                    && let Some(linked_ver) = latest_plan.waiting_plan.linked_judgment_version
+                    && linked_ver != updated.current_version
+                    && let Err(err) = crate::valuation_plan::pause_valuation_plan_for_review(
+                        paths,
+                        &ticker,
+                        &format!(
+                            "Linked understanding v{} was superseded by v{}",
+                            linked_ver, updated.current_version
+                        ),
+                    )
+                {
+                    tracing::warn!(
+                        ticker = %ticker,
+                        version = updated.current_version,
+                        error = %err,
+                        "judgment committed but best-effort valuation plan pause failed"
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    ticker = %ticker,
+                    version = updated.current_version,
+                    error = %err,
+                    "judgment committed but valuation history could not be inspected for pause"
+                );
+            }
+        }
     }
 
     Ok(updated)
@@ -638,14 +668,22 @@ pub fn revoke_understanding(
     })?;
 
     // Pause any active valuation plan for this ticker now that owner understanding was revoked.
-    let _ = crate::valuation_plan::pause_valuation_plan_for_review(
+    // Never fail an already-committed revocation if the valuation file is corrupt/unwritable.
+    if let Err(err) = crate::valuation_plan::pause_valuation_plan_for_review(
         paths,
         &ticker,
         &format!(
             "Owner understanding revoked (v{}): {}",
             updated.current_version, reason_trimmed
         ),
-    )?;
+    ) {
+        tracing::warn!(
+            ticker = %ticker,
+            version = updated.current_version,
+            error = %err,
+            "understanding revocation committed but best-effort valuation plan pause failed"
+        );
+    }
 
     Ok(updated)
 }

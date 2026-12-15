@@ -1306,4 +1306,50 @@ mod tests {
         let _ = fs::remove_dir_all(&paths.repo_root);
         Ok(())
     }
+
+    #[test]
+    fn revoke_understanding_returns_committed_result_even_if_valuation_file_is_corrupt()
+    -> Result<()> {
+        use crate::understanding::{
+            self, ConfirmUnderstandingRequest, JudgmentOrigin, JudgmentStatus,
+            OwnershipWillingness, SixQuestionNotes, UnderstandingLevel,
+        };
+        let paths = temp_ws("corrupt_val_revoke");
+        let _ = understanding::confirm_understanding(
+            &paths,
+            &ConfirmUnderstandingRequest {
+                ticker: "QHMS".to_owned(),
+                expected_version: 0,
+                origin: JudgmentOrigin::HumanDirect,
+                understanding: UnderstandingLevel::Understood,
+                willing_to_own: OwnershipWillingness::Yes,
+                notes: SixQuestionNotes::default(),
+                change_summary: "initial".to_owned(),
+                evidence_snapshot_id: None,
+            },
+        )?;
+        let val_path = valuation_plan_path(&paths, "QHMS")?;
+        if let Some(parent) = val_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&val_path, "{corrupt json")?;
+
+        // Revocation must still succeed and return the committed v2 Revoked record rather than
+        // concealing the committed write behind the corrupt valuation file error.
+        let revoked = understanding::revoke_understanding(
+            &paths,
+            "QHMS",
+            1,
+            JudgmentOrigin::HumanDirect,
+            "Thesis broken",
+        )?;
+        assert_eq!(revoked.current_version, 2);
+        assert_eq!(
+            revoked.history.last().map(|v| v.status),
+            Some(JudgmentStatus::Revoked)
+        );
+
+        let _ = fs::remove_dir_all(&paths.repo_root);
+        Ok(())
+    }
 }

@@ -40,6 +40,7 @@ struct ValuationEditorState {
     waiting_reason: Signal<String>,
     preserved_expires_at_ms: Signal<Option<u64>>,
     preserved_needs_review: Signal<bool>,
+    clear_pause_confirmed: Signal<bool>,
     preserved_cons_capex_note: Signal<Option<String>>,
     preserved_base_capex_note: Signal<Option<String>>,
     preserved_extra_scenarios: Signal<Vec<ValuationScenarioInput>>,
@@ -64,6 +65,7 @@ impl ValuationEditorState {
             waiting_reason: signal(String::new()),
             preserved_expires_at_ms: signal(None),
             preserved_needs_review: signal(false),
+            clear_pause_confirmed: signal(false),
             preserved_cons_capex_note: signal(None),
             preserved_base_capex_note: signal(None),
             preserved_extra_scenarios: signal_with(Vec::new(), SignalEquals::Never),
@@ -95,6 +97,7 @@ impl ValuationEditorState {
         self.waiting_reason.set(String::new());
         self.preserved_expires_at_ms.set(None);
         self.preserved_needs_review.set(false);
+        self.clear_pause_confirmed.set(false);
         self.preserved_cons_capex_note.set(None);
         self.preserved_base_capex_note.set(None);
         self.preserved_extra_scenarios.set(Vec::new());
@@ -125,6 +128,7 @@ impl ValuationEditorState {
             self.waiting_reason.set(String::new());
             self.preserved_expires_at_ms.set(None);
             self.preserved_needs_review.set(false);
+            self.clear_pause_confirmed.set(false);
             self.preserved_cons_capex_note.set(None);
             self.preserved_base_capex_note.set(None);
             self.preserved_extra_scenarios.set(Vec::new());
@@ -217,6 +221,7 @@ impl ValuationEditorState {
             .set(latest.waiting_plan.expires_at_ms);
         self.preserved_needs_review
             .set(latest.waiting_plan.needs_review);
+        self.clear_pause_confirmed.set(false);
     }
 
     fn verify_bound_ticker(self, active_ticker: &str) -> Result<String, String> {
@@ -290,7 +295,8 @@ impl ValuationEditorState {
                 expires_at_ms: self.preserved_expires_at_ms.get_untracked(),
                 linked_judgment_version,
                 evidence_snapshot_id: None,
-                needs_review: self.preserved_needs_review.get_untracked(),
+                needs_review: self.preserved_needs_review.get_untracked()
+                    && !self.clear_pause_confirmed.get_untracked(),
             },
             formula_description: None,
         })
@@ -894,6 +900,55 @@ fn render_valuation_editor(store: AppStore, editor: ValuationEditorState) -> Vie
                     .on_change(move |val: &str| editor.waiting_reason.set(val.to_owned())),
                 ),
         )
+        // Explicit owner re-confirmation control when the loaded plan is currently paused (`needs_review`).
+        .child(dynamic(move || {
+            if !editor.preserved_needs_review.get() {
+                return view().into_element();
+            }
+            let l = store.lang.get();
+            let clearing = editor.clear_pause_confirmed.get();
+            view()
+                .p(px(10.0))
+                .rounded_md()
+                .bg(rgba(if clearing { EMERALD_BG } else { CORAL_BG }))
+                .border_1()
+                .border_color(rgba(if clearing { EMERALD_BORDER } else { CORAL_BORDER }))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(if clearing {
+                        l.t(
+                            "保存新版本时将解除「待复查暂停」并重新生效。",
+                            "Saving this version will clear the review pause and re-activate the plan.",
+                        )
+                    } else {
+                        l.t(
+                            "当前计划因理解或经营变化处于暂停状态；普通编辑默认保持暂停，需本人显式复查解除。",
+                            "Plan is paused for review. Ordinary edits keep it paused until you explicitly confirm re-activation.",
+                        )
+                    })
+                    .font_family(FONT_UI)
+                    .text_size(px(TEXT_XS))
+                    .text_color(rgb(if clearing { EMERALD_FG } else { CORAL_FG })),
+                )
+                .child(action_button(
+                    if clearing {
+                        l.t("恢复保持暂停", "Keep Paused")
+                    } else {
+                        l.t("已复查假设·保存时解除暂停", "Reviewed · Clear Pause on Save")
+                    },
+                    !clearing,
+                    move || {
+                        editor
+                            .clear_pause_confirmed
+                            .set(!editor.clear_pause_confirmed.get_untracked());
+                    },
+                ))
+                .into_element()
+        }))
         // Inline validation / version-conflict error banner
         .child(dynamic(move || {
             if let Some(err) = editor.form_error.get() {
@@ -1235,6 +1290,20 @@ mod tests {
                 v2.scenarios[1].input.maintenance_capex_note.as_deref(),
                 Some("Recession CapEx floor")
             );
+
+            // Explicit owner re-confirmation clears `needs_review` on v3!
+            let hist_v2 = valuation_plan::load_valuation_history(&paths_clone, "MSFT")
+                .expect("load v2")
+                .expect("hist v2 exists");
+            editor.seed_from_history("MSFT", Some(&hist_v2));
+            assert!(!editor.clear_pause_confirmed.get_untracked());
+            editor.clear_pause_confirmed.set(true);
+            let v3_req = editor
+                .build_save_request("MSFT", None)
+                .expect("build v3 req");
+            let v3 = valuation_plan::save_valuation_plan(&paths_clone, &v3_req).expect("save v3");
+            assert_eq!(v3.version, 3);
+            assert!(!v3.waiting_plan.needs_review);
         });
 
         let _ = std::fs::remove_dir_all(&root);
