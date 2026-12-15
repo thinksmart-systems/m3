@@ -2,7 +2,7 @@
 //! `workbench/research_store/usage_ledger.json`.
 //!
 //! Enforces P0 accounting invariants:
-//! - Every LLM-bearing task (`DeepResearch`, `SignalTriage`, `BriefingSummary`) is keyed by a
+//! - Every LLM-bearing task (`DeepResearch`, `SignalTriage`, `BriefingSummary`, `Companion`) is keyed by a
 //!   stable `request_id` (`run_id` / `signal_id` / briefing request ID) so restarts, retries,
 //!   and duplicate settlements never create duplicate ledger rows or double-count tokens/USD.
 //! - Lifecycle phases (`reserved` -> `running` -> `completed` / `failed` / `blocked_budget`)
@@ -35,6 +35,7 @@ pub enum UsageTaskKind {
     DeepResearch,
     SignalTriage,
     BriefingSummary,
+    Companion,
 }
 
 /// Lifecycle phase of a durable usage ledger entry.
@@ -170,10 +171,14 @@ fn is_zero_llm_model(model: &str) -> bool {
 
 fn load_ledger_map(paths: &WorkspacePaths) -> Result<BTreeMap<String, UsageLedgerEntry>> {
     let path = usage_ledger_path(paths);
-    if !path.exists() {
+    if !path.try_exists()? {
         return Ok(BTreeMap::new());
     }
     let file: UsageLedgerFile = store::read_json(&path)?;
+    anyhow::ensure!(
+        file.schema_version == USAGE_LEDGER_SCHEMA_VERSION,
+        "unsupported usage ledger schema"
+    );
     Ok(file.entries)
 }
 
@@ -608,6 +613,127 @@ pub fn record_briefing_summary_usage(
     })
 }
 
+/// Check and reserve under the same cross-process lock. An interrupted or
+/// unmetered call blocks further submissions until reconciled.
+pub(crate) fn reserve_companion(
+    paths: &WorkspacePaths,
+    id: &str,
+    ticker: &str,
+    model: &str,
+    input_bound: u64,
+    output_bound: u64,
+) -> Result<Option<crate::budget::BudgetConfig>> {
+    use crate::budget;
+    with_store_write_lock(paths, || {
+        let now = store::now_ms();
+        let mut map = load_ledger_map(paths)?;
+        anyhow::ensure!(
+            !map.contains_key(id)
+                && map
+                    .values()
+                    .all(|e| e.usage_status == UsageStatus::Settled && !e.lifecycle.is_active()),
+            "unsettled AI usage"
+        );
+        let raw = std::fs::read(budget::budget_path(paths))?;
+        let limits: serde_json::Value = serde_json::from_slice(&raw)?;
+        anyhow::ensure!(
+            [
+                "monthly_budget_usd",
+                "per_run_budget_usd",
+                "monthly_token_limit",
+                "per_run_token_limit"
+            ]
+            .iter()
+            .all(|key| limits.get(key).is_some()),
+            "missing explicit budget limits"
+        );
+        let cfg: budget::BudgetConfig = serde_json::from_slice(&raw)?;
+        anyhow::ensure!(
+            cfg.schema_version == budget::BUDGET_SCHEMA_VERSION
+                && cfg.input_usd_per_1m_tokens > Decimal::ZERO
+                && cfg.output_usd_per_1m_tokens > Decimal::ZERO,
+            "unknown budget rates"
+        );
+        if cfg.monthly_budget_usd <= Decimal::ZERO {
+            return Ok(None);
+        }
+        let usage = summarize_entries(&map, now);
+        let gate = budget::evaluate_budget_gate(
+            &cfg,
+            usage
+                .total_input_tokens
+                .saturating_add(usage.total_output_tokens),
+            usage.total_cost_usd,
+            0,
+            false,
+        );
+        let tokens = input_bound.saturating_add(output_bound);
+        let cost = budget::estimate_cost_usd(&cfg, input_bound, output_bound);
+        if !gate.allowed
+            || tokens > cfg.per_run_token_limit.min(gate.remaining_monthly_tokens)
+            || cost > cfg.per_run_budget_usd.min(gate.remaining_monthly_usd)
+        {
+            return Ok(None);
+        }
+        map.insert(
+            id.to_owned(),
+            UsageLedgerEntry {
+                request_id: id.to_owned(),
+                kind: UsageTaskKind::Companion,
+                subject: ticker.to_owned(),
+                model: model.to_owned(),
+                lifecycle: UsageLifecycleState::Reserved,
+                usage_status: UsageStatus::Reserved,
+                reserved_at_ms: now,
+                started_at_ms: None,
+                settled_at_ms: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                cost_usd: Decimal::ZERO,
+                reclaimed_after_crash: false,
+                note: None,
+            },
+        );
+        save_ledger_map(paths, &map)?;
+        Ok(Some(cfg))
+    })
+}
+
+pub(crate) fn settle_companion(
+    paths: &WorkspacePaths,
+    id: &str,
+    cfg: &crate::budget::BudgetConfig,
+    dispatched: bool,
+    completed: bool,
+    usage: Option<(u64, u64)>,
+) -> Result<()> {
+    with_store_write_lock(paths, || {
+        let mut map = load_ledger_map(paths)?;
+        let Some(row) = map.get_mut(id) else {
+            anyhow::bail!("missing companion reservation")
+        };
+        anyhow::ensure!(
+            row.kind == UsageTaskKind::Companion && row.usage_status == UsageStatus::Reserved,
+            "invalid companion reservation"
+        );
+        row.started_at_ms = dispatched.then_some(row.reserved_at_ms);
+        row.settled_at_ms = Some(store::now_ms());
+        row.lifecycle = if completed {
+            UsageLifecycleState::Completed
+        } else {
+            UsageLifecycleState::Failed
+        };
+        (row.input_tokens, row.output_tokens) = usage.unwrap_or_default();
+        row.cost_usd = crate::budget::estimate_cost_usd(cfg, row.input_tokens, row.output_tokens);
+        row.usage_status = if dispatched && (row.input_tokens == 0 || row.output_tokens == 0) {
+            UsageStatus::UnknownPendingReconciliation
+        } else {
+            UsageStatus::Settled
+        };
+        save_ledger_map(paths, &map)
+    })
+}
+
 /// Returns all durable [`UsageLedgerEntry`] rows sorted newest-first.
 pub fn list_usage_entries(paths: &WorkspacePaths) -> Result<Vec<UsageLedgerEntry>> {
     let mut rows: Vec<UsageLedgerEntry> = load_ledger_map(paths)?.into_values().collect();
@@ -640,6 +766,13 @@ pub fn summarize_monthly_ledger(
     paths: &WorkspacePaths,
     as_of_ms: u64,
 ) -> Result<UsageLedgerSummary> {
+    Ok(summarize_entries(&load_ledger_map(paths)?, as_of_ms))
+}
+
+fn summarize_entries(
+    entries: &BTreeMap<String, UsageLedgerEntry>,
+    as_of_ms: u64,
+) -> UsageLedgerSummary {
     let (month_utc, start_ms, end_ms) = utc_month_bounds_ms(as_of_ms);
     let mut summary = UsageLedgerSummary {
         month_utc,
@@ -654,7 +787,7 @@ pub fn summarize_monthly_ledger(
         total_cost_usd: Decimal::ZERO,
     };
 
-    for entry in load_ledger_map(paths)?.values() {
+    for entry in entries.values() {
         let ts = entry.settled_at_ms.unwrap_or(entry.reserved_at_ms);
         if ts < start_ms || ts >= end_ms {
             continue;
@@ -681,10 +814,12 @@ pub fn summarize_monthly_ledger(
         summary.total_output_tokens = summary
             .total_output_tokens
             .saturating_add(entry.output_tokens);
-        summary.total_cost_usd += entry.cost_usd.max(Decimal::ZERO);
+        summary.total_cost_usd = summary
+            .total_cost_usd
+            .saturating_add(entry.cost_usd.max(Decimal::ZERO));
     }
     summary.total_cost_usd = normalize_usd(summary.total_cost_usd);
-    Ok(summary)
+    summary
 }
 
 fn utc_month_bounds_ms(as_of_ms: u64) -> (String, u64, u64) {

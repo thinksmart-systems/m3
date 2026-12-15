@@ -1,4 +1,7 @@
 //! Single-company companion. No workspace, file tools, credentials or chat replay at the model boundary.
+mod host;
+pub use host::{HostFinding, HostRequest, HostRun, ResearchRound, run_host_companion};
+
 use crate::{
     Ticker, WorkspacePaths, evidence_snapshot, latent::sha256_hex, store,
     understanding::UnderstandingVersion,
@@ -18,6 +21,7 @@ pub enum QuotaState {
     KnownAvailable,
     Exhausted,
     #[default]
+    #[serde(alias = "unknown_pending_reconciliation")]
     Unknown,
 }
 
@@ -38,6 +42,8 @@ pub struct ApprovedExcerpt {
     pub ticker: Ticker,
     #[serde(default)]
     pub period: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filing_date: Option<String>,
     pub source_ref: String,
     pub text: String,
     pub sha256: String,
@@ -234,6 +240,8 @@ pub enum CompanionRunStatus {
     BlockedQuotaUnknown,
     BlockedQuotaExhausted,
     BlockedConnectionRetired,
+    HostUnavailable,
+    JudgmentVersionUnavailable,
 }
 
 use CompanionRunStatus::*;
@@ -384,24 +392,34 @@ fn check_snapshot(
     Ok(())
 }
 
+impl ConnectionPolicy {
+    fn checked_profile(&self) -> Result<&str, CompanionRunStatus> {
+        match self.quota_state {
+            QuotaState::Unknown => return Err(BlockedQuotaUnknown),
+            QuotaState::Exhausted => return Err(BlockedQuotaExhausted),
+            QuotaState::KnownAvailable => {}
+        }
+        let profile = self.selected_profile.as_str();
+        if self.allow_paid_fallback
+            || profile.trim() != profile
+            || profile == "."
+            || crate::alan_connection::sanitize_profile_id(profile).is_err()
+        {
+            return Err(NeedsVerification);
+        }
+        Ok(profile)
+    }
+}
+
 pub fn run_companion(
     paths: &WorkspacePaths,
     scope: &ApprovedCompanionScope,
     backend: &mut dyn CompanionModelBackend,
 ) -> Result<CompanionRun> {
-    let policy = &scope.connection_policy;
-    let profile = &policy.selected_profile;
-    match policy.quota_state {
-        QuotaState::Unknown => return Ok(CompanionRun::stopped(BlockedQuotaUnknown)),
-        QuotaState::Exhausted => return Ok(CompanionRun::stopped(BlockedQuotaExhausted)),
-        QuotaState::KnownAvailable => {}
-    }
-    if policy.allow_paid_fallback
-        || profile.trim() != profile
-        || crate::alan_connection::sanitize_profile_id(profile).is_err()
-    {
-        return Ok(CompanionRun::stopped(NeedsVerification));
-    }
+    let profile = match scope.connection_policy.checked_profile() {
+        Ok(profile) => profile,
+        Err(status) => return Ok(CompanionRun::stopped(status)),
+    };
     if backend.connection_state(profile) == ConnectionState::RetiredConnection {
         return Ok(CompanionRun::stopped(BlockedConnectionRetired));
     }
@@ -424,6 +442,8 @@ pub fn run_companion(
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PersistedFinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostFinding>,
     pub evidence_snapshot_id: Option<String>,
     pub output: CompanionOutput<CheckedCitation>,
 }
@@ -545,7 +565,16 @@ pub fn verify_and_save_companion(
     scope: &ApprovedCompanionScope,
     raw: impl AsRef<[u8]>,
 ) -> Result<CompanionRun> {
-    let Ok(raw) = std::str::from_utf8(raw.as_ref()) else {
+    save_finding(paths, scope, raw.as_ref(), None)
+}
+
+fn save_finding(
+    paths: &WorkspacePaths,
+    scope: &ApprovedCompanionScope,
+    raw: &[u8],
+    host: Option<HostFinding>,
+) -> Result<CompanionRun> {
+    let Ok(raw) = std::str::from_utf8(raw) else {
         return Ok(CompanionRun::stopped(NeedsVerification));
     };
     let run = verify_companion_output(scope, raw);
@@ -557,6 +586,7 @@ pub fn verify_and_save_companion(
         }
         update(paths, &scope.ticker, |record| {
             record.persisted_findings.push(PersistedFinding {
+                host,
                 evidence_snapshot_id: scope.evidence_snapshot_id.clone(),
                 output: output.clone(),
             });
@@ -575,11 +605,11 @@ mod tests {
     use crate::understanding::*;
     use serde_json::json;
 
-    const RAW: &str = r#"{"supporting_points":["Renewals"],"counterevidence":["New clubs"],
+    pub(super) const RAW: &str = r#"{"supporting_points":["Renewals"],"counterevidence":["New clubs"],
         "unknowns":["Mature cohort"],"next_question":"Does the old cohort renew?",
         "citations":[{"ticker":"QHMS","excerpt_id":"s1","period":"FY2025","quote":"fees rose"}]}"#;
 
-    fn fixture(
+    pub(super) fn fixture(
         label: &str,
     ) -> Result<(WorkspacePaths, ApprovedCompanionScope, MockCompanionBackend)> {
         let root = store::atomic_temp_path(&std::env::temp_dir().join(label));
