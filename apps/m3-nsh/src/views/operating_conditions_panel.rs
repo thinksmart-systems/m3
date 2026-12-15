@@ -49,7 +49,7 @@ pub(super) fn with_conditions(app: AppStore, body: View) -> View {
             }
             col.child(actions.child(action_button(l.t("放弃编辑", "Discard"), false, move || editor.close())))
         }));
-    column().child(view().px(px(20.0)).child(panel)).child(body)
+    column().child(body).child(view().px(px(20.0)).child(panel))
 }
 
 fn column() -> View {
