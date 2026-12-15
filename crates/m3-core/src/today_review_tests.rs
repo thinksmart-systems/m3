@@ -915,3 +915,158 @@ fn audit_04_price_reentry_draft_isolation_and_independent_alert_price() -> Resul
     let _ = fs::remove_dir_all(&paths.repo_root);
     Ok(())
 }
+
+#[test]
+fn audit_04_revocation_advances_jv_and_legacy_ep1_resolution_migrates() -> Result<()> {
+    let now = 2_000_000_000_000u64;
+
+    // 1. Revoking understanding advances committed judgment version (must NOT fall back to jv0
+    //    and silently match a pre-confirmation jv0:pv0 filing resolution).
+    let rev_paths = temp_ws("audit-04-revoke-jv");
+    let filing = vec![ReviewFilingSignal {
+        ticker: "ACME".to_owned(),
+        source_id: "10-K-2026".to_owned(),
+        source_revision: "rev1".to_owned(),
+        headline: "Margin pressure in core segment".to_owned(),
+        new_evidence: "Gross margin fell 200bps".to_owned(),
+        prior_assumption: Some("Stable margins".to_owned()),
+        undermines_assumption: true,
+        missing_fields: Vec::new(),
+        global_rank: Some(1),
+        published_at_ms: now,
+    }];
+    let q0 = build_today_review_queue(
+        &rev_paths,
+        &TodayReviewInput {
+            now_ms: now,
+            scoped_tickers: vec!["ACME".to_owned()],
+            corpus_filings: filing.clone(),
+            ..TodayReviewInput::default()
+        },
+    )?;
+    let f0 = q0
+        .pending_items
+        .iter()
+        .find(|i| i.category == ReviewCategory::OperatingChange)
+        .context("expected pre-confirmation filing at jv0")?;
+    assert_eq!(f0.judgment_version, 0);
+    let _ = resolve_today_review_item_in_queue(
+        &rev_paths,
+        &q0,
+        &f0.item_key,
+        "ACME",
+        ReviewResolution::Maintain,
+        "acknowledged pre-confirmation",
+    )?;
+    let _ = understanding::confirm_understanding(
+        &rev_paths,
+        &understanding::ConfirmUnderstandingRequest {
+            ticker: "ACME".to_owned(),
+            expected_version: 0,
+            origin: understanding::JudgmentOrigin::HumanDirect,
+            understanding: understanding::UnderstandingLevel::Understood,
+            willing_to_own: understanding::OwnershipWillingness::Yes,
+            notes: understanding::SixQuestionNotes {
+                how_it_makes_money: "Widgets".to_owned(),
+                why_customers_stay: "Switching costs".to_owned(),
+                why_competitors_cant_replace: "Scale".to_owned(),
+                where_cash_goes: "Buybacks".to_owned(),
+                management_trust: "Aligned".to_owned(),
+                falsification_facts: vec!["Gross margin < 30%".to_owned()],
+                ..understanding::SixQuestionNotes::default()
+            },
+            change_summary: "Initial confirm".to_owned(),
+            evidence_snapshot_id: None,
+        },
+    )?;
+    let revoked = understanding::revoke_understanding(
+        &rev_paths,
+        "ACME",
+        1,
+        understanding::JudgmentOrigin::HumanDirect,
+        "No longer confident in margin durability",
+    )?;
+    assert_eq!(revoked.current_version, 2);
+
+    let q_revoked = build_today_review_queue(
+        &rev_paths,
+        &TodayReviewInput {
+            now_ms: now + 1_000,
+            scoped_tickers: vec!["ACME".to_owned()],
+            corpus_filings: filing,
+            ..TodayReviewInput::default()
+        },
+    )?;
+    let f_revoked = q_revoked
+        .pending_items
+        .iter()
+        .find(|i| i.category == ReviewCategory::OperatingChange)
+        .context("expected filing to stay pending after revocation instead of matching jv0")?;
+    assert_eq!(f_revoked.judgment_version, 2);
+    assert_ne!(f_revoked.item_key, f0.item_key);
+    let _ = fs::remove_dir_all(&rev_paths.repo_root);
+
+    // 2. Pre-upgrade legacy `valuation_plan:price_reached` resolution stays resolved for ep1
+    //    while price remains below willing, but recovery (45) + re-entry (38) opens fresh ep2!
+    let mig_paths = temp_ws("audit-04-legacy-ep1");
+    seed_confirmed_qhms_and_plan(&mig_paths)?;
+    let legacy_key = "plan_due:QHMS:valuation_plan:price_reached:jv1:pv1";
+    let mut legacy_ledger = TodayReviewLedger::default();
+    let legacy_rec = ReviewResolutionRecord {
+        item_key: legacy_key.to_owned(),
+        ticker: "QHMS".to_owned(),
+        resolution: ReviewResolution::Maintain,
+        note: "resolved before upgrade".to_owned(),
+        resolved_at_ms: now,
+        observed_price: None,
+    };
+    legacy_ledger
+        .resolutions
+        .insert(legacy_key.to_owned(), legacy_rec.clone());
+    legacy_ledger.resolution_history.push(legacy_rec);
+    write_json_atomic(&today_reviews_path(&mig_paths), &legacy_ledger)?;
+
+    let run_mig = |price: i64, ts: u64| -> Result<TodayReviewQueue> {
+        let mut prices = BTreeMap::new();
+        prices.insert("QHMS".to_owned(), Decimal::from(price));
+        build_today_review_queue(
+            &mig_paths,
+            &TodayReviewInput {
+                now_ms: ts,
+                scoped_tickers: vec!["QHMS".to_owned()],
+                current_prices: prices,
+                ..TodayReviewInput::default()
+            },
+        )
+    };
+    let q_mig_39 = run_mig(39, now + 1_000)?;
+    assert!(
+        q_mig_39
+            .pending_items
+            .iter()
+            .all(|i| i.category != ReviewCategory::PlanDueOrPriceReached),
+        "legacy price_reached resolution must carry into ep1 without spurious re-trigger"
+    );
+    assert!(
+        q_mig_39
+            .resolved_items
+            .iter()
+            .any(|i| i.item_key == "plan_due:QHMS:willing_price:ep1:jv1:pv1")
+    );
+
+    let _ = run_mig(45, now + 2_000)?;
+    let q_mig_38 = run_mig(38, now + 3_000)?;
+    let fresh_ep2 = q_mig_38
+        .pending_items
+        .iter()
+        .find(|i| i.source_id == "willing_price")
+        .context("expected fresh pending ep2 after 45 -> 38 re-entry")?;
+    assert_eq!(fresh_ep2.source_revision, "ep2");
+    assert_eq!(
+        fresh_ep2.item_key,
+        "plan_due:QHMS:willing_price:ep2:jv1:pv1"
+    );
+
+    let _ = fs::remove_dir_all(&mig_paths.repo_root);
+    Ok(())
+}

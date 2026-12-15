@@ -102,17 +102,25 @@ pub(crate) fn episode_key(ticker: &str, plan_version: u64, kind: PriceTriggerKin
     )
 }
 
-/// Returns the version number of the latest **Confirmed** understanding judgment, or `0` if none.
+/// Returns the version number of the latest **committed** understanding judgment (`Confirmed` or
+/// `Revoked`) in `record.history`, or `0` if none has ever been committed.
 ///
 /// Unconfirmed drafts (`active_draft`) intentionally do NOT advance this version so editing a
-/// draft never spuriously re-triggers already-resolved price or operating-change review items.
+/// draft never spuriously re-triggers already-resolved price or operating-change review items,
+/// while revocations DO advance it so pre-confirmation `jv0` acknowledgments cannot suppress
+/// reviews after the owner withdraws understanding.
 pub(crate) fn confirmed_judgment_version(record: Option<&CompanyUnderstandingRecord>) -> u64 {
     record
         .and_then(|u| {
             u.history
                 .iter()
                 .rev()
-                .find(|v| v.status == JudgmentStatus::Confirmed)
+                .find(|v| {
+                    matches!(
+                        v.status,
+                        JudgmentStatus::Confirmed | JudgmentStatus::Revoked
+                    )
+                })
                 .map(|v| v.version)
         })
         .unwrap_or(0)
@@ -350,7 +358,34 @@ pub(crate) fn build_plan_trigger_item(
     };
 
     let item_key = build_item_key("plan_due", ticker, source_id, &rev_tag, jv, pv);
-    let resolution = ledger.resolutions.get(&item_key).cloned();
+    let legacy_ep1_key = if source_id == PriceTriggerKind::WillingPrice.as_source_id()
+        && matches!(rev_tag.as_str(), "ep1" | "ep1_paused")
+    {
+        let legacy_rev = if paused {
+            "price_reached_paused"
+        } else {
+            "price_reached"
+        };
+        Some(build_item_key(
+            "plan_due",
+            ticker,
+            "valuation_plan",
+            legacy_rev,
+            jv,
+            pv,
+        ))
+    } else {
+        None
+    };
+    let resolution = ledger
+        .resolutions
+        .get(&item_key)
+        .or_else(|| {
+            legacy_ep1_key
+                .as_deref()
+                .and_then(|k| ledger.resolutions.get(k))
+        })
+        .cloned();
     Some(TodayReviewItem {
         item_key,
         category: ReviewCategory::PlanDueOrPriceReached,

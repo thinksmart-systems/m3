@@ -1112,7 +1112,12 @@ pub fn build_today_review_queue(
     let mut pending_items = Vec::new();
     let mut resolved_items = Vec::new();
     for item in dedup_items.into_values() {
-        if item.resolution.is_some() && !ledger.pending_plan_pauses.contains_key(&item.item_key) {
+        let has_pending_pause = ledger.pending_plan_pauses.contains_key(&item.item_key)
+            || item
+                .resolution
+                .as_ref()
+                .is_some_and(|r| ledger.pending_plan_pauses.contains_key(&r.item_key));
+        if item.resolution.is_some() && !has_pending_pause {
             resolved_items.push(item);
         } else {
             pending_items.push(item);
