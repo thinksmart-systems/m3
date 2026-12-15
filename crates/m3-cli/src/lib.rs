@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 mod backup_cmd;
 mod companion_cmd;
+mod compare_cmd;
 mod discovery_cmd;
 mod evidence_cmd;
 mod help;
@@ -23,7 +24,10 @@ use m3_core::{
     lake::{LakeDb, UniverseFilter, UniverseSortBy, UniverseSummary},
     lake_l1::{SignalKind, SignalStatus, SimilarSearchFilter},
     lake_l2::{self, DEFAULT_STALE_RESEARCH_RUN_MS},
-    model::{Bucket, JournalAction, SyncStatusFile, parse_decimal_token},
+    model::{
+        Bucket, JournalAction, MungerReport, PriceSnapshot, StrikeZoneStatus, SyncStatusFile,
+        parse_decimal_token,
+    },
     proactive::{self, BriefingPeriod, TriageVerdict},
     research::{self, DeepResearchRequest},
     storage,
@@ -226,23 +230,19 @@ pub fn run(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value>
         "study" => study_cmd::cmd_study(paths, rest),
         "today" => today_cmd::cmd_today(paths, rest),
         "companion" => companion_cmd::cmd_companion(paths, rest),
+        "compare" => compare_cmd::cmd_compare(paths, rest),
         "start" => cmd_start(paths),
         _ => anyhow::bail!("unknown command `{sub}`; run 'm3 --help' to see available commands"),
     }
 }
-fn valid_report_price(
-    report: &m3_core::model::MungerReport,
-    now_ms: u64,
-) -> Option<&m3_core::model::PriceSnapshot> {
+
+fn valid_report_price(report: &MungerReport, now_ms: u64) -> Option<&PriceSnapshot> {
     report.price.as_ref().filter(|p| {
         p.symbol.eq_ignore_ascii_case(&report.ticker)
             && m3_core::market::validate_quote_session(p, now_ms).is_ok()
     })
 }
-fn derive_report_status(
-    report: &m3_core::model::MungerReport,
-    has_valid_price: bool,
-) -> m3_core::model::StrikeZoneStatus {
+fn derive_report_status(report: &MungerReport, has_valid_price: bool) -> StrikeZoneStatus {
     m3_core::calculator::derive_strike_status(
         report.bucket,
         !report.annual_rows.is_empty(),
