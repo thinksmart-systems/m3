@@ -56,12 +56,12 @@ impl WaitTriggerCondition {
                 let min_date = match min_filing_date {
                     Some(raw) if !raw.trim().is_empty() => {
                         let trimmed = raw.trim();
-                        let _ = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").map_err(|e| {
+                        let parsed = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").map_err(|e| {
                             anyhow::anyhow!(
                                 "invalid wait min_filing_date `{trimmed}` (expected YYYY-MM-DD): {e}"
                             )
                         })?;
-                        Some(trimmed.to_owned())
+                        Some(parsed.format("%Y-%m-%d").to_string())
                     }
                     _ => None,
                 };
@@ -78,7 +78,7 @@ impl WaitTriggerCondition {
             }
             Self::UntilDate { target_date, note } => {
                 let trimmed_date = target_date.trim();
-                let _ = NaiveDate::parse_from_str(trimmed_date, "%Y-%m-%d").map_err(|e| {
+                let parsed = NaiveDate::parse_from_str(trimmed_date, "%Y-%m-%d").map_err(|e| {
                     anyhow::anyhow!(
                         "invalid wait target_date `{trimmed_date}` (expected YYYY-MM-DD): {e}"
                     )
@@ -89,7 +89,7 @@ impl WaitTriggerCondition {
                     "wait until_date condition requires a non-empty note"
                 );
                 Ok(Self::UntilDate {
-                    target_date: trimmed_date.to_owned(),
+                    target_date: parsed.format("%Y-%m-%d").to_string(),
                     note: trimmed_note.to_owned(),
                 })
             }
