@@ -98,6 +98,13 @@ const VALUE_FLAGS: &[&str] = &[
     "--through",
     "--wait-filing",
     "--wait-until",
+    "--amount",
+    "--start",
+    "--end",
+    "--plan-a",
+    "--alt-b",
+    "--benchmark",
+    "--inputs",
 ];
 
 /// Returns true when the CLI flag at `flag_idx` consumes the immediately following token as a value.
@@ -151,6 +158,7 @@ COMMANDS:
 
   Research & Guardrails:
     study             Pre-register and replay point-in-time screener comparisons (P6)
+    compare           Compare four mutually exclusive uses of the same capital (P7)
     research          Run or inspect L2 Alan Deep Research sessions
     budget            Inspect monthly/per-run AI research budget & usage
     briefing          Show, run, or list calm daily/weekly Circle briefings
@@ -646,6 +654,20 @@ By default holdout outcomes and delistings are masked and holdout as-of dates
 are rejected. --open-holdout (alias --inspect-holdout) permanently records access.
 Only the first opening is independent_holdout. All other runs are exploratory,
 including repeats under a new ID for the same question, hypothesis and window.
+"
+        }
+        "compare" => {
+            "m3 compare — Compare four mutually exclusive uses of the same capital (P7)
+
+USAGE:
+  m3 compare capital --amount <USD> --start <YYYY-MM-DD> --end <YYYY-MM-DD>
+    --plan-a <TICKER> --alt-b <TICKER> [--benchmark SPY] --inputs <PATH>
+
+Compares Hold Cash, Original Plan A (confirmed understanding + bound valuation plan),
+Confirmed Company B (confirmed understanding), and a fixed broad-index ETF benchmark
+over the exact same capital, start/end dates, and cashflow schedule using Decimal math.
+Strictly read-only (never mutates cash, positions, journal, or watchlist); the benchmark
+is a reference yardstick only (allocation_eligible = false).
 "
         }
         "evidence" => {

@@ -180,6 +180,17 @@ m3 monitor auto-check QHMS
 - 每轮调用前要求 `known_available` 及工作区 `workbench/budget.json` 中明确的 `monthly_budget_usd`、`per_run_budget_usd`、`monthly_token_limit`、`per_run_token_limit`，核对月度和每次的 USD、Token 限制。在 `research_store/usage_ledger.json` 预留，按返回用量与配置费率结算。预检按请求字节数加 256 估计输入，输出上限 2,048 Token。未结算或待核对用量阻断后续调用。Alan 还须为该账户报告可用余额或配额窗口。上游额度未知、不可用或已耗尽时停止。
 - 断连返回 `host_unavailable`，超时返回 `timed_out`。可在 `data.manual_reading` 人工阅读已通过范围检查的片段。对照失败保留首读，重新执行会发起新的首读。流程成功不代表模型能力通过评测，`live_verified` 保持 `false`。
 
+#### `m3 compare capital` 四选一资金机会成本对照（P7）
+
+```bash
+m3 compare capital --amount 10000 --start 2025-01-01 --end 2026-01-01 \
+  --plan-a COST --alt-b BRK.B --benchmark SPY --inputs compare_inputs.json
+```
+
+- 以同一笔资金、同一起止日期与同一现金流计划，纯 `Decimal` 确定性对照四个互斥选项：`hold_cash`（持有现金）、`original_plan_a`（需本人有效确认理解且绑定估值等待计划）、`alternative_company_b`（需本人有效确认理解，未确认或已撤销公司直接拒绝）、`broad_index_benchmark`（固定宽基 ETF 参照，始终标记 `allocation_eligible: false`，不授予配置资格）。
+- 费用（`fees_paid_usd`）、分红（`dividends_received_usd`）、现金收益（`cash_yield_earned_usd`）与数据缺口分项列示；任一选项缺起止价、缺分红或报价过期时返回 `status: "incomplete"` 与 `data_gaps`，绝不用成本价冒充市值。
+- 全程只读（`read_only_verified: true`、`mutually_exclusive: true`、`combined_return_prohibited: true`），不修改现金、持仓、决策账本或观察清单，也绝不叠加合并两个选项的收益。
+
 #### `m3 companion eval --mock` 独立首读评测
 
 无需工作区。命令逐份重放虚构的青禾会员店披露，检查能否区分会员费增长与老会员留存。每次只提供中性问题、截止日和单份同期材料（含可用的模拟计算引用）。不提供本人立场、草稿、其他回答、后续披露或评分依据。不会写入陪读记录或本人判断。

@@ -18,6 +18,7 @@ pub(crate) mod atomic_io;
 pub mod backup;
 pub mod budget;
 pub mod calculator;
+pub mod capital_compare;
 pub mod discovery;
 pub mod discovery_excerpts;
 pub mod domain_types;
