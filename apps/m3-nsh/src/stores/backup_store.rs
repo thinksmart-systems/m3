@@ -262,16 +262,25 @@ fn collect_rejections(paths: &WorkspacePaths) -> Result<Vec<RejectionFingerprint
             else {
                 continue;
             };
-            for ver in record.history {
+            for (bucket_tag, ver) in record
+                .history
+                .iter()
+                .map(|v| ("history", v))
+                .chain(record.draft_history.iter().map(|v| ("draft_history", v)))
+                .chain(record.active_draft.iter().map(|v| ("active_draft", v)))
+            {
                 if ver.willing_to_own == OwnershipWillingness::No
                     || ver.understanding == UnderstandingLevel::NotYet
                 {
                     out.push(RejectionFingerprint {
                         source: "understanding_rejection",
-                        key: format!("{}@v{}", record.ticker, ver.version),
+                        key: format!("{}@{bucket_tag}:v{}", record.ticker, ver.version),
                         reason: format!(
-                            "{}/{}/{}",
-                            ver.status, ver.understanding, ver.willing_to_own
+                            "{}/{}/{}/{}",
+                            ver.status,
+                            ver.understanding,
+                            ver.willing_to_own,
+                            ver.notes.rejection_reason.as_deref().unwrap_or_default()
                         ),
                     });
                 }
