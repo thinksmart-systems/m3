@@ -463,7 +463,68 @@ pub(crate) fn build_plan_trigger_item(
     })
 }
 
-/// Loads persisted `PremiseChallenged` verdicts from `operating_monitor` for all scoped tickers
+/// Collision-free encoding of `condition_id` into a canonical `item_key` `source_id` segment
+/// (escapes `%` and `:` bijectively so e.g. `renewal:drop` and `renewal_drop` never collide).
+fn encode_condition_source_id(condition_id: &str) -> String {
+    let mut out = String::with_capacity(condition_id.len());
+    for ch in condition_id.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            ':' => out.push_str("%3A"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn challenged_verdict_to_signal(
+    ticker: &str,
+    condition_id: &str,
+    checked_at_ms: u64,
+    verdict: &OperatingConditionVerdict,
+) -> Option<ReviewFilingSignal> {
+    let OperatingConditionVerdict::PremiseChallenged {
+        prior_assumption,
+        observed_value,
+        threshold,
+        evidence_ref,
+        source_sha256,
+    } = verdict
+    else {
+        return None;
+    };
+    let source_id = encode_condition_source_id(condition_id);
+    let sha_prefix: String = source_sha256.chars().take(16).collect();
+    let source_revision = format!("sha256_{sha_prefix}");
+    let evidence = match threshold {
+        Some(t) => format!(
+            "observed={} vs threshold={} ({evidence_ref}; sha256={sha_prefix})",
+            observed_value.normalize(),
+            t.normalize()
+        ),
+        None => format!(
+            "observed={} ({evidence_ref}; sha256={sha_prefix})",
+            observed_value.normalize()
+        ),
+    };
+    Some(ReviewFilingSignal {
+        ticker: ticker.to_owned(),
+        source_id,
+        source_revision,
+        headline: format!(
+            "{ticker} operating premise challenged ({condition_id}): {prior_assumption}"
+        ),
+        new_evidence: evidence,
+        prior_assumption: Some(prior_assumption.clone()),
+        undermines_assumption: true,
+        missing_fields: Vec::new(),
+        global_rank: None,
+        published_at_ms: checked_at_ms,
+    })
+}
+
+/// Loads persisted `PremiseChallenged` verdicts (including append-only `challenged_history` so
+/// subsequent missing-data checks never erase unresolved challenges) for all scoped tickers
 /// and projects them into deterministic `OperatingChange` review signals.
 pub(crate) fn load_operating_monitor_signals(
     paths: &WorkspacePaths,
@@ -474,46 +535,25 @@ pub(crate) fn load_operating_monitor_signals(
         let Some(report) = operating_monitor::load_latest_operating_report(paths, ticker)? else {
             continue;
         };
-        for result in report.results {
-            let OperatingConditionVerdict::PremiseChallenged {
-                prior_assumption,
-                observed_value,
-                threshold,
-                evidence_ref,
-                source_sha256,
-            } = result.verdict
-            else {
-                continue;
-            };
-            let source_id = result.condition_id.replace(':', "_");
-            let sha_prefix: String = source_sha256.chars().take(16).collect();
-            let source_revision = format!("sha256_{sha_prefix}");
-            let evidence = match threshold {
-                Some(t) => format!(
-                    "observed={} vs threshold={} ({evidence_ref}; sha256={sha_prefix})",
-                    observed_value.normalize(),
-                    t.normalize()
-                ),
-                None => format!(
-                    "observed={} ({evidence_ref}; sha256={sha_prefix})",
-                    observed_value.normalize()
-                ),
-            };
-            signals.push(ReviewFilingSignal {
-                ticker: ticker.clone(),
-                source_id,
-                source_revision,
-                headline: format!(
-                    "{ticker} operating premise challenged ({}): {prior_assumption}",
-                    result.condition_id
-                ),
-                new_evidence: evidence,
-                prior_assumption: Some(prior_assumption),
-                undermines_assumption: true,
-                missing_fields: Vec::new(),
-                global_rank: None,
-                published_at_ms: report.checked_at_ms,
-            });
+        for record in &report.challenged_history {
+            if let Some(sig) = challenged_verdict_to_signal(
+                ticker,
+                &record.condition_id,
+                record.checked_at_ms,
+                &record.verdict,
+            ) {
+                signals.push(sig);
+            }
+        }
+        for result in &report.results {
+            if let Some(sig) = challenged_verdict_to_signal(
+                ticker,
+                &result.condition_id,
+                report.checked_at_ms,
+                &result.verdict,
+            ) {
+                signals.push(sig);
+            }
         }
     }
     Ok(signals)

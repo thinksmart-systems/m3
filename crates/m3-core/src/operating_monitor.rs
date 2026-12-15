@@ -166,6 +166,16 @@ pub struct OperatingConditionResult {
     pub verdict: OperatingConditionVerdict,
 }
 
+/// Append-only persisted record of a `PremiseChallenged` verdict so historical challenges
+/// are never erased by later checks (including empty or missing-data checks).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChallengedVerdictRecord {
+    pub condition_id: String,
+    pub checked_at_ms: u64,
+    pub verdict: OperatingConditionVerdict,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperatingMonitorReport {
@@ -174,6 +184,9 @@ pub struct OperatingMonitorReport {
     pub results: Vec<OperatingConditionResult>,
     /// Current paused version, including an existing pause on repeat checks.
     pub paused_plan_version: Option<u64>,
+    /// Append-only audit history of all `PremiseChallenged` verdicts ever recorded for this ticker.
+    #[serde(default)]
+    pub challenged_history: Vec<ChallengedVerdictRecord>,
 }
 
 fn guarded(path: &Path, directory: bool) -> Result<bool> {
@@ -228,7 +241,7 @@ pub fn load_latest_operating_report(
 
 fn persist_latest_operating_report(
     paths: &WorkspacePaths,
-    report: &OperatingMonitorReport,
+    report: &mut OperatingMonitorReport,
 ) -> Result<()> {
     let dir = directory(paths)?;
     fs::create_dir_all(&dir)?;
@@ -243,7 +256,48 @@ fn persist_latest_operating_report(
     let reports_dir = reports_directory(paths)?;
     fs::create_dir_all(&reports_dir)?;
     let path = reports_dir.join(format!("{}.json", report.ticker));
-    guarded(&path, false)?;
+    let mut history = if guarded(&path, false)? {
+        let prior: OperatingMonitorReport = store::read_json(&path)?;
+        ensure!(
+            prior.ticker == report.ticker,
+            "operating report ticker mismatch"
+        );
+        let mut carried = prior.challenged_history;
+        for res in prior.results {
+            if matches!(
+                res.verdict,
+                OperatingConditionVerdict::PremiseChallenged { .. }
+            ) && !carried
+                .iter()
+                .any(|h| h.condition_id == res.condition_id && h.verdict == res.verdict)
+            {
+                carried.push(ChallengedVerdictRecord {
+                    condition_id: res.condition_id,
+                    checked_at_ms: prior.checked_at_ms,
+                    verdict: res.verdict,
+                });
+            }
+        }
+        carried
+    } else {
+        Vec::new()
+    };
+    for res in &report.results {
+        if matches!(
+            res.verdict,
+            OperatingConditionVerdict::PremiseChallenged { .. }
+        ) && !history
+            .iter()
+            .any(|h| h.condition_id == res.condition_id && h.verdict == res.verdict)
+        {
+            history.push(ChallengedVerdictRecord {
+                condition_id: res.condition_id.clone(),
+                checked_at_ms: report.checked_at_ms,
+                verdict: res.verdict.clone(),
+            });
+        }
+    }
+    report.challenged_history = history;
     store::write_json_atomic(&path, report)?;
     Ok(())
 }
@@ -487,14 +541,15 @@ pub fn evaluate_operating_conditions_with_options(
     } else {
         None
     };
-    let report = OperatingMonitorReport {
+    let mut report = OperatingMonitorReport {
         ticker,
         checked_at_ms: now_ms,
         results,
         paused_plan_version,
+        challenged_history: Vec::new(),
     };
     if pause_plan_on_challenge {
-        persist_latest_operating_report(paths, &report)?;
+        persist_latest_operating_report(paths, &mut report)?;
     }
     Ok(report)
 }

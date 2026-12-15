@@ -651,3 +651,72 @@ fn qinghe_membership_store_full_p0_through_p4_acceptance_flow() -> Result<()> {
     let _ = fs::remove_dir_all(&paths.repo_root);
     Ok(())
 }
+
+#[test]
+fn operating_monitor_preserves_challenged_history_and_distinct_condition_ids() -> Result<()> {
+    let paths = temp_ws("op-monitor-history-and-ids");
+    let now = store::now_ms();
+    let sha = "e".repeat(64);
+    let metric = OperatingMetricKind::CapexToOcf;
+
+    // Register two distinct condition IDs whose naive `:` -> `_` sanitization would collide.
+    for (id, desc) in [
+        ("renewal:drop", "Colon condition: CapEx/OCF <= 0.50"),
+        ("renewal_drop", "Underscore condition: CapEx/OCF <= 0.50"),
+    ] {
+        let _ = define_operating_condition(
+            &paths,
+            OperatingCondition {
+                condition_id: id.to_owned(),
+                ticker: "QHMS".to_owned(),
+                linked_judgment_version: None,
+                description: desc.to_owned(),
+                metric: metric.clone(),
+                op: ComparisonOp::GreaterThan,
+                threshold: Some(Decimal::new(50, 2)),
+                disclosed_required: true,
+                created_at_ms: 0,
+            },
+        )?;
+    }
+
+    let _ = evaluate_operating_conditions(
+        &paths,
+        "QHMS",
+        &[MetricObservation {
+            ticker: "QHMS".to_owned(),
+            metric,
+            fiscal_period: "2026Q2".to_owned(),
+            disclosed_at_date: "2026-08-12".to_owned(),
+            value: Some(Decimal::new(72, 2)),
+            source_sha256: sha,
+            source_ref: "2026Q2 10-Q".to_owned(),
+        }],
+        now,
+    )?;
+
+    // Subsequent non-preview check with EMPTY observations returns NeedsManualVerification,
+    // but MUST NOT erase prior challenged verdicts from `challenged_history` or Today!
+    let empty_check = evaluate_operating_conditions(&paths, "QHMS", &[], now + 1_000)?;
+    assert!(empty_check.results.iter().all(|r| matches!(
+        r.verdict,
+        OperatingConditionVerdict::NeedsManualVerification { .. }
+    )));
+    assert_eq!(empty_check.challenged_history.len(), 2);
+
+    let queue = build_today_review_from_workspace(&paths, now + 2_000)?;
+    let op_items: Vec<_> = queue
+        .pending_items
+        .iter()
+        .filter(|i| i.category == ReviewCategory::OperatingChange && i.ticker == "QHMS")
+        .collect();
+    assert_eq!(
+        op_items.len(),
+        2,
+        "both `renewal:drop` and `renewal_drop` must remain independently reviewable after an empty check"
+    );
+    assert_ne!(op_items[0].item_key, op_items[1].item_key);
+
+    let _ = fs::remove_dir_all(&paths.repo_root);
+    Ok(())
+}
