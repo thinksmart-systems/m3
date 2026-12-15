@@ -35,6 +35,7 @@ pub mod lake_l2;
 pub mod latent;
 pub mod m3_fs;
 pub mod market;
+pub mod method_study;
 pub mod model;
 pub mod proactive;
 pub mod research;

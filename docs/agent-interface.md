@@ -129,6 +129,36 @@ m3 companion clear-chat ABC
 - `show` 读取记录，`clear-chat` 仅清空 `chat_history`。核验通过的来源、反例、未知、下一问和快照链接保留在 `persisted_findings`。本人判断始终独立存放。
 - 只有调用内核模型后端才检查额度。`quota_state` 默认 `unknown`，仅 `known_available` 可提交。额度耗尽、连接退役或要求付费回退均停止，`allow_paid_fallback` 默认 `false`。
 
+#### `m3 study` 方法检验（P6）
+
+```sh
+m3 study register --id roic-1 --question '五年均值会漏掉经营恶化吗？' \
+  --hypothesis '加上增量门槛能减少误判' --failure-criteria no_fewer_false_positives \
+  --baseline-rule '{"min_avg_5y_roic":"15"}' --variant-rule '{"min_avg_5y_roic":"15","min_incremental_roic":"8"}' \
+  --good-roic 12 --date-window 2023-01-01..2024-12-31 --holdout-window 2025-01-01..2025-12-31
+m3 study run roic-1 --input-file filings.json --as-of 2024-03-31
+m3 study list
+m3 study show roic-1
+```
+
+`filings.json` 是按披露版本提供的数组。下例用占位 ID 演示格式，请用 `m3 evidence list <TICKER>` 和 `m3 evidence show <SNAPSHOT_ID>` 核对并替换为本地快照 ID。省略 ID 可以试跑，但只能得到资料受限的结论。ROIC 用百分点，金额用每股报告货币，净债务比用倍数。
+
+```json
+[{"ticker":"EX","fiscal_period":"FY2023","disclosed_at_date":"2024-02-15","revision":1,
+  "evidence_snapshot_id":"<FY2023_SNAPSHOT_ID>",
+  "avg_5y_roic":"18","incremental_roic":"5","owner_earnings_per_share":"2","net_debt_to_ebit":"1.3",
+  "delisted_at_date":"2025-09-10","subsequent_operating_outcome":{"observed_at_date":"2025-02-15",
+    "roic":"7","evidence_snapshot_id":"<FY2024_SNAPSHOT_ID>"}}]
+```
+
+- 只验证回放选中的披露版本。样本及其后续 ROIC 分别引用有受保护 SEC Company Facts 原件的快照。快照的最新年报须匹配股票代码、`FYyyyy` 标签及披露日期（该年报各字段最晚的 `filed`）。后续快照必须属于同一 CIK、报告期更晚，且观测日期匹配后续披露日。`revision` 是同日排序号，具体版本由快照 ID 及原件摘要标识。
+- 内核校验快照、原件 SHA-256、XBRL 来源和日期，复算全部已填财务指标，按 Decimal 精确比较。五年平均 ROIC 与每股严格股东盈余取年报口径。增量 ROIC 用连续两年 NOPAT 差额除以正的投入资本增量再乘 100，净债务除以非零 EBIT 得到负债倍数。不要传入四舍五入后的展示值。
+- 缺少任一必要 ID 时，`scope_limitations` 指明样本及缺失的证据，结论为 `inconclusive_data_limited`，完整覆盖声明不能豁免。声明的快照无效、缺原件、日期或数值不符则拒绝追加。每次运行的 `observation_provenance` 按快照 ID 保存 CIK、报告期末、披露日、`source_sha256`、`xbrl_tags`（含组合标签表达式）、快照内容摘要 `calculation_record_sha256` 及计算器版本。`input_sha256` 仅标识导入文件。
+- 以 `TICKER/报告期` 为样本，取截止日（含）前最新披露，同日取最大修订号。筛选条件取交集，除示例外可用 `min_owner_earnings_per_share`、`max_net_debt_to_ebit`，均含边界。退市和后续经营结果只用于复查。所有样本均为 `eligible_for_personal_portfolio=false`，不写个人名单或模拟组合。
+- 后续 ROIC 达到 `--good-roic` 视为经营良好，观察日期必须晚于截止日。分别统计两组漏选和误判。`no_fewer_errors` 比较两项合计，`no_fewer_misses`、`no_fewer_false_positives` 分别只比漏选、误判。变体严格减少所选错误才为 `supported`，持平或增加为 `falsified`。不计算价格收益或交易成本。
+- 仅在已核实该研究所有输入覆盖历史成员和退市公司时，登记时分别加 `--complete-universe` 和 `--complete-delisted`。缺任一声明、提供 `--scope-limitation <TEXT>`、无可见样本、缺必要指标或后续结果，均标记 `scope_limited=true` 和 `inconclusive_data_limited`。
+- 日期窗口含两端，保留期位于研究期之后或作为末段。截止日、所选样本的后续结果或退市日期触及保留期起点，或显式传入 `--inspect-holdout`，均永久记录首次查看时间。同一研究用 `run --variant-rule '<JSON>'` 调参。受保护的 `workbench/method_studies/<ID>.json` 保留登记、每次有效输入、文件摘要、版本、规则和全部结论，`show` 展示完整历史。ID 限 1–96 个 ASCII 字母、数字、下划线或连字符。
+
 #### `m3 universe` 子命令契约
 
 - `m3 universe status`：返回 `UniverseSummary` JSON（未同步前返回全 `0` 默认值，不报错）。

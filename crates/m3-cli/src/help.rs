@@ -73,6 +73,18 @@ const VALUE_FLAGS: &[&str] = &[
     "--review-at",
     "--summary",
     "--snapshot-id",
+    "--id",
+    "--question",
+    "--hypothesis",
+    "--baseline-rule",
+    "--variant-rule",
+    "--failure-criteria",
+    "--good-roic",
+    "--date-window",
+    "--holdout-window",
+    "--scope-limitation",
+    "--input-file",
+    "--as-of",
 ];
 
 /// Returns true when the CLI flag at `flag_idx` consumes the immediately following token as a value.
@@ -124,6 +136,7 @@ COMMANDS:
     themes            Sync and list commercial archetype theme clusters
 
   Research & Guardrails:
+    study             Pre-register and replay point-in-time screener comparisons (P6)
     research          Run or inspect L2 Alan Deep Research sessions
     budget            Inspect monthly/per-run AI research budget & usage
     briefing          Show, run, or list calm daily/weekly Circle briefings
@@ -586,6 +599,27 @@ EXAMPLES:
   m3 backup verify ~/Desktop/m3-backup-2026-12-14
   m3 backup restore ~/Desktop/m3-backup-2026-12-14 --target /tmp/m3-restored-copy
   m3 backup restore ~/Desktop/m3-backup-2026-12-14 --target ~/Documents/m3-workbench --replace
+"
+        }
+        "study" => {
+            "m3 study — Compare screens using disclosed filings and subsequent operating ROIC
+
+USAGE:
+  m3 study list
+  m3 study show <STUDY_ID>
+  m3 study register --id <ID> --question <TEXT> --hypothesis <TEXT>
+    --baseline-rule <JSON> --variant-rule <JSON> --good-roic <PCT>
+    --failure-criteria <no_fewer_errors|no_fewer_misses|no_fewer_false_positives>
+    --date-window <START..END> --holdout-window <START..END>
+    [--complete-universe] [--complete-delisted] [--scope-limitation <TEXT>]
+  m3 study run <STUDY_ID> --input-file <JSON_PATH> --as-of <YYYY-MM-DD>
+    [--inspect-holdout] [--variant-rule <JSON>]
+
+Rules combine min_avg_5y_roic, min_incremental_roic, min_owner_earnings_per_share
+and max_net_debt_to_ebit. Input is a JSON array (see docs/agent-interface.md).
+Provide evidence_snapshot_id on each filing and subsequent operating outcome.
+Missing evidence limits conclusions. Invalid evidence rejects the run.
+Only attest complete coverage when verified. Holdout inspection is permanent.
 "
         }
         "evidence" => {

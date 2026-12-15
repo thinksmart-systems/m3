@@ -1,0 +1,56 @@
+{
+  "cik": 857005,
+  "entityName": "PTC Inc.",
+  "source_url": "https://data.sec.gov/api/xbrl/companyfacts/CIK0000857005.json",
+  "source_sha256": "a2ce7ebeaf349e3c93b00781b9fc3c58a2fcd983917dc1fa9fa7561e2491bd7b",
+  "facts": {"us-gaap": {
+    "RevenueFromContractWithCustomerExcludingAssessedTax": {"units": {"USD": [
+      {"start": "2023-10-01", "end": "2024-09-30", "val": 2298472000, "accn": "0001193125-25-291326", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-11-21", "frame": "CY2024"},
+      {"start": "2024-10-01", "end": "2025-09-30", "val": 2739226000, "accn": "0001193125-25-291326", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-11-21", "frame": "CY2025"}
+    ]}},
+    "GrossProfit": {"units": {"USD": [
+      {"start": "2023-10-01", "end": "2024-09-30", "val": 1853656000, "accn": "0001193125-25-291326", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-11-21", "frame": "CY2024"},
+      {"start": "2024-10-01", "end": "2025-09-30", "val": 2294243000, "accn": "0001193125-25-291326", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-11-21", "frame": "CY2025"}
+    ]}},
+    "OperatingIncomeLoss": {"units": {"USD": [
+      {"start": "2023-10-01", "end": "2024-09-30", "val": 588062000, "accn": "0001193125-25-291326", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-11-21", "frame": "CY2024"},
+      {"start": "2024-10-01", "end": "2025-09-30", "val": 982385000, "accn": "0001193125-25-291326", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-11-21", "frame": "CY2025"}
+    ]}},
+    "IncomeTaxExpenseBenefit": {"units": {"USD": [
+      {"start": "2023-10-01", "end": "2024-09-30", "val": 92629000, "accn": "0001193125-25-291326", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-11-21", "frame": "CY2024"},
+      {"start": "2024-10-01", "end": "2025-09-30", "val": 186180000, "accn": "0001193125-25-291326", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-11-21", "frame": "CY2025"}
+    ]}},
+    "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest": {"units": {"USD": [
+      {"start": "2023-10-01", "end": "2024-09-30", "val": 468962000, "accn": "0001193125-25-291326", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-11-21", "frame": "CY2024"},
+      {"start": "2024-10-01", "end": "2025-09-30", "val": 920177000, "accn": "0001193125-25-291326", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-11-21", "frame": "CY2025"}
+    ]}},
+    "NetCashProvidedByUsedInOperatingActivities": {"units": {"USD": [
+      {"start": "2023-10-01", "end": "2024-09-30", "val": 749984000, "accn": "0001193125-25-291326", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-11-21", "frame": "CY2024"},
+      {"start": "2024-10-01", "end": "2025-09-30", "val": 867696000, "accn": "0001193125-25-291326", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-11-21", "frame": "CY2025"}
+    ]}},
+    "PaymentsToAcquirePropertyPlantAndEquipment": {"units": {"USD": [
+      {"start": "2023-10-01", "end": "2024-09-30", "val": 14378000, "accn": "0001193125-25-291326", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-11-21", "frame": "CY2024"},
+      {"start": "2024-10-01", "end": "2025-09-30", "val": 11008000, "accn": "0001193125-25-291326", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-11-21", "frame": "CY2025"}
+    ]}},
+    "ShareBasedCompensation": {"units": {"USD": [
+      {"start": "2023-10-01", "end": "2024-09-30", "val": 223461000, "accn": "0001193125-25-291326", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-11-21", "frame": "CY2024"},
+      {"start": "2024-10-01", "end": "2025-09-30", "val": 216205000, "accn": "0001193125-25-291326", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-11-21", "frame": "CY2025"}
+    ]}},
+    "DebtLongtermAndShorttermCombinedAmount": {"units": {"USD": [
+      {"end": "2024-09-30", "val": 1748572000, "accn": "0001193125-25-291326", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-11-21", "frame": "CY2024Q3I"},
+      {"end": "2025-09-30", "val": 1197434000, "accn": "0001193125-25-291326", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-11-21"}
+    ]}},
+    "CashAndCashEquivalentsAtCarryingValue": {"units": {"USD": [
+      {"end": "2024-09-30", "val": 265808000, "accn": "0001193125-25-291326", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-11-21", "frame": "CY2024Q3I"},
+      {"end": "2025-09-30", "val": 184415000, "accn": "0001193125-25-291326", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-11-21"}
+    ]}},
+    "StockholdersEquity": {"units": {"USD": [
+      {"end": "2024-09-30", "val": 3214398000, "accn": "0001193125-25-291326", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-11-21"},
+      {"end": "2025-09-30", "val": 3826229000, "accn": "0001193125-25-291326", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-11-21"}
+    ]}},
+    "WeightedAverageNumberOfDilutedSharesOutstanding": {"units": {"shares": [
+      {"start": "2023-10-01", "end": "2024-09-30", "val": 120742000, "accn": "0001193125-25-291326", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-11-21", "frame": "CY2024"},
+      {"start": "2024-10-01", "end": "2025-09-30", "val": 120777000, "accn": "0001193125-25-291326", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2025-11-21", "frame": "CY2025"}
+    ]}}
+  }}
+}

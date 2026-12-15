@@ -6,6 +6,7 @@ mod evidence_cmd;
 mod help;
 pub mod mcp;
 mod storage_cmd;
+mod study_cmd;
 mod today_cmd;
 mod understanding_cmd;
 mod valuation_plan_cmd;
@@ -222,6 +223,7 @@ pub fn run(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value>
         "evidence" => evidence_cmd::cmd_evidence(paths, rest),
         "understanding" => understanding_cmd::cmd_understanding(paths, rest),
         "valuation" => valuation_plan_cmd::cmd_valuation(paths, rest),
+        "study" => study_cmd::cmd_study(paths, rest),
         "today" => today_cmd::cmd_today(paths, rest),
         "companion" => companion_cmd::cmd_companion(paths, rest),
         "start" => cmd_start(paths),
@@ -237,7 +239,6 @@ fn valid_report_price(
             && m3_core::market::validate_quote_session(p, now_ms).is_ok()
     })
 }
-
 fn derive_report_status(
     report: &m3_core::model::MungerReport,
     has_valid_price: bool,
@@ -251,7 +252,6 @@ fn derive_report_status(
         report.ttm_valuation.as_ref(),
     )
 }
-
 pub(crate) fn cmd_status(paths: &WorkspacePaths) -> Result<serde_json::Value> {
     let wl = store::load_watchlist(paths)?;
     let reports = store::load_or_compute_reports(paths)?;

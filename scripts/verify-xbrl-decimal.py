@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Independent pure-Python Decimal differential verifier for M3 XBRL financial math.
 
-Cross-checks the committed m3-core golden MungerReport and SandboxResult snapshots
+Cross-checks the committed MungerReport and SandboxResult snapshots and a live Rust test
 against pure Python `decimal.Decimal` reference implementations (zero float arithmetic):
   - Strict Owner Earnings = OCF - CapEx - SBC (exact)
   - FCF = OCF - CapEx (exact)
   - NOPAT, Invested Capital, ROIC, ROIC on Total Capital, Gross Margin
+  - Incremental ROIC from two annual periods in one SEC Company Facts filing
   - 5-year consecutive ROIC / Gross Margin mean & population stddev
   - ValuationSnapshot (FY & TTM): OE/share, Market Cap, EV, Strict FCF Yield (MCap & EV),
     Fair Value Low/High, Strike Price, Distance to Strike %, Implied Growth %, Expected Return %
@@ -15,7 +16,9 @@ against pure Python `decimal.Decimal` reference implementations (zero float arit
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
+from datetime import date
 from decimal import Decimal, getcontext
 from pathlib import Path
 
@@ -122,6 +125,54 @@ def compute_row(rec: dict) -> dict[str, Decimal | None]:
         "net_debt": net_debt,
         "diluted_shares": diluted_shares,
     }
+
+
+def verify_incremental_roic(root: Path, errors: list[str]) -> int:
+    # Rebuild both annual rows independently from one PTC 10-K.
+    path = root / "crates/m3-core/tests/fixtures/ptc_10k_2025_excerpt.json"
+    tags = json.loads(path.read_text(encoding="utf-8"), parse_float=Decimal)["facts"]["us-gaap"]
+    fields = {
+        "revenue": "RevenueFromContractWithCustomerExcludingAssessedTax",
+        "gross_profit": "GrossProfit",
+        "ebit": "OperatingIncomeLoss",
+        "tax_expense": "IncomeTaxExpenseBenefit",
+        "pretax_income": "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+        "ocf": "NetCashProvidedByUsedInOperatingActivities",
+        "capex": "PaymentsToAcquirePropertyPlantAndEquipment",
+        "sbc": "ShareBasedCompensation",
+        "cash_and_st": "CashAndCashEquivalentsAtCarryingValue",
+        "total_debt": "DebtLongtermAndShorttermCombinedAmount",
+        "equity": "StockholdersEquity",
+        "diluted_shares": "WeightedAverageNumberOfDilutedSharesOutstanding",
+    }
+    periods = {}
+    for field, tag in fields.items():
+        unit = "shares" if field == "diluted_shares" else "USD"
+        for fact in tags[tag]["units"][unit]:
+            row = periods.setdefault(date.fromisoformat(fact["end"]), {})
+            if fact["accn"] != "0001193125-25-291326" or field in row:
+                raise ValueError(f"Unexpected or duplicate PTC fact: {tag}")
+            row[field] = fact["val"]
+
+    prior, latest = sorted(periods)
+    before, after = compute_row(periods[prior]), compute_row(periods[latest])
+    capital_change = after["invested_capital"] - before["invested_capital"]
+    nopat_change = after["nopat"] - before["nopat"]
+    if not 300 <= (latest - prior).days <= 430 or capital_change <= ZERO or nopat_change == ZERO:
+        raise ValueError("PTC fixture must exercise nonzero incremental ROIC over consecutive years")
+    expected = (nopat_change / capital_change) * HUNDRED
+
+    # Run the production formula via its unit test so a stale golden cannot mask a regression.
+    test = "method_study::tests::incremental_roic_from_ptc_xbrl"
+    result = subprocess.run(
+        ["cargo", "test", "--locked", "-q", "-p", "m3-core", "--lib", "--", "--exact", test, "--nocapture"],
+        cwd=root, stdout=subprocess.PIPE, text=True,
+    )
+    values = [word.split("=", 1)[1] for word in result.stdout.split() if word.startswith("incremental_roic=")]
+    if result.returncode or len(values) != 1:
+        raise RuntimeError(f"Expected one successful {test} result, got: {result.stdout}")
+    check_close("PTC.incremental_roic", expected, Decimal(values[0]), errors)
+    return 1
 
 
 def compute_valuation(
@@ -236,6 +287,8 @@ def main() -> int:
         comp = compute_row(inp)
         computed_annuals.append(comp)
         checks += verify_row(f"FY{inp['fiscal_year']}", comp, out, errors)
+
+    checks += verify_incremental_roic(root, errors)
 
     # 5-year averages and stddevs
     roic_vals = [c["roic_pct"] for c in computed_annuals[-5:] if c["roic_pct"] is not None]
