@@ -199,7 +199,7 @@ fn collect_rejections(paths: &WorkspacePaths) -> Result<Vec<RejectionFingerprint
         paths,
         Some(SignalStatus::TooHard),
         None,
-        500,
+        usize::MAX,
     );
     for sig in triaged {
         out.push(RejectionFingerprint {
