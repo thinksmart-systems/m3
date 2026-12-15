@@ -789,17 +789,21 @@ USAGE:
       --op <OP> [--threshold <DEC>] [--linked-judgment-version <VER>]
   m3 monitor list <TICKER>
   m3 monitor check <TICKER> --input-file <JSON_PATH> [--no-pause-plan]
+  m3 monitor auto-check <TICKER> [--no-pause-plan]
 
 METRIC: owner_earnings_per_share, roic, gross_margin, capex_to_ocf, net_debt_to_ebit,
         share_count_dilution_pct, custom:<NAME>
 OP: lt, lte, gt, gte (require --threshold), or drops:<N> (N+1 consecutive periods).
 Matching the comparison challenges the premise and pauses the waiting plan by default.
 Use --no-pause-plan for a read-only check. Missing evidence requires manual verification.
-Input is a JSON array of observations. See docs/agent-interface.md for the schema.
+Input is a JSON array of observations. `auto-check` extracts verified OwnerEarningsPerShare
+directly from workspace EvidenceSnapshots without substituting undisclosed metrics.
+See docs/agent-interface.md for the schema.
 
 EXAMPLES:
   m3 monitor define QHMS --id renewal --description 'Stable renewal' --metric custom:member_renewal_rate --op drops:2
   m3 monitor check QHMS --input-file disclosures.json
+  m3 monitor auto-check QHMS --no-pause-plan
 "
         }
         "valuation" => {

@@ -117,6 +117,8 @@ m3 monitor define QHMS --id earnings --description "保守情形每股股东盈�
 m3 monitor list QHMS
 m3 monitor check QHMS --input-file disclosures.json --no-pause-plan
 m3 monitor check QHMS --input-file disclosures.json
+m3 monitor auto-check QHMS --no-pause-plan
+m3 monitor auto-check QHMS
 ```
 
 #### `m3 monitor` 经营前提与披露证据
@@ -136,7 +138,7 @@ m3 monitor check QHMS --input-file disclosures.json
 
 每项指标使用同一财期频率，如 `FY2024` 或 `2024-Q1`。按财期排序，忽略检查当天（UTC）之后的披露。同一指标同一期只提供一条。公司不符、日期或摘要无效、重复财期或混合频率会使整次检查失败。金额和比率支持十进制字符串或 JSON 数字。未披露时请显式提供该期的 `null`，避免历史值被当作最新披露。
 
-`data.results[]` 按条件 ID 返回 `verdict.status`。上例每股股东盈余为 `premise_challenged`，可对照旧假设、阈值、最新值和出处复核。续费率为 `needs_manual_verification`，缺指标、缺值或连续期证据不足均须人工核对。证据充分且未触发时为 `intact`。仅挑战会调用暂停操作，`data.paused_plan_version` 标识暂停后的版本。重复检查不会重复暂停，也不会自动恢复旧计划。`--no-pause-plan` 只读预览。
+`data.results[]` 按条件 ID 返回 `verdict.status`。上例每股股东盈余为 `premise_challenged`，可对照旧假设、阈值、最新值和出处复核。续费率为 `needs_manual_verification`，缺指标、缺值或连续期证据不足均须人工核对。证据充分且未触发时为 `intact`。仅挑战会调用暂停操作，`data.paused_plan_version` 标识暂停后的版本。重复检查不会重复暂停，也不会自动恢复旧计划。`--no-pause-plan` 只读预览。`auto-check` 直接从已验真的工作区 `EvidenceSnapshot` 提取 `owner_earnings_per_share`（`strict_owner_earnings / diluted_shares`），保留同财期重述版本，绝不用总营收等代理指标替代未披露指标，且对相同快照集幂等。
 
 #### `m3 companion` 离线契约
 

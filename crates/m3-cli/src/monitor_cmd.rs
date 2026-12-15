@@ -32,7 +32,7 @@ pub(crate) fn cmd_monitor(paths: &WorkspacePaths, args: &[String]) -> Result<Val
     let mut args = args.iter().map(String::as_str);
     let action = args
         .next()
-        .context("usage: m3 monitor define|list|check <TICKER>")?;
+        .context("usage: m3 monitor define|list|check|auto-check <TICKER>")?;
     let ticker = Ticker::parse(
         args.next()
             .filter(|s| !s.starts_with('-'))
@@ -92,6 +92,18 @@ pub(crate) fn cmd_monitor(paths: &WorkspacePaths, args: &[String]) -> Result<Val
                 store::now_ms(),
                 pause,
             )?)?
+        }
+        "auto-check" => {
+            let pause = opts.remove("--no-pause-plan").is_none();
+            ensure!(opts.is_empty(), "unexpected flags: {:?}", opts.keys());
+            serde_json::to_value(
+                m3_core::operating_monitor_auto::auto_check_operating_conditions_with_options(
+                    paths,
+                    &ticker,
+                    store::now_ms(),
+                    pause,
+                )?,
+            )?
         }
         _ => bail!("invalid monitor command, see m3 help monitor"),
     };
@@ -318,7 +330,7 @@ mod tests {
         assert!(crate::help::render_root_help().contains("monitor"));
         assert!(
             crate::help::render_command_help("monitor")
-                .is_some_and(|s| s.contains("--no-pause-plan"))
+                .is_some_and(|s| s.contains("--no-pause-plan") && s.contains("auto-check"))
         );
         for flag in [
             "--id",
@@ -335,5 +347,109 @@ mod tests {
                 (crate::OutputFormat::Auto, args.to_vec())
             );
         }
+    }
+
+    #[test]
+    fn cli_auto_check_verifies_owner_earnings_from_snapshot_idempotently() -> Result<()> {
+        let p = workspace()?;
+        run(
+            &p,
+            "valuation save QHMS --expected-version 0 --scenario conservative:3:15 --willing-price 39",
+        )?;
+        run(
+            &p,
+            "monitor define QHMS --id oe_floor --metric owner_earnings_per_share --description Floor --op lt --threshold 3",
+        )?;
+        run(
+            &p,
+            "monitor define QHMS --id renewal --metric custom:member_renewal_rate --description Renewal --op drops:2",
+        )?;
+
+        let report = m3_core::model::MungerReport {
+            schema_version: m3_core::calculator::REPORT_SCHEMA_VERSION,
+            computed_at_ms: store::now_ms(),
+            ticker: "QHMS".into(),
+            name: "QHMS Corp.".into(),
+            bucket: m3_core::model::Bucket::Core,
+            source: m3_core::model::DataSource::SecEdgar,
+            cik: None,
+            currency: "USD".into(),
+            circle: "Test".into(),
+            too_hard_reason: None,
+            assumptions: m3_core::model::ValuationAssumptions {
+                multiple_low: rust_decimal::Decimal::from(15),
+                multiple_high: rust_decimal::Decimal::from(18),
+                target_return_pct: rust_decimal::Decimal::from(10),
+                expected_growth_pct: rust_decimal::Decimal::from(6),
+                strike_price_override: None,
+            },
+            price: None,
+            raw_sha256: Some("d1".repeat(32)),
+            latest_filing_end: Some("2024-12-31".into()),
+            annual_rows: vec![m3_core::model::AnnualMetricRow {
+                label: "FY2024".into(),
+                period_end: "2024-12-31".into(),
+                revenue: rust_decimal::Decimal::from(500_000_000),
+                gross_profit: rust_decimal::Decimal::ZERO,
+                gross_margin_pct: None,
+                ebit: rust_decimal::Decimal::ZERO,
+                nopat: None,
+                invested_capital: None,
+                roic_pct: None,
+                roic_note: None,
+                roic_total_capital_pct: None,
+                ocf: rust_decimal::Decimal::ZERO,
+                capex: rust_decimal::Decimal::ZERO,
+                fcf: rust_decimal::Decimal::ZERO,
+                sbc: None,
+                strict_owner_earnings: Some(rust_decimal::Decimal::from(240)),
+                sbc_to_ocf_pct: None,
+                buybacks: None,
+                cash_and_st: None,
+                total_debt: None,
+                net_debt: None,
+                equity: rust_decimal::Decimal::ZERO,
+                diluted_shares: rust_decimal::Decimal::from(100),
+            }],
+            ttm_row: None,
+            latest_ytd: None,
+            roic_5y_avg_pct: None,
+            roic_5y_stddev_pct: None,
+            gross_margin_5y_avg_pct: None,
+            gross_margin_5y_stddev_pct: None,
+            share_change_3y_pct: None,
+            share_change_5y_pct: None,
+            net_debt: None,
+            net_debt_to_owner_earnings: None,
+            fy_valuation: None,
+            ttm_valuation: None,
+            warnings: Vec::new(),
+            status: m3_core::model::StrikeZoneStatus::Wait,
+            provenance_summary: Vec::new(),
+        };
+        let _ = m3_core::evidence_snapshot::capture_evidence_snapshot(&p, &report)?;
+
+        let preview = run(&p, "monitor auto-check QHMS --no-pause-plan")?;
+        assert_eq!(preview["idempotent_noop"], false);
+        assert!(preview["monitor_report"]["paused_plan_version"].is_null());
+        assert_eq!(
+            preview["monitor_report"]["results"][0]["verdict"]["status"],
+            "premise_challenged"
+        );
+        assert_eq!(
+            preview["monitor_report"]["results"][1]["verdict"]["status"],
+            "needs_manual_verification"
+        );
+
+        let first = run(&p, "monitor auto-check QHMS")?;
+        assert_eq!(first["idempotent_noop"], false);
+        assert_eq!(first["monitor_report"]["paused_plan_version"], 2);
+
+        let second = run(&p, "monitor auto-check QHMS")?;
+        assert_eq!(second["idempotent_noop"], true);
+        assert_eq!(second["monitor_report"]["paused_plan_version"], 2);
+
+        fs::remove_dir_all(p.repo_root)?;
+        Ok(())
     }
 }
