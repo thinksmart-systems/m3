@@ -3,15 +3,18 @@
 //! Decouples price-crossing re-entry episodes (`39 -> 45 -> 38`) from unconfirmed understanding
 //! draft edits and tracks `willing_price` vs `alert_price` episodes independently.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use anyhow::Result;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::model::parse_decimal_token;
+use crate::operating_monitor::{self, OperatingConditionVerdict};
+use crate::store::WorkspacePaths;
 use crate::today_review::{
-    ConditionCheckOutcome, PriceVsWillingSummary, ReviewCategory, ReviewResolutionRecord,
-    TodayReviewItem, TodayReviewLedger, build_item_key,
+    ConditionCheckOutcome, PriceVsWillingSummary, ReviewCategory, ReviewFilingSignal,
+    ReviewResolutionRecord, TodayReviewItem, TodayReviewLedger, build_item_key,
 };
 use crate::understanding::{CompanyUnderstandingRecord, JudgmentStatus};
 use crate::valuation_plan::{ValuationPlanVersion, WaitingTrigger};
@@ -458,4 +461,60 @@ pub(crate) fn build_plan_trigger_item(
         plan_paused_for_review: paused,
         resolution,
     })
+}
+
+/// Loads persisted `PremiseChallenged` verdicts from `operating_monitor` for all scoped tickers
+/// and projects them into deterministic `OperatingChange` review signals.
+pub(crate) fn load_operating_monitor_signals(
+    paths: &WorkspacePaths,
+    scoped_tickers: &BTreeSet<String>,
+) -> Result<Vec<ReviewFilingSignal>> {
+    let mut signals = Vec::new();
+    for ticker in scoped_tickers {
+        let Some(report) = operating_monitor::load_latest_operating_report(paths, ticker)? else {
+            continue;
+        };
+        for result in report.results {
+            let OperatingConditionVerdict::PremiseChallenged {
+                prior_assumption,
+                observed_value,
+                threshold,
+                evidence_ref,
+                source_sha256,
+            } = result.verdict
+            else {
+                continue;
+            };
+            let source_id = result.condition_id.replace(':', "_");
+            let sha_prefix: String = source_sha256.chars().take(16).collect();
+            let source_revision = format!("sha256_{sha_prefix}");
+            let evidence = match threshold {
+                Some(t) => format!(
+                    "observed={} vs threshold={} ({evidence_ref}; sha256={sha_prefix})",
+                    observed_value.normalize(),
+                    t.normalize()
+                ),
+                None => format!(
+                    "observed={} ({evidence_ref}; sha256={sha_prefix})",
+                    observed_value.normalize()
+                ),
+            };
+            signals.push(ReviewFilingSignal {
+                ticker: ticker.clone(),
+                source_id,
+                source_revision,
+                headline: format!(
+                    "{ticker} operating premise challenged ({}): {prior_assumption}",
+                    result.condition_id
+                ),
+                new_evidence: evidence,
+                prior_assumption: Some(prior_assumption),
+                undermines_assumption: true,
+                missing_fields: Vec::new(),
+                global_rank: None,
+                published_at_ms: report.checked_at_ms,
+            });
+        }
+    }
+    Ok(signals)
 }

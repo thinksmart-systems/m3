@@ -18,13 +18,13 @@ M3 帮助长期股东发现少数值得读懂的企业，判断自己愿意付�
 
 | 阶段 | 交付后可以独立完成 | 最少依赖 | 当前状态 |
 |---|---|---|---|
-| [P0](#p0) | 清理缓存后找回研究和用量 | 现有工作区 | 核心 + CLI 已交付（#50、#51、#52、#55、#56），待实机桌面验收 |
-| [P1](#p1) | 从空白工作区找到一家值得读的公司 | P0 | 核心 + CLI + 桌面首屏接入已交付（#57、#62），待实机桌面验收 |
-| [P2](#p2) | 写下自己看懂了什么、哪里可能错 | P0，可直接搜索公司 | 核心 + CLI + 桌面展示已交付（#59、#62），交互编辑进行中 |
-| [P3](#p3) | 算出价格范围，留下自己的等候计划 | P2 | 核心 + CLI + 桌面展示已交付（#60、#62），交互编辑进行中 |
-| [P4](#p4) | 新资料出现时，核对当初的判断 | P1、P3 | 核心 + CLI + 桌面「今天」接入已交付（#61 + 本 PR），待实机桌面验收 |
-| [P5](#p5) | 请 Alan 针对一个疑点找反例 | P2 | [离线引文核验](https://github.com/thinksmart-systems/m3/pull/67)已接入，独立首读与桌面陪读待验收 |
-| [P6](#p6) | 检验一条选股标准，看到误判和漏选 | P1、P2 | 规划中 |
+| [P0](#p0) | 清理缓存后找回研究和用量 | 现有工作区 | 核心 + CLI + P0–P4 端到端验收测试已交付（#50、#51、#52、#55、#56），待实机桌面验收 |
+| [P1](#p1) | 从空白工作区找到一家值得读的公司 | P0 | 核心 + CLI + 桌面首屏接入与诚实未扫描态已交付（#57、#62、#72），待实机桌面验收 |
+| [P2](#p2) | 写下自己看懂了什么、哪里可能错 | P0，可直接搜索公司 | 核心 + CLI + 桌面编辑/签字与判断-计划联动已交付（#59、#62、#69），待实机桌面验收 |
+| [P3](#p3) | 算出价格范围，留下自己的等候计划 | P2 | 核心 + CLI + 桌面编辑、独立提前提醒价与失效自动暂停已交付（#60、#62、#69），待实机桌面验收 |
+| [P4](#p4) | 新资料出现时，核对当初的判断 | P1、P3 | 核心 + CLI + 桌面「今天」统一入口、身份/版本校验、价格穿越轮次与确定性经营条件监测已交付（#61、#63、#68、#72、#73、#74 + 本 PR），待实机桌面验收 |
+| [P5](#p5) | 请 Alan 针对一个疑点找反例 | P2 | [离线引文核验](https://github.com/thinksmart-systems/m3/pull/67)与 [Alan Host 发布契约](https://github.com/thinksmart-systems/m3/pull/70)已接入，独立首读与桌面陪读待验收 |
+| [P6](#p6) | 检验一条选股标准，看到误判和漏选 | P1、P2 | 核心 + CLI 时点方法验证与防前视偏差引擎已交付（[#66](https://github.com/thinksmart-systems/m3/pull/66)），桌面可视化待补 |
 | [P7](#p7) | 比较一笔钱的不同去处 | P3 | 规划中 |
 | [P8](#p8) | 用有限的模拟资金持续记账和复盘 | P4、P7 | 规划中 |
 
@@ -54,7 +54,7 @@ M3 帮助长期股东发现少数值得读懂的企业，判断自己愿意付�
 
 **撤回**　恢复原浏览入口，保留已读进度和证据。示例始终与个人记录隔离。
 
-**交付证据（P1）**　零模型只读首屏发现引擎 `m3 discovery`（[#57](https://github.com/thinksmart-systems/m3/pull/57)）与桌面三入口收敛及 P1 面板接入（[#62](https://github.com/thinksmart-systems/m3/pull/62)）；实机 macOS 桌面视觉验收待补。
+**交付证据（P1）**　零模型只读首屏发现引擎 `m3 discovery`（[#57](https://github.com/thinksmart-systems/m3/pull/57)）、桌面三入口收敛及 P1 面板接入（[#62](https://github.com/thinksmart-systems/m3/pull/62)、[#72](https://github.com/thinksmart-systems/m3/pull/72) 空工作区诚实 `NotStarted` 态与三主导航收敛）；实机 macOS 桌面视觉验收待补。
 
 ## P2
 
@@ -66,7 +66,7 @@ M3 帮助长期股东发现少数值得读懂的企业，判断自己愿意付�
 
 **撤回**　保留原话和每次确认的只读历史，停止新确认。不能从旧分组推导资格。
 
-**交付证据（P2）**　版本化理解与本人签字门禁 `m3 understanding`（[#59](https://github.com/thinksmart-systems/m3/pull/59)）与桌面公司页只读面板接入（[#62](https://github.com/thinksmart-systems/m3/pull/62)）；桌面交互编辑及实机 macOS 视觉验收待补。
+**交付证据（P2）**　版本化理解与本人签字门禁 `m3 understanding`（[#59](https://github.com/thinksmart-systems/m3/pull/59)）、桌面公司页接入（[#62](https://github.com/thinksmart-systems/m3/pull/62)）及判断撤回/变更自动暂停关联等候计划（[#69](https://github.com/thinksmart-systems/m3/pull/69)）；实机 macOS 桌面视觉验收待补。
 
 ## P3
 
@@ -78,7 +78,7 @@ M3 帮助长期股东发现少数值得读懂的企业，判断自己愿意付�
 
 **撤回**　停用新估价和提醒编辑，保留已存假设与历史版本，禁止把默认估价写回本人愿付价。
 
-**交付证据（P3）**　纯 `Decimal` 估价情形、愿付价与等候计划 `m3 valuation`（[#60](https://github.com/thinksmart-systems/m3/pull/60)）与桌面公司页只读面板接入（[#62](https://github.com/thinksmart-systems/m3/pull/62)）；桌面交互编辑及实机 macOS 视觉验收待补。
+**交付证据（P3）**　纯 `Decimal` 估价情形、愿付价与等候计划 `m3 valuation`（[#60](https://github.com/thinksmart-systems/m3/pull/60)）、桌面公司页接入（[#62](https://github.com/thinksmart-systems/m3/pull/62)）及 `linked_judgment_version` 强制联动与独立 `AlertReached` 提前提醒（[#69](https://github.com/thinksmart-systems/m3/pull/69)）；实机 macOS 桌面视觉验收待补。
 
 ## P4
 
@@ -90,7 +90,7 @@ M3 帮助长期股东发现少数值得读懂的企业，判断自己愿意付�
 
 **撤回**　保留待复查清单与处理记录，退回按公司查阅原件。关闭失去可靠性保证的自动提醒。
 
-**交付证据（P4）**　“今天”日常复查引擎、去重账本与诚实平静态 `m3 today`（[#61](https://github.com/thinksmart-systems/m3/pull/61)）及桌面「今天」复查队列接入（本 PR）；实机 macOS 桌面视觉验收待补。
+**交付证据（P4）**　“今天”日常复查引擎与去重账本 `m3 today`（[#61](https://github.com/thinksmart-systems/m3/pull/61)）、桌面「今天」复查队列与统一顶部壳层（[#63](https://github.com/thinksmart-systems/m3/pull/63)、[#72](https://github.com/thinksmart-systems/m3/pull/72)）、复查身份/版本校验与否决暂停计划（[#68](https://github.com/thinksmart-systems/m3/pull/68)）、价格穿越轮次与草稿编辑解耦及独立提前提醒项（[#74](https://github.com/thinksmart-systems/m3/pull/74)）、确定性经营条件监测 `m3 monitor`（[#73](https://github.com/thinksmart-systems/m3/pull/73)）及 `operating_monitor -> today_review` 接入与青禾会员店 P0–P4 端到端集成测试（`crates/m3-core/tests/p0_p4_qinghe_e2e.rs`，本 PR）；实机 macOS 桌面视觉验收待补。
 
 ## P5
 

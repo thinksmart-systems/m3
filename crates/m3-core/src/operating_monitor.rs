@@ -2,9 +2,43 @@
 //! Local premise checks. Observations are supplied for each check, never inferred from a plan.
 use crate::{
     Ticker, WorkspacePaths,
-    model::{serde_decimal, serde_decimal_opt},
+    model::{parse_decimal_token, serde_decimal_opt},
     store, valuation_plan,
 };
+
+mod serde_decimal_str {
+    use super::parse_decimal_token;
+    use rust_decimal::Decimal;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(val: &Decimal, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&val.normalize().to_string())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Decimal, D::Error> {
+        let raw = String::deserialize(d)?;
+        parse_decimal_token(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+mod serde_opt_decimal_str {
+    use super::parse_decimal_token;
+    use rust_decimal::Decimal;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(val: &Option<Decimal>, s: S) -> Result<S::Ok, S::Error> {
+        match val {
+            Some(v) => s.serialize_some(&v.normalize().to_string()),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Decimal>, D::Error> {
+        let raw = Option::<String>::deserialize(d)?;
+        raw.map(|token| parse_decimal_token(&token).map_err(serde::de::Error::custom))
+            .transpose()
+    }
+}
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, NaiveDate};
 use rust_decimal::Decimal;
@@ -102,20 +136,20 @@ pub struct MetricObservation {
     pub source_ref: String,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OperatingConditionVerdict {
     PremiseChallenged {
         prior_assumption: String,
-        #[serde(with = "serde_decimal")]
+        #[serde(with = "serde_decimal_str")]
         observed_value: Decimal,
-        #[serde(with = "serde_decimal_opt")]
+        #[serde(default, with = "serde_opt_decimal_str")]
         threshold: Option<Decimal>,
         evidence_ref: String,
         source_sha256: String,
     },
     Intact {
-        #[serde(with = "serde_decimal")]
+        #[serde(with = "serde_decimal_str")]
         observed_value: Decimal,
         evidence_ref: String,
     },
@@ -125,13 +159,15 @@ pub enum OperatingConditionVerdict {
     },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OperatingConditionResult {
     pub condition_id: String,
     pub verdict: OperatingConditionVerdict,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OperatingMonitorReport {
     pub ticker: String,
     pub checked_at_ms: u64,
@@ -164,6 +200,52 @@ fn directory(paths: &WorkspacePaths) -> Result<PathBuf> {
     let dir = paths.workbench_dir.join("operating_conditions");
     guarded(&dir, true)?;
     Ok(dir)
+}
+
+fn reports_directory(paths: &WorkspacePaths) -> Result<PathBuf> {
+    let dir = directory(paths)?.join("reports");
+    guarded(&dir, true)?;
+    Ok(dir)
+}
+
+/// Loads the latest persisted [`OperatingMonitorReport`] for `ticker`, if any.
+pub fn load_latest_operating_report(
+    paths: &WorkspacePaths,
+    ticker: &str,
+) -> Result<Option<OperatingMonitorReport>> {
+    let ticker = Ticker::parse(ticker)?;
+    let path = reports_directory(paths)?.join(format!("{ticker}.json"));
+    if !guarded(&path, false)? {
+        return Ok(None);
+    }
+    let report: OperatingMonitorReport = store::read_json(&path)?;
+    ensure!(
+        report.ticker == ticker.as_str(),
+        "operating report ticker mismatch"
+    );
+    Ok(Some(report))
+}
+
+fn persist_latest_operating_report(
+    paths: &WorkspacePaths,
+    report: &OperatingMonitorReport,
+) -> Result<()> {
+    let dir = directory(paths)?;
+    fs::create_dir_all(&dir)?;
+    let lock_path = dir.join(".store.lock");
+    guarded(&lock_path, false)?;
+    let lock = fs::File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)?;
+    lock.lock()?;
+    let reports_dir = reports_directory(paths)?;
+    fs::create_dir_all(&reports_dir)?;
+    let path = reports_dir.join(format!("{}.json", report.ticker));
+    guarded(&path, false)?;
+    store::write_json_atomic(&path, report)?;
+    Ok(())
 }
 
 pub fn list_operating_conditions(
@@ -405,12 +487,16 @@ pub fn evaluate_operating_conditions_with_options(
     } else {
         None
     };
-    Ok(OperatingMonitorReport {
+    let report = OperatingMonitorReport {
         ticker,
         checked_at_ms: now_ms,
         results,
         paused_plan_version,
-    })
+    };
+    if pause_plan_on_challenge {
+        persist_latest_operating_report(paths, &report)?;
+    }
+    Ok(report)
 }
 
 #[cfg(test)]

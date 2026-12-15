@@ -697,6 +697,10 @@ fn resolve_scoped_tickers(paths: &WorkspacePaths, explicit: &[String]) -> BTreeS
     }
     collect_tickers_from_dir(&understanding::understanding_dir(paths), &mut scoped);
     collect_tickers_from_dir(&valuation_plan::valuation_plans_dir(paths), &mut scoped);
+    collect_tickers_from_dir(
+        &paths.workbench_dir.join("operating_conditions"),
+        &mut scoped,
+    );
     scoped
 }
 
@@ -1230,7 +1234,8 @@ pub fn build_today_review_from_workspace(
     const SEC_FILING_FORMS: &[&str] = &[
         "10-K", "10-K/A", "10-Q", "10-Q/A", "8-K", "8-K/A", "20-F", "20-F/A", "6-K", "DEF 14A",
     ];
-    let mut corpus_filings: Vec<ReviewFilingSignal> = Vec::new();
+    let mut corpus_filings: Vec<ReviewFilingSignal> =
+        episodes::load_operating_monitor_signals(paths, &scoped_tickers)?;
     let filing_coverage = match crate::lake::LakeDb::open_read_only_if_exists(paths) {
         Ok(Some(db)) => {
             let mut query_err: Option<String> = None;
