@@ -264,6 +264,63 @@ async fn unknown_usage_blocks_comparison_and_restart_even_with_explicit_quota() 
 }
 
 #[tokio::test]
+async fn usage_ledger_recovers_interrupted_companion_without_authorizing_another_call() -> Result<()>
+{
+    use usage_ledger::{
+        UsageLifecycleState, UsageStatus, get_usage_entry, list_unknown_usage_entries,
+    };
+
+    for (report_first, recorded_tokens) in [(false, 0), (true, 17)] {
+        let (paths, req) = setup()?;
+        let mut host = MockHost::default();
+        let id = "companion:interrupted";
+        usage_ledger::reserve_companion(&paths, id, "QHMS", "chosen/reader", 100, 25)?
+            .context("reservation blocked")?;
+        let fresh = get_usage_entry(&paths, id)?.context("missing reservation")?;
+        assert_eq!(fresh.usage_status, UsageStatus::Reserved);
+        assert!(list_unknown_usage_entries(&paths)?.is_empty());
+        assert_eq!(
+            req.run(&paths, &mut host).await?.independent.status,
+            BlockedQuotaUnknown
+        );
+        assert_eq!(get_usage_entry(&paths, id)?, Some(fresh));
+
+        // Simulate a crash before settlement and a restart in a later month.
+        let file = usage_ledger::usage_ledger_path(&paths);
+        let mut ledger: Value = store::read_json(&file)?;
+        ledger["entries"][id]["reserved_at_ms"] = json!(store::now_ms() - 32 * 86_400_000);
+        ledger["entries"][id]["input_tokens"] = json!(recorded_tokens);
+        store::write_json_atomic(&file, &ledger)?;
+        let paths = WorkspacePaths::from_root(paths.repo_root);
+        if report_first {
+            assert_eq!(list_unknown_usage_entries(&paths)?.len(), 1);
+        } else {
+            assert_eq!(
+                req.run(&paths, &mut host).await?.independent.status,
+                BlockedQuotaUnknown
+            );
+        }
+        let row = get_usage_entry(&paths, id)?.context("lost interrupted reservation")?;
+        assert_eq!(row.lifecycle, UsageLifecycleState::Failed);
+        assert_eq!(row.usage_status, UsageStatus::UnknownPendingReconciliation);
+        assert!(row.reclaimed_after_crash);
+        assert_eq!(row.input_tokens, recorded_tokens);
+        assert_eq!(
+            list_unknown_usage_entries(&paths)?,
+            std::slice::from_ref(&row)
+        );
+        assert_eq!(
+            req.run(&paths, &mut host).await?.independent.status,
+            BlockedQuotaUnknown
+        );
+        assert!(host.calls.is_empty());
+        assert_eq!(usage_ledger::list_usage_entries(&paths)?, [row]);
+        fs::remove_dir_all(paths.repo_root)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn stale_consent_disconnect_and_misquote_preserve_first_read() -> Result<()> {
     let (paths, mut req) = setup()?;
     confirm(&paths, 0, OwnershipWillingness::Yes)?;

@@ -21,7 +21,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::durable_research::{self, with_store_write_lock};
-use crate::lake_l2::ResearchRunStatus;
+use crate::lake_l2::{DEFAULT_STALE_RESEARCH_RUN_MS, ResearchRunStatus};
 use crate::model::serde_decimal;
 use crate::proactive::{BriefingPeriod, CircleBriefing, SignalTriageRecord};
 use crate::store::{self, WorkspacePaths};
@@ -613,6 +613,36 @@ pub fn record_briefing_summary_usage(
     })
 }
 
+fn stale_companion(row: &UsageLedgerEntry, now: u64) -> bool {
+    row.kind == UsageTaskKind::Companion
+        && row.lifecycle == UsageLifecycleState::Reserved
+        && row.usage_status == UsageStatus::Reserved
+        && now.saturating_sub(row.reserved_at_ms) >= DEFAULT_STALE_RESEARCH_RUN_MS
+}
+
+/// Companion calls have no research_runs.json row. Recover under the store lock
+/// and persist before the quota gate rejects the next request.
+fn load_and_recover_companions_unlocked(
+    paths: &WorkspacePaths,
+    now: u64,
+) -> Result<BTreeMap<String, UsageLedgerEntry>> {
+    let mut map = load_ledger_map(paths)?;
+    let mut changed = false;
+    for row in map.values_mut().filter(|row| stale_companion(row, now)) {
+        row.lifecycle = UsageLifecycleState::Failed;
+        row.usage_status = UsageStatus::UnknownPendingReconciliation;
+        row.settled_at_ms = Some(now);
+        row.reclaimed_after_crash = true;
+        row.note
+            .get_or_insert_with(|| "Interrupted companion call; reconcile provider usage.".into());
+        changed = true;
+    }
+    if changed {
+        save_ledger_map(paths, &map)?;
+    }
+    Ok(map)
+}
+
 /// Check and reserve under the same cross-process lock. An interrupted or
 /// unmetered call blocks further submissions until reconciled.
 pub(crate) fn reserve_companion(
@@ -626,7 +656,7 @@ pub(crate) fn reserve_companion(
     use crate::budget;
     with_store_write_lock(paths, || {
         let now = store::now_ms();
-        let mut map = load_ledger_map(paths)?;
+        let mut map = load_and_recover_companions_unlocked(paths, now)?;
         anyhow::ensure!(
             !map.contains_key(id)
                 && map
@@ -736,13 +766,17 @@ pub(crate) fn settle_companion(
 
 /// Returns all durable [`UsageLedgerEntry`] rows sorted newest-first.
 pub fn list_usage_entries(paths: &WorkspacePaths) -> Result<Vec<UsageLedgerEntry>> {
-    let mut rows: Vec<UsageLedgerEntry> = load_ledger_map(paths)?.into_values().collect();
+    Ok(newest_first(load_ledger_map(paths)?))
+}
+
+fn newest_first(entries: BTreeMap<String, UsageLedgerEntry>) -> Vec<UsageLedgerEntry> {
+    let mut rows: Vec<_> = entries.into_values().collect();
     rows.sort_by(|a, b| {
         b.reserved_at_ms
             .cmp(&a.reserved_at_ms)
             .then_with(|| b.request_id.cmp(&a.request_id))
     });
-    Ok(rows)
+    rows
 }
 
 /// Fetches a single [`UsageLedgerEntry`] by `request_id`.
@@ -753,12 +787,16 @@ pub fn get_usage_entry(
     Ok(load_ledger_map(paths)?.remove(request_id))
 }
 
-/// Lists all ledger entries whose token/USD consumption is flagged as unknown and pending reconciliation.
+/// Recovers stale companion reservations and lists all usage pending reconciliation.
 pub fn list_unknown_usage_entries(paths: &WorkspacePaths) -> Result<Vec<UsageLedgerEntry>> {
-    Ok(list_usage_entries(paths)?
-        .into_iter()
-        .filter(|e| e.usage_status == UsageStatus::UnknownPendingReconciliation)
-        .collect())
+    let mut map = load_ledger_map(paths)?;
+    let now = store::now_ms();
+    if map.values().any(|row| stale_companion(row, now)) {
+        // Recheck under lock in case the original caller settled in the meantime.
+        map = with_store_write_lock(paths, || load_and_recover_companions_unlocked(paths, now))?;
+    }
+    map.retain(|_, row| row.usage_status == UsageStatus::UnknownPendingReconciliation);
+    Ok(newest_first(map))
 }
 
 /// Computes monthly UTC totals and reconciliation counts from `usage_ledger.json`.
