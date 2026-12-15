@@ -12,7 +12,7 @@ use crate::theme::*;
 use m3_core::i18n::UiLang;
 use m3_core::model::parse_decimal_token;
 use m3_core::store::now_ms;
-use m3_core::understanding::JudgmentStatus;
+use m3_core::understanding::{self, CompanyUnderstandingRecord};
 use m3_core::valuation_plan::{
     self, CompanyValuationHistory, OwnerWaitingPlan, SaveValuationPlanRequest, ScenarioCalculation,
     ValuationScenarioInput, ValuationScenarioResult, WaitingTrigger,
@@ -356,6 +356,15 @@ fn preview_scenario(
         .map_err(|e| format!("{e:#}"))
 }
 
+/// Returns the latest judgment version ONLY when the company's understanding record is
+/// owner-eligible (`Confirmed` + `HumanDirect` + `Understood` + `Yes`). Ineligible judgments
+/// (e.g., `NotYet` or `Understood + No`) return `None` so research-only valuation saves remain
+/// unlinked and valid.
+fn eligible_linked_judgment_version(record: Option<&CompanyUnderstandingRecord>) -> Option<u64> {
+    let rec = record.filter(|r| understanding::is_owner_eligible(r))?;
+    rec.history.last().map(|v| v.version)
+}
+
 fn submit_valuation_plan(store: AppStore, editor: ValuationEditorState) {
     if editor.submitting.get_untracked() {
         return;
@@ -368,16 +377,7 @@ fn submit_valuation_plan(store: AppStore, editor: ValuationEditorState) {
     let linked_judgment_version = if store.m2.understanding_ticker.get_untracked().as_deref()
         == Some(active_ticker.as_str())
     {
-        store
-            .m2
-            .understanding_record
-            .get_untracked()
-            .and_then(|rec| {
-                rec.history
-                    .last()
-                    .filter(|v| v.status == JudgmentStatus::Confirmed)
-                    .map(|v| v.version)
-            })
+        eligible_linked_judgment_version(store.m2.understanding_record.get_untracked().as_ref())
     } else {
         None
     };
@@ -1236,6 +1236,51 @@ mod tests {
                 Some("Recession CapEx floor")
             );
         });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn desktop_only_auto_links_owner_eligible_judgments() {
+        use m3_core::understanding::{
+            ConfirmUnderstandingRequest, JudgmentOrigin, OwnershipWillingness, SixQuestionNotes,
+            UnderstandingLevel,
+        };
+        let (root, paths) = temp_workspace("eligible_auto_link");
+
+        // Confirmed Understood + No is NOT owner-eligible -> returns None (allows research-only save).
+        let rec_no = understanding::confirm_understanding(
+            &paths,
+            &ConfirmUnderstandingRequest {
+                ticker: "COST".to_owned(),
+                expected_version: 0,
+                origin: JudgmentOrigin::HumanDirect,
+                understanding: UnderstandingLevel::Understood,
+                willing_to_own: OwnershipWillingness::No,
+                notes: SixQuestionNotes::default(),
+                change_summary: "not willing".to_owned(),
+                evidence_snapshot_id: None,
+            },
+        )
+        .expect("confirm no");
+        assert_eq!(eligible_linked_judgment_version(Some(&rec_no)), None);
+
+        // Confirmed Understood + Yes IS owner-eligible -> auto-links v2.
+        let rec_yes = understanding::confirm_understanding(
+            &paths,
+            &ConfirmUnderstandingRequest {
+                ticker: "COST".to_owned(),
+                expected_version: 1,
+                origin: JudgmentOrigin::HumanDirect,
+                understanding: UnderstandingLevel::Understood,
+                willing_to_own: OwnershipWillingness::Yes,
+                notes: SixQuestionNotes::default(),
+                change_summary: "eligible".to_owned(),
+                evidence_snapshot_id: None,
+            },
+        )
+        .expect("confirm yes");
+        assert_eq!(eligible_linked_judgment_version(Some(&rec_yes)), Some(2));
 
         let _ = std::fs::remove_dir_all(&root);
     }
