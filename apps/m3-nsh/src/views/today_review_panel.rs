@@ -305,10 +305,18 @@ fn category_badge(category: ReviewCategory, l: UiLang) -> View {
 }
 
 fn render_review_item_card(store: AppStore, item: &TodayReviewItem, l: UiLang) -> View {
-    let border_col = match item.category {
-        ReviewCategory::OperatingChange => CORAL_BORDER,
-        ReviewCategory::DataGapOrStale => GOLD_BORDER,
-        _ => BORDER_SUBTLE,
+    let is_compare_open =
+        store.m2.today_compare_item_key.get().as_deref() == Some(item.item_key.as_str());
+    let is_focused =
+        store.m2.today_compare_focused_key.get().as_deref() == Some(item.item_key.as_str());
+    let border_col = if is_focused || is_compare_open {
+        SKY_BORDER
+    } else {
+        match item.category {
+            ReviewCategory::OperatingChange => CORAL_BORDER,
+            ReviewCategory::DataGapOrStale => GOLD_BORDER,
+            _ => BORDER_SUBTLE,
+        }
     };
 
     let mut row = view()
@@ -406,7 +414,8 @@ fn render_review_item_card(store: AppStore, item: &TodayReviewItem, l: UiLang) -
         );
     }
 
-    // Owner resolution buttons (Maintain / Revise / Reject / WaitNextFiling)
+    // Owner resolution buttons (Compare Evidence + Maintain / Revise / Reject / WaitNextFiling)
+    let item_for_compare = item.clone();
     let key_m = item.item_key.clone();
     let tick_m = item.ticker.clone();
     let key_r = item.item_key.clone();
@@ -429,6 +438,24 @@ fn render_review_item_card(store: AppStore, item: &TodayReviewItem, l: UiLang) -
             .items_center()
             .gap(px(6.0))
             .pt(px(4.0))
+            .child(action_button(
+                if is_compare_open {
+                    l.t("收起核对", "Hide Compare")
+                } else {
+                    l.t("核对依据", "Compare Evidence")
+                },
+                is_compare_open,
+                move || {
+                    if is_compare_open {
+                        store.m2.close_today_comparison();
+                    } else {
+                        let paths = store.paths.get_untracked();
+                        store
+                            .m2
+                            .open_today_comparison(paths, item_for_compare.clone());
+                    }
+                },
+            ))
             .child(action_button(l.t("维持", "Maintain"), false, move || {
                 dispatch_resolution(store, &key_m, &tick_m, ReviewResolution::Maintain, "");
             }))
@@ -454,6 +481,11 @@ fn render_review_item_card(store: AppStore, item: &TodayReviewItem, l: UiLang) -
                 },
             )),
     );
+
+    if is_compare_open {
+        row =
+            row.child(crate::views::today_review_compare_view::render_comparison_drawer(store, l));
+    }
 
     row
 }

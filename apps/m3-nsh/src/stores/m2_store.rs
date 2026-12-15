@@ -7,7 +7,9 @@
 use crate::stores::async_bridge::{can_open_duckdb_read_only, run_blocking_result};
 use m3_core::discovery::{self, DiscoveryFeed, DiscoveryOptions};
 use m3_core::store::WorkspacePaths;
-use m3_core::today_review::{self, ReviewResolution, TodayReviewQueue};
+use m3_core::today_review::{
+    self, ReviewResolution, TodayEvidenceComparison, TodayReviewItem, TodayReviewQueue,
+};
 use m3_core::understanding::{self, CompanyUnderstandingRecord};
 use m3_core::valuation_plan::{self, CompanyValuationHistory};
 use nsh_core::prelude::*;
@@ -44,6 +46,14 @@ pub struct M2Store {
     pub today_review_error: Signal<Option<String>>,
     today_review_gen: Signal<u64>,
     workspace_epoch: Signal<u64>,
+
+    // ── P4 A4: Side-by-Side Evidence Comparison Drawer ───────────────────────
+    pub today_compare_item_key: Signal<Option<String>>,
+    pub today_compare_focused_key: Signal<Option<String>>,
+    pub today_compare_data: Signal<Option<TodayEvidenceComparison>>,
+    pub today_compare_loading: Signal<bool>,
+    pub today_compare_error: Signal<Option<String>>,
+    today_compare_gen: Signal<u64>,
 }
 
 impl Default for M2Store {
@@ -80,6 +90,13 @@ impl M2Store {
             today_review_error: signal(None),
             today_review_gen: signal(0),
             workspace_epoch: signal(0),
+
+            today_compare_item_key: signal(None),
+            today_compare_focused_key: signal(None),
+            today_compare_data: signal_with(None, SignalEquals::Never),
+            today_compare_loading: signal(false),
+            today_compare_error: signal(None),
+            today_compare_gen: signal(0),
         }
     }
 
@@ -110,6 +127,14 @@ impl M2Store {
         self.today_review.set(None);
         self.today_review_error.set(None);
         self.today_review_loading.set(false);
+
+        self.today_compare_gen
+            .set(self.today_compare_gen.get_untracked().wrapping_add(1));
+        self.today_compare_item_key.set(None);
+        self.today_compare_focused_key.set(None);
+        self.today_compare_data.set(None);
+        self.today_compare_loading.set(false);
+        self.today_compare_error.set(None);
 
         self.clear_company_m2_state();
         self.hydrate_startup(paths, initial_ticker);
@@ -404,5 +429,120 @@ impl M2Store {
                 }
             },
         );
+    }
+
+    /// Opens the A4 side-by-side evidence comparison drawer for `item`, loading its exact bound
+    /// historical judgment, historical valuation plan, and evidence snapshot metadata off-thread.
+    ///
+    /// Preserves focus on `item.item_key` and never resolves or dismisses the review item.
+    pub fn open_today_comparison(self, paths: WorkspacePaths, item: TodayReviewItem) {
+        let next_gen = self.today_compare_gen.get_untracked().wrapping_add(1);
+        let expected_epoch = self.workspace_epoch.get_untracked();
+        let expected_key = item.item_key.clone();
+        self.today_compare_gen.set(next_gen);
+        self.today_compare_focused_key
+            .set(Some(expected_key.clone()));
+        self.today_compare_item_key.set(Some(expected_key.clone()));
+        self.today_compare_data.set(None);
+        self.today_compare_loading.set(true);
+        self.today_compare_error.set(None);
+
+        run_blocking_result(
+            move || {
+                today_review::load_today_evidence_comparison(&paths, &item)
+                    .map_err(|err| format!("{err:#}"))
+            },
+            move |res| {
+                if self.today_compare_gen.get_untracked() != next_gen
+                    || self.workspace_epoch.get_untracked() != expected_epoch
+                    || self.today_compare_item_key.get_untracked().as_deref()
+                        != Some(expected_key.as_str())
+                {
+                    return;
+                }
+                self.today_compare_loading.set(false);
+                match res {
+                    Ok(comparison) => {
+                        self.today_compare_data.set(Some(comparison));
+                        self.today_compare_error.set(None);
+                    }
+                    Err(err) => {
+                        self.today_compare_error.set(Some(err));
+                    }
+                }
+            },
+        );
+    }
+
+    /// Closes the A4 evidence comparison drawer while keeping focus on the same review item
+    /// (`today_compare_focused_key`) and NEVER auto-resolving or dismissing it.
+    pub fn close_today_comparison(self) {
+        self.today_compare_gen
+            .set(self.today_compare_gen.get_untracked().wrapping_add(1));
+        self.today_compare_item_key.set(None);
+        self.today_compare_data.set(None);
+        self.today_compare_loading.set(false);
+        self.today_compare_error.set(None);
+    }
+
+    /// Dispatches a resolution action from inside the A4 evidence comparison drawer only after
+    /// verifying that the drawer is still open for the exact same `item_key`, `ticker`,
+    /// `judgment_version`, and `plan_version` present in the live `today_review` queue.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_from_today_comparison(
+        self,
+        paths: WorkspacePaths,
+        comparison: TodayEvidenceComparison,
+        resolution: ReviewResolution,
+        note: String,
+        universe_syncing: Signal<bool>,
+        inbox_catching_up: Signal<bool>,
+    ) -> Result<(), String> {
+        let open_key = self.today_compare_item_key.get_untracked();
+        if open_key.as_deref() != Some(comparison.item_key.as_str()) {
+            let msg = format!(
+                "stale comparison window: active drawer `{}` does not match `{}`",
+                open_key.as_deref().unwrap_or("<closed>"),
+                comparison.item_key
+            );
+            self.today_compare_error.set(Some(msg.clone()));
+            return Err(msg);
+        }
+
+        let Some(queue) = self.today_review.get_untracked() else {
+            let msg = "cannot resolve from comparison: Today review queue is not loaded".to_owned();
+            self.today_compare_error.set(Some(msg.clone()));
+            return Err(msg);
+        };
+        let Some(active_item) = queue
+            .pending_items
+            .iter()
+            .find(|item| item.item_key == comparison.item_key)
+        else {
+            let msg = format!(
+                "stale comparison window: review item `{}` is no longer pending",
+                comparison.item_key
+            );
+            self.today_compare_error.set(Some(msg.clone()));
+            return Err(msg);
+        };
+
+        if let Err(err) = today_review::verify_comparison_action_guard(&comparison, active_item) {
+            let msg = format!("{err:#}");
+            self.today_compare_error.set(Some(msg.clone()));
+            return Err(msg);
+        }
+
+        self.close_today_comparison();
+        self.resolve_today_item(
+            paths,
+            comparison.item_key,
+            comparison.ticker,
+            resolution,
+            note,
+            universe_syncing,
+            inbox_catching_up,
+        );
+        Ok(())
     }
 }
