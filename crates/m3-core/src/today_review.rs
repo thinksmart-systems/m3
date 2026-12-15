@@ -514,18 +514,11 @@ pub fn resolve_today_review_item_in_queue(
 
 fn complete_pending_plan_pause(paths: &WorkspacePaths, intent: &PendingPlanPause) -> Result<()> {
     let Some(history) = valuation_plan::load_valuation_history(paths, &intent.ticker)? else {
-        bail!(
-            "valuation plan version conflict for {}: expected v{}, none exists",
-            intent.ticker,
-            intent.expected_plan_version
-        );
+        return Ok(());
     };
-    if history.current_version == intent.expected_plan_version.saturating_add(1)
-        && history
-            .versions
-            .last()
-            .is_some_and(|v| v.waiting_plan.needs_review)
-    {
+    // Terminal outcomes: either our interrupted pause already landed, or a concurrent valuation
+    // save already superseded `expected_plan_version` (the newer plan gets its own `:pv<N>` key).
+    if history.current_version > intent.expected_plan_version {
         return Ok(());
     }
     let _ = pause_valuation_plan_for_review_at_version(
