@@ -179,11 +179,14 @@ m3 study show roic-1
 
 - 只验证回放选中的披露版本。样本及其后续 ROIC 分别引用有受保护 SEC Company Facts 原件的快照。快照的最新年报须匹配股票代码、`FYyyyy` 标签及披露日期（该年报各字段最晚的 `filed`）。后续快照必须属于同一 CIK、报告期更晚，且观测日期匹配后续披露日。`revision` 是同日排序号，具体版本由快照 ID 及原件摘要标识。
 - 内核校验快照、原件 SHA-256、XBRL 来源和日期，复算全部已填财务指标，按 Decimal 精确比较。五年平均 ROIC 与每股严格股东盈余取年报口径。增量 ROIC 用连续两年 NOPAT 差额除以正的投入资本增量再乘 100，净债务除以非零 EBIT 得到负债倍数。不要传入四舍五入后的展示值。
-- 缺少任一必要 ID 时，`scope_limitations` 指明样本及缺失的证据，结论为 `inconclusive_data_limited`，完整覆盖声明不能豁免。声明的快照无效、缺原件、日期或数值不符则拒绝追加。每次运行的 `observation_provenance` 按快照 ID 保存 CIK、报告期末、披露日、`source_sha256`、`xbrl_tags`（含组合标签表达式）、快照内容摘要 `calculation_record_sha256` 及计算器版本。`input_sha256` 仅标识导入文件。
+- 缺少任一必要 ID 时，`scope_limitations` 指明样本及缺失的证据，结论为 `inconclusive_data_limited`，完整覆盖声明不能豁免。声明的快照无效、缺原件、日期或数值不符则拒绝追加。每次运行的 `observation_provenance` 按快照 ID 保存 CIK、报告期末、披露日、`source_sha256`、`xbrl_tags`（含组合标签表达式）、快照内容摘要 `calculation_record_sha256` 及计算器版本。
 - 以 `TICKER/报告期` 为样本，取截止日（含）前最新披露，同日取最大修订号。筛选条件取交集，除示例外可用 `min_owner_earnings_per_share`、`max_net_debt_to_ebit`，均含边界。退市和后续经营结果只用于复查。所有样本均为 `eligible_for_personal_portfolio=false`，不写个人名单或模拟组合。
 - 后续 ROIC 达到 `--good-roic` 视为经营良好，观察日期必须晚于截止日。分别统计两组漏选和误判。`no_fewer_errors` 比较两项合计，`no_fewer_misses`、`no_fewer_false_positives` 分别只比漏选、误判。变体严格减少所选错误才为 `supported`，持平或增加为 `falsified`。不计算价格收益或交易成本。
-- 仅在已核实该研究所有输入覆盖历史成员和退市公司时，登记时分别加 `--complete-universe` 和 `--complete-delisted`。缺任一声明、提供 `--scope-limitation <TEXT>`、无可见样本、缺必要指标或后续结果，均标记 `scope_limited=true` 和 `inconclusive_data_limited`。
-- 日期窗口含两端，保留期位于研究期之后或作为末段。截止日、所选样本的后续结果或退市日期触及保留期起点，或显式传入 `--inspect-holdout`，均永久记录首次查看时间。同一研究用 `run --variant-rule '<JSON>'` 调参。受保护的 `workbench/method_studies/<ID>.json` 保留登记、每次有效输入、文件摘要、版本、规则和全部结论，`show` 展示完整历史。ID 限 1–96 个 ASCII 字母、数字、下划线或连字符。
+- 历史成员名单和退市覆盖须分别登记 `--complete-universe --universe-evidence '<JSON>'` 与 `--complete-delisted --delisted-evidence '<JSON>'`。两个引用各用 `{"source_ref":"归档路径或版本标识","sha256":"原件的 64 位十六进制摘要"}`。内核保存引用，只校验来源非空和摘要格式。须自行核对原件、时点和覆盖范围。只传声明、缺少有效引用、提供 `--scope-limitation <TEXT>`、无可见样本、缺必要指标或后续结果，均为 `scope_limited=true` 和 `inconclusive_data_limited`。
+- 日期窗口含两端，保留期位于研究期之后或作为末段。默认拒绝保留期内的截止日。对更早的筛选，保留期内的后续结果和退市日期均返回 `null`，不核验隐藏的快照，不计入误判、漏选或退市名单。隐藏的结果按未知处理。此时 `input_sha256` 仅对可见的选中记录计算。即使此前已开启，省略开启参数仍会遮蔽本次输入。
+- 确定要查看时执行 `m3 study run roic-1 --input-file filings.json --as-of 2024-03-31 --open-holdout`（别名 `--inspect-holdout`）。此时 `input_sha256` 对完整文件计算。只有首次开启的 `discipline` 为 `independent_holdout`，其余均为 `exploratory`，包括再次开启和使用 `--variant-rule` 调参。独立性与证据是否充分分别判断。开启在快照核验前记账，核验失败也会消耗首次查看机会。
+- `workbench/method_studies/_holdout_ledger.json` 按问题、假设、保留期和保留期观测的 SHA-256 指纹记录访问。问题和假设统一小写并合并空白。登记时尚无样本，同一问题、假设与保留期沿用首次查看时间及 `holdout_inspected=true`，换 ID 或样本也不能重置。旧记录中已查看的保留期继续有效，旧运行默认按探索解释。
+- `workbench/method_studies/<ID>.json` 保留登记、每次有效输入、摘要、版本、规则和结论，`show` 展示完整历史。ID 限 1–96 个 ASCII 字母、数字、下划线或连字符，保留名 `_holdout_ledger` 不区分大小写。
 
 #### `m3 universe` 子命令契约
 

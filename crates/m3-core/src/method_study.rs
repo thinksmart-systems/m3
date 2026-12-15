@@ -20,6 +20,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[path = "method_study_holdout.rs"]
+mod holdout;
+
 fn date(s: &str) -> Result<()> {
     ensure!(
         s.len() == 10 && s.parse::<NaiveDate>().is_ok_and(|d| d.to_string() == s),
@@ -99,6 +102,15 @@ pub enum FailureCriteria {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct CoverageEvidence {
+    #[serde(default)]
+    pub source_ref: String,
+    #[serde(default)]
+    pub sha256: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MethodStudyRegistration {
     pub study_id: String,
     pub question: String,
@@ -110,8 +122,34 @@ pub struct MethodStudyRegistration {
     pub good_roic: Decimal,
     pub date_window: DateWindow,
     pub holdout_window: DateWindow,
+    #[serde(default)]
+    pub universe_evidence: Option<CoverageEvidence>,
+    #[serde(default)]
+    pub delisted_evidence: Option<CoverageEvidence>,
     pub scope_limitations: Vec<String>,
     pub created_at_ms: u64,
+}
+
+impl MethodStudyRegistration {
+    fn coverage_limits(&self) -> Vec<String> {
+        let mut limits = self.scope_limitations.clone();
+        for (kind, evidence) in [
+            ("point-in-time universe roster", &self.universe_evidence),
+            ("delisted companies", &self.delisted_evidence),
+        ] {
+            if !evidence.as_ref().is_some_and(|e| {
+                !e.source_ref.trim().is_empty()
+                    && e.sha256.len() == 64
+                    && e.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            }) {
+                let reason = format!("missing or invalid {kind} evidence (source_ref and SHA-256)");
+                if !limits.contains(&reason) {
+                    limits.push(reason);
+                }
+            }
+        }
+        limits
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,7 +164,7 @@ pub struct OperatingOutcome {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PointInTimeObservation {
+pub struct PointInTimeObservation<O = OperatingOutcome> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_snapshot_id: Option<String>,
     pub ticker: Ticker,
@@ -144,7 +182,7 @@ pub struct PointInTimeObservation {
     pub owner_earnings_per_share: Option<Decimal>,
     #[serde(default, with = "serde_decimal_opt")]
     pub net_debt_to_ebit: Option<Decimal>,
-    pub subsequent_operating_outcome: Option<OperatingOutcome>,
+    pub subsequent_operating_outcome: Option<O>,
 }
 
 /// Produced only from verified evidence, never from caller-supplied hashes or tag names.
@@ -364,11 +402,18 @@ pub fn select_point_in_time_observations<'a>(
     observations: &'a [PointInTimeObservation],
     as_of_date: &str,
 ) -> Result<Vec<&'a PointInTimeObservation>> {
-    fn rank(o: &PointInTimeObservation) -> (&str, u32) {
+    select(observations, as_of_date)
+}
+
+fn select<'a, O>(
+    observations: &'a [PointInTimeObservation<O>],
+    as_of_date: &str,
+) -> Result<Vec<&'a PointInTimeObservation<O>>> {
+    fn rank<O>(o: &PointInTimeObservation<O>) -> (&str, u32) {
         (&o.disclosed_at_date, o.revision)
     }
     date(as_of_date)?;
-    let mut latest: BTreeMap<_, &PointInTimeObservation> = BTreeMap::new();
+    let mut latest: BTreeMap<_, &PointInTimeObservation<O>> = BTreeMap::new();
     let mut seen = std::collections::HashSet::new();
     for row in observations {
         date(&row.disclosed_at_date)?;
@@ -422,6 +467,8 @@ pub struct OperatingSummary {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MethodStudyRun {
+    #[serde(default)]
+    pub discipline: RunDiscipline,
     pub recorded_at_ms: u64,
     pub code_version: String,
     pub as_of_date: String,
@@ -446,6 +493,14 @@ pub struct MethodStudyRun {
     pub experiment_outcome: ExperimentOutcome,
 }
 
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunDiscipline {
+    #[default]
+    Exploratory,
+    IndependentHoldout,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MethodStudy {
@@ -462,12 +517,10 @@ fn compare(reg: &MethodStudyRegistration, run: &mut MethodStudyRun) -> Result<()
     if run.observations.is_empty() {
         run.scope_limitations.push("no visible filings".into());
     }
-    let holdout = &reg.holdout_window.start_date;
     for row in &run.observations {
         let id = format!("{}/{}", row.ticker, row.fiscal_period);
         if let Some(day) = &row.delisted_at_date {
             date(day)?;
-            run.inspected_holdout_this_run |= day >= holdout;
             run.delisted_included.push(id.clone());
         }
         let baseline = reg.baseline_rule.matches(row);
@@ -490,7 +543,6 @@ fn compare(reg: &MethodStudyRegistration, run: &mut MethodStudyRun) -> Result<()
             outcome.observed_at_date > run.as_of_date,
             "{id}: outcome must follow as-of"
         );
-        run.inspected_holdout_this_run |= &outcome.observed_at_date >= holdout;
         let good = outcome.roic >= reg.good_roic;
         if good {
             summary.good += 1;
@@ -554,7 +606,8 @@ fn directory(paths: &WorkspacePaths) -> Result<PathBuf> {
 
 fn study_path(paths: &WorkspacePaths, id: &str) -> Result<PathBuf> {
     ensure!(
-        (1..=96).contains(&id.len())
+        !id.eq_ignore_ascii_case(holdout::LEDGER_ID)
+            && (1..=96).contains(&id.len())
             && id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
@@ -612,11 +665,13 @@ pub fn register_study(
     }
     let _lock = write_lock(paths)?;
     ensure!(!guarded(&path, false)?, "study already registered");
+    reg.scope_limitations = reg.coverage_limits();
+    let prior = holdout::Ledger::load(paths)?.first_access(&reg)?;
     reg.created_at_ms = store::now_ms();
     let study = MethodStudy {
         registration: reg,
-        holdout_inspected: false,
-        holdout_inspected_at_ms: None,
+        holdout_inspected: prior.is_some(),
+        holdout_inspected_at_ms: prior,
         runs: vec![],
     };
     store::write_json_atomic(&path, &study)?;
@@ -624,17 +679,31 @@ pub fn register_study(
 }
 
 pub fn load_study(paths: &WorkspacePaths, id: &str) -> Result<MethodStudy> {
+    let _lock = write_lock(paths)?;
+    read_study(paths, id, &holdout::Ledger::load(paths)?)
+}
+
+fn read_study(paths: &WorkspacePaths, id: &str, ledger: &holdout::Ledger) -> Result<MethodStudy> {
     let path = study_path(paths, id)?;
     ensure!(guarded(&path, false)?, "unknown study {id}");
-    let study: MethodStudy = store::read_json(&path)?;
+    let mut study: MethodStudy = store::read_json(&path)?;
     ensure!(study.registration.study_id == id, "study id mismatch");
-    let mut first = None;
+    let prior = ledger.first_access(&study.registration)?;
+    let mut viewed = false;
+    let mut local_first = None;
     for run in &study.runs {
         if run.inspected_holdout_this_run {
-            first.get_or_insert(run.recorded_at_ms);
+            local_first.get_or_insert(run.recorded_at_ms);
+        }
+        if run.discipline == RunDiscipline::IndependentHoldout {
+            ensure!(
+                !viewed && run.inspected_holdout_this_run && Some(run.recorded_at_ms) == prior,
+                "invalid independent holdout"
+            );
         }
         ensure!(
-            run.holdout_inspected == first.is_some()
+            (!viewed && !run.inspected_holdout_this_run || run.holdout_inspected)
+                && (!run.holdout_inspected || study.holdout_inspected)
                 && !run.eligible_for_personal_portfolio
                 && run
                     .observations
@@ -642,11 +711,23 @@ pub fn load_study(paths: &WorkspacePaths, id: &str) -> Result<MethodStudy> {
                     .all(|row| !row.eligible_for_personal_portfolio),
             "invalid study history"
         );
+        viewed = run.holdout_inspected;
     }
+    // Multiple legacy IDs may each have recorded a different local first look.
     ensure!(
-        study.holdout_inspected_at_ms == first && study.holdout_inspected == first.is_some(),
+        study.holdout_inspected == study.holdout_inspected_at_ms.is_some(),
         "invalid holdout history"
     );
+    if study.holdout_inspected {
+        ensure!(
+            prior.is_some()
+                && (study.holdout_inspected_at_ms == prior
+                    || study.holdout_inspected_at_ms == local_first),
+            "invalid first holdout access"
+        );
+    }
+    study.holdout_inspected = prior.is_some();
+    study.holdout_inspected_at_ms = prior;
     Ok(study)
 }
 
@@ -662,6 +743,9 @@ pub fn list_studies(paths: &WorkspacePaths) -> Result<Vec<String>> {
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .context("invalid study filename")?;
+                if id == holdout::LEDGER_ID {
+                    continue;
+                }
                 study_path(paths, id)?;
                 ids.push(id.to_owned());
             }
@@ -676,14 +760,13 @@ pub fn run_study(
     id: &str,
     input: &[u8],
     as_of: &str,
-    inspect_holdout: bool,
+    open_holdout: bool,
     variant: Option<ScreenerRule>,
 ) -> Result<MethodStudyRun> {
     let path = study_path(paths, id)?;
-    let rows: Vec<PointInTimeObservation> = serde_json::from_slice(input)?;
-    let selected = select_point_in_time_observations(&rows, as_of)?;
     let _lock = write_lock(paths)?;
-    let mut study = load_study(paths, id)?;
+    let mut ledger = holdout::Ledger::load(paths)?;
+    let mut study = read_study(paths, id, &ledger)?;
     let reg = &study.registration;
     ensure!(
         reg.date_window.contains(as_of) || reg.holdout_window.contains(as_of),
@@ -691,19 +774,39 @@ pub fn run_study(
     );
     let variant_rule = variant.unwrap_or_else(|| reg.variant_rule.clone());
     variant_rule.validate()?;
+    let observations = holdout::visible_rows(input, as_of, &reg.holdout_window, open_holdout)?;
+    let discipline = if open_holdout && !study.holdout_inspected {
+        RunDiscipline::IndependentHoldout
+    } else {
+        RunDiscipline::Exploratory
+    };
     let mut run = MethodStudyRun {
+        discipline,
         recorded_at_ms: store::now_ms(),
         code_version: update::current_long_version().into(),
-        input_sha256: format!("{:x}", Sha256::digest(input)),
+        input_sha256: if open_holdout {
+            format!("{:x}", Sha256::digest(input))
+        } else {
+            holdout::digest(&observations)?
+        },
         as_of_date: as_of.into(),
-        observations: selected.into_iter().cloned().collect(),
+        observations,
         variant_rule,
         eligible_for_personal_portfolio: false,
-        scope_limitations: reg.scope_limitations.clone(),
-        inspected_holdout_this_run: inspect_holdout || reg.holdout_window.contains(as_of),
-        holdout_inspected: study.holdout_inspected,
+        // Recheck legacy registrations without rewriting their original declarations.
+        scope_limitations: reg.coverage_limits(),
+        inspected_holdout_this_run: open_holdout,
+        holdout_inspected: study.holdout_inspected || open_holdout,
         ..Default::default()
     };
+    if open_holdout {
+        // Reserve access before verification can disclose information, even on error.
+        ledger.record(reg, &run)?;
+        study
+            .holdout_inspected_at_ms
+            .get_or_insert(run.recorded_at_ms);
+        study.holdout_inspected = true;
+    }
     for row in &run.observations {
         verify_observation(
             paths,
@@ -719,13 +822,6 @@ pub fn run_study(
         })?;
     }
     compare(reg, &mut run)?;
-    if run.inspected_holdout_this_run {
-        study
-            .holdout_inspected_at_ms
-            .get_or_insert(run.recorded_at_ms);
-        study.holdout_inspected = true;
-        run.holdout_inspected = true;
-    }
     study.runs.push(run);
     store::write_json_atomic(&path, &study)?;
     study
@@ -756,7 +852,7 @@ mod tests {
             store::now_ms()
         ));
         let paths = WorkspacePaths::from_root(root);
-        let reg = serde_json::from_str(
+        let mut reg: MethodStudyRegistration = serde_json::from_str(
             r#"{
             "study_id":"test","question":"Fewer errors?","hypothesis_to_falsify":"Incremental wins",
             "baseline_rule":{"min_avg_5y_roic":15},"variant_rule":{"min_incremental_roic":10},
@@ -766,6 +862,12 @@ mod tests {
             "scope_limitations":[],"created_at_ms":0
         }"#,
         )?;
+        let evidence = |source: &str| CoverageEvidence {
+            source_ref: source.into(),
+            sha256: format!("{:x}", Sha256::digest(source)),
+        };
+        reg.universe_evidence = Some(evidence("historical roster"));
+        reg.delisted_evidence = Some(evidence("delisted issuers"));
         register_study(&paths, reg, complete, complete)?;
         Ok(paths)
     }
@@ -962,7 +1064,8 @@ mod tests {
         let p = fixture("history", true)?;
         let input = serde_json::to_vec(&provenanced(&p, 30)?)?;
         run_study(&p, "test", &input, MARCH, false, None)?;
-        run_study(&p, "test", b"[]", "2025-01-01", false, None)?;
+        assert!(run_study(&p, "test", b"[]", "2025-01-01", false, None).is_err());
+        run_study(&p, "test", b"[]", "2025-01-01", true, None)?;
         let tuned = ScreenerRule {
             min_incremental_roic: Some(Decimal::ZERO),
             ..Default::default()
@@ -970,6 +1073,7 @@ mod tests {
         for _ in 0..2 {
             let run = run_study(&p, "test", &input, MARCH, false, Some(tuned.clone()))?;
             assert!(run.holdout_inspected && !run.inspected_holdout_this_run);
+            assert_eq!(run.discipline, RunDiscipline::Exploratory);
             assert_eq!(run.found_by_both, ["OUT/FY2023"]);
         }
         let study = load_study(&p, "test")?;
@@ -989,6 +1093,207 @@ mod tests {
             Some(study.runs[1].recorded_at_ms)
         );
         assert!(register_study(&p, study.registration, true, true).is_err());
+        fs::remove_dir_all(p.repo_root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn march_screen_does_not_decode_or_publish_november_labels() -> Result<()> {
+        let p = fixture("seal", true)?;
+        let mut reg = load_study(&p, "test")?.registration;
+        reg.study_id = "audit".into();
+        reg.holdout_window = DateWindow {
+            start_date: "2024-10-01".into(),
+            end_date: "2024-12-31".into(),
+        };
+        register_study(&p, reg, true, true)?;
+        let mut input = serde_json::json!([{
+            "ticker":"OUT","fiscal_period":"FY23","disclosed_at_date":"2024-02-01","revision":1,
+            "avg_5y_roic":15,"incremental_roic":2,"delisted_at_date":"2024-10-01",
+            "subsequent_operating_outcome":{"observed_at_date":"2024-11-01","roic":16}
+        }]);
+        let replay = |v: &serde_json::Value, open| {
+            run_study(&p, "audit", &serde_json::to_vec(v)?, MARCH, open, None)
+        };
+        let sealed = replay(&input, false)?;
+        assert_eq!(sealed.discipline, RunDiscipline::Exploratory);
+        assert!(!sealed.holdout_inspected && !sealed.inspected_holdout_this_run);
+        assert!(
+            sealed.observations[0]
+                .subsequent_operating_outcome
+                .is_none()
+        );
+        assert!(sealed.observations[0].delisted_at_date.is_none());
+        assert!(
+            sealed.delisted_included.is_empty() && sealed.missed_good_businesses.variant.is_empty()
+        );
+        assert_eq!(sealed.operating_outcome_summary.unknown, 1);
+        assert_eq!(sealed.experiment_outcome, InconclusiveDataLimited);
+        let mut poison = input.clone();
+        poison[0]["subsequent_operating_outcome"]["roic"] = "not a decimal".into();
+        poison[0]["subsequent_operating_outcome"]["evidence_snapshot_id"] = "hidden-id".into();
+        assert_eq!(replay(&poison, false)?.input_sha256, sealed.input_sha256);
+        let study = load_study(&p, "audit")?;
+        assert_eq!(study.holdout_inspected_at_ms, None);
+        let history = serde_json::to_string(&study.runs)?;
+        for hidden in [
+            "2024-11-01",
+            "2024-10-01",
+            "hidden-id",
+            "missing outcome evidence",
+        ] {
+            assert!(!history.contains(hidden));
+        }
+        let opened = replay(&input, true)?;
+        assert_eq!(opened.discipline, RunDiscipline::IndependentHoldout);
+        assert_eq!(opened.operating_outcome_summary.good, 1);
+        assert_eq!(opened.missed_good_businesses.variant, ["OUT/FY23"]);
+        assert_eq!(opened.delisted_included, ["OUT/FY23"]);
+        input[0]["delisted_at_date"] = "2024-12-31".into();
+        let closed = replay(&input, false)?;
+        assert!(closed.holdout_inspected && closed.delisted_included.is_empty());
+        assert_eq!(closed.input_sha256, sealed.input_sha256);
+        fs::remove_dir_all(p.repo_root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn one_first_look_across_new_ids_preexisting_studies_and_tuning() -> Result<()> {
+        let p = fixture("reregister", true)?;
+        let register = |id: &str| {
+            let mut reg = load_study(&p, "test")?.registration;
+            reg.study_id = id.into();
+            reg.question = " FEWER   errors? ".into();
+            reg.hypothesis_to_falsify = "incremental   WINS".into();
+            register_study(&p, reg, true, true)
+        };
+        assert!(!register("early")?.holdout_inspected);
+        let rows = br#"[
+            {"ticker":"X","fiscal_period":"FY23","revision":1,"disclosed_at_date":"2024-02-01",
+             "subsequent_operating_outcome":{"observed_at_date":"2025-03-01","roic":"12.0"}},
+            {"ticker":"Y","fiscal_period":"FY23","revision":1,"disclosed_at_date":"2024-02-01",
+             "delisted_at_date":"2025-02-01"}]"#;
+        run_study(&p, "early", rows, MARCH, false, None)?;
+        let first = run_study(&p, "test", rows, MARCH, true, None)?;
+        assert_eq!(first.discipline, RunDiscipline::IndependentHoldout);
+        let new = register("late")?;
+        assert!(new.holdout_inspected);
+        assert_eq!(new.holdout_inspected_at_ms, Some(first.recorded_at_ms));
+        let mut reordered: Vec<PointInTimeObservation> = serde_json::from_slice(rows)?;
+        reordered.reverse();
+        let input = serde_json::to_vec(&reordered)?;
+        for id in ["early", "late", "test"] {
+            let tweak = ScreenerRule {
+                min_incremental_roic: Some(Decimal::ONE),
+                ..Default::default()
+            };
+            let next = run_study(&p, id, &input, MARCH, true, Some(tweak))?;
+            assert!(next.holdout_inspected && next.inspected_holdout_this_run);
+            assert_eq!(next.discipline, RunDiscipline::Exploratory);
+            assert_eq!(
+                load_study(&p, id)?.holdout_inspected_at_ms,
+                Some(first.recorded_at_ms)
+            );
+        }
+        let ledger = directory(&p)?.join("_holdout_ledger.json");
+        let entries: BTreeMap<String, serde_json::Value> = store::read_json(&ledger)?;
+        assert_eq!(entries.len(), 1);
+        assert!(
+            entries
+                .keys()
+                .all(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+        );
+        assert!(register("_HOLDOUT_LEDGER").is_err());
+        assert_eq!(list_studies(&p)?, ["early", "late", "test"]);
+        fs::remove_dir_all(p.repo_root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_opening_reserves_access_before_snapshot_verification() -> Result<()> {
+        let p = fixture("failed-open", true)?;
+        let input = br#"[{
+            "ticker":"OUT","fiscal_period":"FY23","disclosed_at_date":"2024-02-01","revision":1,
+            "subsequent_operating_outcome":{"observed_at_date":"2025-01-01",
+                "roic":16,"evidence_snapshot_id":"missing"}
+        }]"#;
+        let sealed = run_study(&p, "test", input, MARCH, false, None)?;
+        assert!(!sealed.holdout_inspected);
+        assert!(run_study(&p, "test", input, MARCH, true, None).is_err());
+        let study = load_study(&p, "test")?;
+        assert!(study.holdout_inspected);
+        assert_eq!(study.runs.len(), 1);
+        let retry = run_study(&p, "test", FILINGS, MARCH, true, None)?;
+        assert_eq!(retry.discipline, RunDiscipline::Exploratory);
+        fs::remove_dir_all(p.repo_root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_implicit_inspection_and_flags_survive_upgrade_conservatively() -> Result<()> {
+        let p = fixture("legacy", true)?;
+        run_study(&p, "test", FILINGS, MARCH, true, None)?;
+        let path = study_path(&p, "test")?;
+        let mut old: serde_json::Value = store::read_json(&path)?;
+        let registration = old["registration"]
+            .as_object_mut()
+            .context("registration")?;
+        registration.remove("universe_evidence");
+        registration.remove("delisted_evidence");
+        old["runs"][0]
+            .as_object_mut()
+            .context("run")?
+            .remove("discipline");
+        store::write_json_atomic(&path, &old)?;
+        fs::remove_file(directory(&p)?.join("_holdout_ledger.json"))?;
+        let mut reg = load_study(&p, "test")?.registration;
+        reg.study_id = "new".into();
+        assert!(register_study(&p, reg, true, true)?.holdout_inspected);
+        let input = serde_json::to_vec(&provenanced(&p, 2)?)?;
+        let run = run_study(&p, "test", &input, MARCH, true, None)?;
+        assert_eq!(run.discipline, RunDiscipline::Exploratory);
+        assert_eq!(run.experiment_outcome, InconclusiveDataLimited);
+        assert!(
+            load_study(&p, "test")?
+                .registration
+                .scope_limitations
+                .is_empty()
+        );
+        fs::remove_dir_all(p.repo_root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn coverage_flags_alone_cannot_upgrade_verified_filings() -> Result<()> {
+        let p = fixture("coverage", true)?;
+        let input = serde_json::to_vec(&provenanced(&p, 2)?)?;
+        for id in ["absent", "bad_hash", "blank_ref"] {
+            let mut reg = load_study(&p, "test")?.registration;
+            reg.study_id = id.into();
+            match id {
+                "bad_hash" => {
+                    reg.universe_evidence.as_mut().context("roster")?.sha256 = "g".repeat(64)
+                }
+                "blank_ref" => {
+                    reg.delisted_evidence
+                        .as_mut()
+                        .context("delistings")?
+                        .source_ref = " ".into()
+                }
+                _ => {
+                    reg.universe_evidence = None;
+                    reg.delisted_evidence = None;
+                }
+            }
+            register_study(&p, reg, true, true)?;
+            let run = run_study(&p, id, &input, MARCH, false, None)?;
+            assert!(run.scope_limited);
+            assert_eq!(
+                run.scope_limitations.len(),
+                if id == "absent" { 2 } else { 1 }
+            );
+            assert_eq!(run.experiment_outcome, InconclusiveDataLimited);
+        }
         fs::remove_dir_all(p.repo_root)?;
         Ok(())
     }
@@ -1022,6 +1327,12 @@ mod tests {
         use std::os::unix::fs::symlink;
         let p = fixture("links", true)?;
         let dir = directory(&p)?;
+        let ledger = dir.join("_holdout_ledger.json");
+        fs::remove_file(&ledger)?;
+        symlink("test.json", &ledger)?;
+        assert!(run_study(&p, "test", FILINGS, MARCH, true, None).is_err());
+        assert!(list_studies(&p).is_err());
+        fs::remove_file(ledger)?;
         symlink("test.json", dir.join("alias.json"))?;
         assert!(load_study(&p, "alias").is_err());
         assert!(list_studies(&p).is_err());

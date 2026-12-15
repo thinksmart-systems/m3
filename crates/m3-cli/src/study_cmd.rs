@@ -25,7 +25,10 @@ pub(crate) fn cmd_study(paths: &WorkspacePaths, args: &[String]) -> Result<Value
     let mut opts = BTreeMap::new();
     while let Some(key) = args.next() {
         let value = match key {
-            "--inspect-holdout" | "--complete-universe" | "--complete-delisted" => "",
+            "--open-holdout"
+            | "--inspect-holdout"
+            | "--complete-universe"
+            | "--complete-delisted" => "",
             _ => args
                 .next()
                 .with_context(|| format!("missing value for {key}"))?,
@@ -49,6 +52,14 @@ pub(crate) fn cmd_study(paths: &WorkspacePaths, args: &[String]) -> Result<Value
                     .map_err(anyhow::Error::msg)?,
                 date_window: window(required("--date-window")?)?,
                 holdout_window: window(required("--holdout-window")?)?,
+                universe_evidence: opts
+                    .remove("--universe-evidence")
+                    .map(serde_json::from_str)
+                    .transpose()?,
+                delisted_evidence: opts
+                    .remove("--delisted-evidence")
+                    .map(serde_json::from_str)
+                    .transpose()?,
                 scope_limitations: opts
                     .remove("--scope-limitation")
                     .into_iter()
@@ -64,14 +75,15 @@ pub(crate) fn cmd_study(paths: &WorkspacePaths, args: &[String]) -> Result<Value
         "run" => {
             let path = required("--input-file")?;
             let as_of = required("--as-of")?;
-            let inspect = opts.remove("--inspect-holdout").is_some();
+            let open_holdout = opts.remove("--open-holdout").is_some()
+                || opts.remove("--inspect-holdout").is_some();
             let variant = opts
                 .remove("--variant-rule")
                 .map(serde_json::from_str)
                 .transpose()?;
             ensure!(opts.is_empty(), "unexpected flags: {:?}", opts.keys());
             let input = std::fs::read(path).with_context(|| format!("read {path}"))?;
-            serde_json::to_value(run_study(paths, id, &input, as_of, inspect, variant)?)?
+            serde_json::to_value(run_study(paths, id, &input, as_of, open_holdout, variant)?)?
         }
         _ => bail!("invalid study command, see m3 help study"),
     };
@@ -96,14 +108,21 @@ mod tests {
             --baseline-rule {"min_avg_5y_roic":10} --variant-rule {"min_incremental_roic":10}
             --date-window 2024-01-01..2024-12-31 --holdout-window 2024-10-01..2024-12-31
             --failure-criteria no_fewer_errors --good-roic 10 --complete-universe --complete-delisted"#;
-        cli(register)?;
+        let registered = cli(register)?;
+        assert_eq!(
+            registered["data"]["registration"]["scope_limitations"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
+        );
         assert_eq!(cli("study list")?["data"]["studies"], json!(["abc"]));
         let input = p.repo_root.join("input.json");
         std::fs::write(
             &input,
             r#"[{"ticker":"X","fiscal_period":"FY23","revision":1,
             "disclosed_at_date":"2024-02-01","avg_5y_roic":12,"incremental_roic":0,
-            "subsequent_operating_outcome":{"observed_at_date":"2024-10-05","roic":2}}]"#,
+            "delisted_at_date":"2024-12-31",
+            "subsequent_operating_outcome":{"observed_at_date":"2024-11-05","roic":2}}]"#,
         )?;
         let run = format!(
             "study run abc --as-of 2024-03-01 --input-file {}",
@@ -120,11 +139,17 @@ mod tests {
                 .to_string()
                 .contains("missing filing evidence_snapshot_id")
         );
+        assert_eq!(result["data"]["false_positives"]["baseline"], json!([]));
+        assert_eq!(result["data"]["delisted_included"], json!([]));
+        assert_eq!(result["data"]["holdout_inspected"], false);
+        assert_eq!(result["data"]["discipline"], "exploratory");
+        let opened = cli(&format!("{run} --open-holdout"))?;
+        assert_eq!(opened["data"]["discipline"], "independent_holdout");
         assert_eq!(
-            result["data"]["false_positives"]["baseline"],
+            opened["data"]["false_positives"]["baseline"],
             json!(["X/FY23"])
         );
-        assert_eq!(result["data"]["holdout_inspected"], true);
+        assert_eq!(opened["data"]["delisted_included"], json!(["X/FY23"]));
         cli(&format!(
             r#"{run} --inspect-holdout --variant-rule {{"min_incremental_roic":0}}"#
         ))?;
@@ -135,10 +160,28 @@ mod tests {
             study["data"]["runs"][1]["experiment_outcome"],
             "inconclusive_data_limited"
         );
-        assert_eq!(study["data"]["runs"][1]["found_by_both"], json!(["X/FY23"]));
+        assert_eq!(study["data"]["runs"][2]["discipline"], "exploratory");
+        assert_eq!(study["data"]["runs"][2]["found_by_both"], json!(["X/FY23"]));
         assert_eq!(
-            study["data"]["runs"][1]["eligible_for_personal_portfolio"],
+            study["data"]["runs"][2]["eligible_for_personal_portfolio"],
             false
+        );
+        let evidence = format!(
+            r#"{{"source_ref":"archive/roster","sha256":"{}"}}"#,
+            "a".repeat(64)
+        );
+        let other = cli(&format!(
+            "{} --universe-evidence {evidence} --delisted-evidence {evidence}",
+            register.replace("abc", "other")
+        ))?;
+        assert_eq!(other["data"]["holdout_inspected"], true);
+        assert_eq!(
+            other["data"]["registration"]["scope_limitations"],
+            json!([])
+        );
+        assert_eq!(
+            cli("study list")?["data"]["studies"],
+            json!(["abc", "other"])
         );
         std::fs::remove_dir_all(p.repo_root)?;
         Ok(())
