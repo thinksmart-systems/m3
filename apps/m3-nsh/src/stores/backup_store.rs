@@ -197,12 +197,18 @@ fn collect_rejections(paths: &WorkspacePaths) -> Result<Vec<RejectionFingerprint
             let wl = store::load_watchlist(paths)
                 .with_context(|| format!("failed to read watchlist {}", wl_path.display()))?;
             for company in wl.companies {
-                if company.bucket == Bucket::TooHard {
-                    out.push(RejectionFingerprint {
+                match company.bucket {
+                    Bucket::TooHard => out.push(RejectionFingerprint {
                         source: "watchlist_too_hard",
                         key: company.ticker,
                         reason: company.too_hard_reason.unwrap_or_default(),
-                    });
+                    }),
+                    Bucket::Out => out.push(RejectionFingerprint {
+                        source: "watchlist_out",
+                        key: company.ticker,
+                        reason: company.too_hard_reason.unwrap_or_default(),
+                    }),
+                    _ => {}
                 }
             }
         }

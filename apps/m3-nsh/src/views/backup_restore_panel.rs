@@ -453,6 +453,7 @@ fn render_backup_and_restore_card(store: AppStore) -> View {
         let l = store.lang.get();
         let backup_busy = store.backup.backup_busy.get();
         let restore_busy = store.backup.restore_busy.get();
+        let create_report = store.backup.backup_create_report.get();
         let verify_report = store.backup.backup_verify_report.get();
         let backup_err = store.backup.backup_error.get();
         let restore_checklist = store.backup.restore_checklist.get();
@@ -728,6 +729,26 @@ fn render_backup_and_restore_card(store: AppStore) -> View {
                         reveal_workspace_dir(&reveal_dir);
                     })),
             );
+        }
+
+        if let Some(ref created) = create_report
+            && created.skipped_symlinks > 0
+        {
+            body = body.child(render_fail_closed_banner(
+                l.t(
+                    "备份不完整提示：已跳过符号链接",
+                    "Incomplete Backup Warning: Symlinks Skipped",
+                ),
+                &format!(
+                    "{} {} {}",
+                    l.t("备份过程跳过了", "Backup skipped"),
+                    created.skipped_symlinks,
+                    l.t(
+                        "个符号链接；这些链接指向的内容未包含在备份中，恢复时不会还原。",
+                        "symlink(s) under protected paths; linked targets are not included in this bundle and will not be restored."
+                    )
+                ),
+            ));
         }
 
         if let Some(ref err) = backup_err {
