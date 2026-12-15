@@ -165,7 +165,24 @@ pub fn default_workspace_dir() -> Result<PathBuf> {
     Ok(M3Paths::resolve()?.default_workspace_dir())
 }
 
-/// Reject symlinked workspace directories or files and initialize an empty workspace if missing.
+thread_local! {
+    static INITIALIZE_OWNER_FILES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Keep synchronous research-only commands from seeding personal files when
+/// workspace resolution falls back to the default directory on first launch.
+pub fn without_owner_initialization<T>(operation: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INITIALIZE_OWNER_FILES.set(self.0);
+        }
+    }
+    let _restore = Restore(INITIALIZE_OWNER_FILES.replace(false));
+    operation()
+}
+
+/// Reject symlinked workspace directories and normally seed missing owner files.
 pub fn ensure_initialized_workspace(root: &Path) -> Result<PathBuf> {
     ensure!(
         !root.as_os_str().is_empty(),
@@ -198,6 +215,9 @@ pub fn ensure_initialized_workspace(root: &Path) -> Result<PathBuf> {
         }
     }
 
+    if !INITIALIZE_OWNER_FILES.get() {
+        return Ok(root.to_path_buf());
+    }
     std::fs::create_dir_all(workbench_dir.join("dossiers")).with_context(|| {
         format!(
             "create workspace dossiers directory `{}`",

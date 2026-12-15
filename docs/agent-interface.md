@@ -177,6 +177,8 @@ m3 study register --id roic-1 --question '五年均值会漏掉经营恶化吗�
 m3 study run roic-1 --input-file filings.json --as-of 2024-03-31
 m3 study list
 m3 study show roic-1
+m3 study inspect roic-1
+m3 study inspect roic-1 --attempt 1 --rule baseline --bucket missed
 ```
 
 `filings.json` 是按披露版本提供的数组。下例用占位 ID 演示格式，请用 `m3 evidence list <TICKER>` 和 `m3 evidence show <SNAPSHOT_ID>` 核对并替换为本地快照 ID。省略 ID 可以试跑，但只能得到资料受限的结论。ROIC 用百分点，金额用每股报告货币，净债务比用倍数。
@@ -199,6 +201,23 @@ m3 study show roic-1
 - 确定要查看时执行 `m3 study run roic-1 --input-file filings.json --as-of 2024-03-31 --open-holdout`（别名 `--inspect-holdout`）。此时 `input_sha256` 对完整文件计算。只有首次开启的 `discipline` 为 `independent_holdout`，其余均为 `exploratory`，包括再次开启和使用 `--variant-rule` 调参。独立性与证据是否充分分别判断。首次开启时，内核先选定披露版本并将查看时间写入共享账本和研究记录，再解析后续结果。解析或快照核验失败仍会消耗首次查看机会，失败时不追加运行结论。
 - `workbench/method_studies/_holdout_ledger.json` 按问题、假设、保留期和保留期观测的 SHA-256 指纹记录访问。问题和假设统一小写并合并空白。登记时尚无样本，同一问题、假设与保留期沿用首次查看时间及 `holdout_inspected=true`，换 ID 或样本也不能重置。旧记录中已查看的保留期继续有效，旧运行默认按探索解释。
 - `workbench/method_studies/<ID>.json` 保留登记、每次有效输入、摘要、版本、规则和结论，`show` 展示完整历史。ID 限 1–96 个 ASCII 字母、数字、下划线或连字符，保留名 `_holdout_ledger` 不区分大小写。
+
+##### 复查单次比较
+
+`m3 study inspect <STUDY_ID> [--attempt <N>] [--bucket selected|mis_selected|missed|unknown] [--rule baseline|variant]` 默认查看最近一次成功保存的运行，按当次 `variant` 展示全部四类案例。`--attempt` 从 1 开始。切换到 `baseline` 只改变分类依据。每条 `data.cases[]` 都展示两条规则的 `passed` 和逐项 `checks`（指标、实际值、比较符、阈值和是否通过）。缺指标时对应结果为 `null`。
+
+先按 `data.as_of_date` 核对披露日、财期、修订号、当时的指标、`evidence_snapshot_id` 和 `filing_provenance.source_sha256`。再看 `subsequent_operating_outcome` 的日期和 ROIC、`outcome_provenance` 与 `delisted_at_date`。只引用该次运行保存的证据，不读取今天的财报，不计算股价收益。
+
+| `bucket` | 复查依据 |
+|---|---|
+| `selected` | 通过筛选，后续 ROIC 达到登记的 `good_roic` |
+| `mis_selected` | 通过筛选，后续 ROIC 未达标或截止日后有可见退市记录 |
+| `missed` | 未通过筛选，后续 ROIC 达标且未见后续退市记录 |
+| `unknown` | 缺当期财报来源、所选规则的必要指标或足够的后续证据，缺口见 `evidence_gaps` |
+
+后续退市优先于 ROIC，沿用输入中的退市记录，须自行核对退市原件。未通过且经营未达标或随后退市的样本只计入 `data.correct_rejections`。复查不改写原运行的 ROIC 统计、结论或保留期访问记录。
+
+`inspect` 不开启保留期。探索轮次（包括重复开启）不展示保留期内的结果、对应快照来源和退市日期。封存时缺少可见结果会同时标记 `holdout_sealed`，不推断隐藏记录是否存在。研究结果固定为 `eligible_for_personal_portfolio=false`、`never_writes_investable_list=true`，不改动观察名单、本人理解或模拟组合。
 
 #### `m3 universe` 子命令契约
 
