@@ -588,6 +588,55 @@ fn audit_rejects_wrong_ticker_or_fabricated_key_and_pauses_plan_on_reject() -> R
     );
     let _ = fs::remove_dir_all(&stale_paths.repo_root);
 
+    // 5. Interrupted rejection (ledger + pending_plan_pauses written, process died before plan
+    //    pause ran) recovers cleanly on retry without losing the rejection audit record.
+    let crash_paths = temp_ws("audit-02-crash-recover");
+    let _ = seed_qinghe_plan(&crash_paths)?;
+    let crash_key = "plan_due:QINGHE:valuation_plan:price_reached:jv0:pv1";
+    let mut partial = TodayReviewLedger::default();
+    let rec = ReviewResolutionRecord {
+        item_key: crash_key.to_owned(),
+        ticker: "QINGHE".to_owned(),
+        resolution: ReviewResolution::Reject,
+        note: "crash before pause".to_owned(),
+        resolved_at_ms: now,
+    };
+    partial
+        .resolutions
+        .insert(crash_key.to_owned(), rec.clone());
+    partial.resolution_history.push(rec);
+    partial.pending_plan_pauses.insert(
+        crash_key.to_owned(),
+        PendingPlanPause {
+            ticker: "QINGHE".to_owned(),
+            expected_plan_version: 1,
+            reason: "Owner rejected review item: crash before pause".to_owned(),
+        },
+    );
+    write_json_atomic(&today_reviews_path(&crash_paths), &partial)?;
+    let recovered = resolve_today_review_item(
+        &crash_paths,
+        crash_key,
+        "QINGHE",
+        ReviewResolution::Reject,
+        "crash before pause",
+    )?;
+    assert_eq!(recovered.resolved_at_ms, now);
+    let after_ledger = load_today_review_ledger(&crash_paths)?;
+    assert!(after_ledger.pending_plan_pauses.is_empty());
+    let after_plan = valuation_plan::load_valuation_history(&crash_paths, "QINGHE")?
+        .context("expected paused QINGHE plan")?;
+    assert_eq!(after_plan.current_version, 2);
+    assert!(
+        after_plan
+            .versions
+            .last()
+            .context("expected v2")?
+            .waiting_plan
+            .needs_review
+    );
+    let _ = fs::remove_dir_all(&crash_paths.repo_root);
+
     let _ = fs::remove_dir_all(&paths.repo_root);
     Ok(())
 }
