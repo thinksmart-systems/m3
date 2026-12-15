@@ -549,7 +549,14 @@ pub fn evaluate_operating_conditions_with_options(
     let mut challenged = Vec::new();
     for condition in conditions {
         let verdict = evaluate(&condition, all.get(&condition.metric));
-        if matches!(verdict, OperatingConditionVerdict::PremiseChallenged { .. }) {
+        if matches!(verdict, OperatingConditionVerdict::PremiseChallenged { .. })
+            && !crate::today_review::is_operating_challenge_resolved(
+                paths,
+                &ticker,
+                &condition.condition_id,
+                &verdict,
+            )?
+        {
             challenged.push(condition.condition_id.clone());
         }
         results.push(OperatingConditionResult {

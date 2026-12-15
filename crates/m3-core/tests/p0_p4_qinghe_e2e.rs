@@ -799,6 +799,34 @@ fn operating_monitor_preserves_challenged_history_and_distinct_condition_ids() -
             .needs_review
     );
 
+    // Re-evaluating the EXACT same already-resolved observations MUST NOT re-pause revised v2!
+    let repeat_same = evaluate_operating_conditions(
+        &paths,
+        "QHMS",
+        &[MetricObservation {
+            ticker: "QHMS".to_owned(),
+            metric: OperatingMetricKind::CapexToOcf,
+            fiscal_period: "2026Q2".to_owned(),
+            disclosed_at_date: "2026-08-12".to_owned(),
+            value: Some(Decimal::new(72, 2)),
+            source_sha256: "e".repeat(64),
+            source_ref: "2026Q2 10-Q".to_owned(),
+        }],
+        now + 3_500,
+    )?;
+    assert_eq!(repeat_same.paused_plan_version, None);
+    let plan_after_repeat = load_valuation_history(&paths, "QHMS")?
+        .context("expected unpaused v2 after repeat check")?;
+    assert_eq!(plan_after_repeat.current_version, 2);
+    assert!(
+        !plan_after_repeat
+            .versions
+            .last()
+            .context("expected v2")?
+            .waiting_plan
+            .needs_review
+    );
+
     let intact_report = evaluate_operating_conditions(
         &paths,
         "QHMS",

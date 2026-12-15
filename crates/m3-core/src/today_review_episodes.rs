@@ -478,12 +478,9 @@ fn encode_condition_source_id(condition_id: &str) -> String {
     out
 }
 
-fn challenged_verdict_to_signal(
-    ticker: &str,
-    condition_id: &str,
-    checked_at_ms: u64,
-    verdict: &OperatingConditionVerdict,
-) -> Option<ReviewFilingSignal> {
+/// Deterministic `source_revision` fingerprint over all material fields of a `PremiseChallenged`
+/// verdict so distinct observations from the same source document never collide.
+pub(crate) fn operating_challenge_revision(verdict: &OperatingConditionVerdict) -> Option<String> {
     let OperatingConditionVerdict::PremiseChallenged {
         prior_assumption,
         observed_value,
@@ -494,8 +491,6 @@ fn challenged_verdict_to_signal(
     else {
         return None;
     };
-    let source_id = encode_condition_source_id(condition_id);
-    let sha_prefix: String = source_sha256.chars().take(16).collect();
     let mut hasher = Sha256::new();
     hasher.update(source_sha256.as_bytes());
     hasher.update(b"\0");
@@ -514,7 +509,53 @@ fn challenged_verdict_to_signal(
         use std::fmt::Write as _;
         let _ = write!(&mut fp_hex, "{byte:02x}");
     }
-    let source_revision = format!("verdict_{fp_hex}");
+    Some(format!("verdict_{fp_hex}"))
+}
+
+/// Returns true when the exact `(ticker, condition_id, verdict_fingerprint)` operating challenge
+/// already has a completed (non-pending-pause) owner resolution in `workbench/today_reviews.json`.
+pub(crate) fn is_operating_challenge_resolved(
+    paths: &WorkspacePaths,
+    ticker: &str,
+    condition_id: &str,
+    verdict: &OperatingConditionVerdict,
+) -> Result<bool> {
+    let Some(source_revision) = operating_challenge_revision(verdict) else {
+        return Ok(false);
+    };
+    let ledger = crate::today_review::load_today_review_ledger(paths)?;
+    let source_id = encode_condition_source_id(condition_id);
+    let prefix = format!(
+        "operating_change:{}:{}:{}:jv",
+        ticker.trim().to_ascii_uppercase(),
+        source_id.trim(),
+        source_revision.trim()
+    );
+    Ok(ledger
+        .resolutions
+        .keys()
+        .any(|k| k.starts_with(&prefix) && !ledger.pending_plan_pauses.contains_key(k)))
+}
+
+fn challenged_verdict_to_signal(
+    ticker: &str,
+    condition_id: &str,
+    checked_at_ms: u64,
+    verdict: &OperatingConditionVerdict,
+) -> Option<ReviewFilingSignal> {
+    let OperatingConditionVerdict::PremiseChallenged {
+        prior_assumption,
+        observed_value,
+        threshold,
+        evidence_ref,
+        source_sha256,
+    } = verdict
+    else {
+        return None;
+    };
+    let source_id = encode_condition_source_id(condition_id);
+    let sha_prefix: String = source_sha256.chars().take(16).collect();
+    let source_revision = operating_challenge_revision(verdict)?;
     let evidence = match threshold {
         Some(t) => format!(
             "observed={} vs threshold={} ({evidence_ref}; sha256={sha_prefix})",

@@ -34,6 +34,7 @@ use crate::valuation_plan::{
 #[path = "today_review_episodes.rs"]
 mod episodes;
 pub use episodes::PriceEpisodeState;
+pub(crate) use episodes::is_operating_challenge_resolved;
 use episodes::{
     PriceEpisodeObservation, apply_price_episode_observations, build_plan_trigger_item,
     confirmed_judgment_version, serde_decimal_str, serde_opt_decimal_str,
