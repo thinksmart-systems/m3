@@ -23,6 +23,14 @@ use crate::lake::{LakeDb, UniverseFilter, UniverseRow, UniverseSortBy, UniverseS
 use crate::model::serde_decimal;
 use crate::store::WorkspacePaths;
 
+pub use crate::discovery_excerpts::{
+    DISCOVERY_NOTES_FILENAME, DeferralRecord, DiscoveryCandidateStatus, DiscoveryMode,
+    DiscoveryNotesStore, DiscoveryOpenQuestion, ExcerptLookup, MissingExcerpt,
+    PrimarySourceExcerpt, clear_discovery_deferral, defer_discovery_candidate,
+    discovery_notes_path, load_discovery_notes, load_primary_source_excerpt,
+    save_discovery_open_question,
+};
+
 const DEFAULT_DISCOVERY_LIMIT: usize = 5;
 const MIN_COMPLETE_YEARS: usize = 3;
 const MIN_QUALITY_ROIC_PCT: i64 = 12;
