@@ -38,6 +38,8 @@ struct ValuationEditorState {
     willing_price: Signal<String>,
     alert_price: Signal<String>,
     waiting_reason: Signal<String>,
+    preserved_expires_at_ms: Signal<Option<u64>>,
+    preserved_needs_review: Signal<bool>,
     submitting: Signal<bool>,
     form_error: Signal<Option<String>>,
 }
@@ -57,6 +59,8 @@ impl ValuationEditorState {
             willing_price: signal(String::new()),
             alert_price: signal(String::new()),
             waiting_reason: signal(String::new()),
+            preserved_expires_at_ms: signal(None),
+            preserved_needs_review: signal(false),
             submitting: signal(false),
             form_error: signal(None),
         }
@@ -83,6 +87,8 @@ impl ValuationEditorState {
         self.willing_price.set(String::new());
         self.alert_price.set(String::new());
         self.waiting_reason.set(String::new());
+        self.preserved_expires_at_ms.set(None);
+        self.preserved_needs_review.set(false);
         self.submitting.set(false);
         self.form_error.set(None);
     }
@@ -108,6 +114,8 @@ impl ValuationEditorState {
             self.willing_price.set(String::new());
             self.alert_price.set(String::new());
             self.waiting_reason.set(String::new());
+            self.preserved_expires_at_ms.set(None);
+            self.preserved_needs_review.set(false);
             return;
         };
 
@@ -176,6 +184,10 @@ impl ValuationEditorState {
         );
         self.waiting_reason
             .set(latest.waiting_plan.waiting_reason.clone());
+        self.preserved_expires_at_ms
+            .set(latest.waiting_plan.expires_at_ms);
+        self.preserved_needs_review
+            .set(latest.waiting_plan.needs_review);
     }
 
     fn verify_bound_ticker(self, active_ticker: &str) -> Result<String, String> {
@@ -243,10 +255,10 @@ impl ValuationEditorState {
                 willing_price,
                 alert_price,
                 waiting_reason,
-                expires_at_ms: None,
+                expires_at_ms: self.preserved_expires_at_ms.get_untracked(),
                 linked_judgment_version,
                 evidence_snapshot_id: None,
-                needs_review: false,
+                needs_review: self.preserved_needs_review.get_untracked(),
             },
             formula_description: None,
         })
@@ -1113,6 +1125,58 @@ mod tests {
             assert!(!editor.open.get_untracked());
             assert!(editor.willing_price.get_untracked().is_empty());
             assert!(editor.cons_oe.get_untracked().is_empty());
+            assert_eq!(editor.preserved_expires_at_ms.get_untracked(), None);
+            assert!(!editor.preserved_needs_review.get_untracked());
         });
+    }
+
+    #[test]
+    fn valuation_editor_preserves_paused_and_expiration_guards_across_edits() {
+        let (root, paths) = temp_workspace("preserve_guards");
+        let paths_clone = paths.clone();
+
+        run_in_core(move || {
+            let v1_req = SaveValuationPlanRequest {
+                ticker: "MSFT".to_owned(),
+                expected_version: 0,
+                scenarios: vec![ValuationScenarioInput {
+                    label: "conservative".to_owned(),
+                    per_share_owner_earnings: Some(Decimal::from(12)),
+                    multiple: Some(Decimal::from(20)),
+                    assumptions_source: "10-K".to_owned(),
+                    maintenance_capex_note: None,
+                }],
+                waiting_plan: OwnerWaitingPlan {
+                    willing_price: Some(Decimal::from(220)),
+                    alert_price: None,
+                    waiting_reason: "Original thesis".to_owned(),
+                    expires_at_ms: Some(1_900_000_000_000),
+                    linked_judgment_version: None,
+                    evidence_snapshot_id: None,
+                    needs_review: true,
+                },
+                formula_description: None,
+            };
+            valuation_plan::save_valuation_plan(&paths_clone, &v1_req).expect("save v1");
+            let hist_v1 = valuation_plan::load_valuation_history(&paths_clone, "MSFT")
+                .expect("load v1")
+                .expect("hist exists");
+
+            // Open editor for MSFT, update only waiting_reason, and save v2.
+            let editor = ValuationEditorState::new("MSFT");
+            editor.seed_from_history("MSFT", Some(&hist_v1));
+            editor
+                .waiting_reason
+                .set("Added note while still pending operating review".to_owned());
+            let v2_req = editor
+                .build_save_request("MSFT", None)
+                .expect("build v2 req");
+            let v2 = valuation_plan::save_valuation_plan(&paths_clone, &v2_req).expect("save v2");
+            assert_eq!(v2.version, 2);
+            assert!(v2.waiting_plan.needs_review);
+            assert_eq!(v2.waiting_plan.expires_at_ms, Some(1_900_000_000_000));
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
