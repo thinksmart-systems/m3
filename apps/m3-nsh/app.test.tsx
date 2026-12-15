@@ -8,12 +8,12 @@ test("M3 shell renders 3 converged primary entries, honest empty state, and sett
 
   // Converged 3-entry primary navigation (locale-safe for Zh & En hosts)
   expect(blob).toMatch(/今天|Today/);
-  expect(blob).toMatch(/公司|Companies/);
-  expect(blob).toMatch(/组合与复盘|Portfolio/);
+  expect(blob).toMatch(/公司|Company/);
+  expect(blob).toMatch(/组合与复盘|Portfolio & Review/);
 
   // Today daily review queue & honest NotStarted discovery state in empty workspace
   expect(blob).toMatch(/今天 · 日常复查队列|Today · Daily Review Queue/);
-  expect(blob).toMatch(/尚未开始扫描|Not Started|Not started/i);
+  expect(blob).toMatch(/尚未开始扫描|Not Scanned Yet/);
   expect(blob).toMatch(/核对依据|Compare Evidence/);
 
   // Settings shortcut accessible from shell chrome
@@ -23,7 +23,7 @@ test("M3 shell renders 3 converged primary entries, honest empty state, and sett
 test("M3 shell switches primary views and opens Settings without crashing", async () => {
   const app = await open(".", { platform: "macos", width: 1380, height: 880 });
 
-  for (const label of [/公司|Companies/, /组合与复盘|Portfolio/, /今天|Today/]) {
+  for (const label of [/^公司$|^Company$/, /^组合与复盘$|^Portfolio & Review$/, /^今天$|^Today$/]) {
     const text = app.texts().find((t) => label.test(t));
     expect(text).toBeTruthy();
     if (text) {
