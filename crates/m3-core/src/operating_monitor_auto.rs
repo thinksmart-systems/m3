@@ -129,6 +129,7 @@ struct FingerprintInput<'a> {
     verified_snapshot_ids: &'a [String],
     evaluated_observations: &'a [MetricObservation],
     active_understanding_version: Option<u64>,
+    active_understanding_eligible: bool,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -438,8 +439,13 @@ pub fn auto_check_operating_conditions_with_options(
     let canonical_ticker = Ticker::parse(ticker)?.into_inner();
     let extracted = extract_verified_owner_earnings_per_share(paths, &canonical_ticker)?;
     let conditions = list_operating_conditions(paths, &canonical_ticker)?;
-    let active_understanding_version = understanding::load_understanding(paths, &canonical_ticker)?
+    let understanding_rec = understanding::load_understanding(paths, &canonical_ticker)?;
+    let active_understanding_version = understanding_rec
+        .as_ref()
         .and_then(|rec| rec.history.last().map(|v| v.version));
+    let active_understanding_eligible = understanding_rec
+        .as_ref()
+        .is_some_and(understanding::is_owner_eligible);
     let current_plan_version = valuation_plan::load_valuation_history(paths, &canonical_ticker)?
         .map(|h| h.current_version);
 
@@ -449,6 +455,7 @@ pub fn auto_check_operating_conditions_with_options(
         verified_snapshot_ids: &extracted.verified_snapshot_ids,
         evaluated_observations: &extracted.evaluated_observations,
         active_understanding_version,
+        active_understanding_eligible,
     })
     .context("serialize auto-check fingerprint")?;
     let evaluation_fingerprint = sha256_hex(&fp_payload);
@@ -796,6 +803,30 @@ mod tests {
                 .current_version,
             2
         );
+
+        // Revoking judgment v1 flips active eligibility without incrementing `version`;
+        // auto_check MUST invalidate the cached fingerprint and re-evaluate A1 stale links.
+        understanding::revoke_understanding(
+            &p,
+            "QHMS",
+            1,
+            understanding::JudgmentOrigin::HumanDirect,
+            "Premise invalidated",
+        )?;
+        let after_revoke = auto_check_operating_conditions(&p, "QHMS", NOW_2025 + 120_000)?;
+        assert!(!after_revoke.idempotent_noop);
+        assert_ne!(
+            after_revoke.evaluation_fingerprint,
+            first.evaluation_fingerprint
+        );
+        assert!(
+            after_revoke
+                .monitor_report
+                .results
+                .iter()
+                .all(|r| r.stale_judgment_link_note.is_some())
+        );
+        assert!(after_revoke.monitor_report.active_challenges.is_empty());
 
         fs::remove_dir_all(p.repo_root)?;
         Ok(())
