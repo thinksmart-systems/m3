@@ -51,6 +51,9 @@ pub use coverage::{
 mod episodes;
 pub use episodes::PriceEpisodeState;
 pub(crate) use episodes::is_operating_challenge_resolved;
+
+#[path = "today_review_revise.rs"]
+mod revise;
 use episodes::{
     PriceEpisodeObservation, apply_price_episode_observations, build_plan_trigger_item,
     confirmed_judgment_version, serde_decimal_str, serde_opt_decimal_str,
@@ -133,6 +136,12 @@ pub struct ReviewResolutionRecord {
         with = "serde_opt_decimal_str"
     )]
     pub observed_price: Option<Decimal>,
+    /// Linked newer confirmed understanding version when `resolution == ReviewResolution::Revise`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revised_understanding_version: Option<u64>,
+    /// Linked newer valuation plan version when `resolution == ReviewResolution::Revise`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revised_valuation_plan_version: Option<u64>,
 }
 
 /// Durable write-ahead intent ensuring an interrupted `Reject` plan-pause can be safely replayed.
@@ -413,7 +422,7 @@ pub fn resolve_today_review_item(
             note,
         );
     }
-    let queue = build_today_review_from_workspace(paths, 0)?;
+    let queue = build_today_review_from_workspace_inner(paths, 0, false)?;
     resolve_today_review_item_in_queue(paths, &queue, &trimmed_key, ticker, resolution, note)
 }
 
@@ -450,63 +459,82 @@ pub fn resolve_today_review_item_in_queue(
             );
         }
 
-        let target = queue
-            .pending_items
-            .iter()
-            .find(|item| item.item_key == trimmed_key)
-            .with_context(|| {
-                format!(
-                    "review item `{trimmed_key}` does not exist as a pending item for {}",
-                    parsed_ticker.as_str()
-                )
-            })?;
-        ensure!(
-            target.ticker.eq_ignore_ascii_case(parsed_ticker.as_str()),
-            "ticker mismatch: queue item `{trimmed_key}` belongs to {}, not {}",
-            target.ticker,
-            parsed_ticker.as_str()
-        );
-        ensure!(
-            target.judgment_version == parsed_key.judgment_version
-                && target.plan_version == parsed_key.plan_version,
-            "version mismatch for review item `{trimmed_key}`"
-        );
-
-        let pause_intent = if resolution == ReviewResolution::Reject
-            && matches!(
-                target.category,
-                ReviewCategory::OperatingChange | ReviewCategory::PlanDueOrPriceReached
-            )
-            && target.plan_version > 0
+        let (alias_key, observed_price, pause_intent, revision_linkage) = if resolution
+            == ReviewResolution::Revise
         {
-            // Pre-check version before persisting ledger so stale rejections fail cleanly.
-            let history = valuation_plan::load_valuation_history(paths, parsed_ticker.as_str())?
+            let linkage = revise::validate_revise_linkage(
+                paths,
+                parsed_ticker.as_str(),
+                parsed_key.judgment_version,
+                parsed_key.plan_version,
+                trimmed_note,
+            )?;
+            let matched = revise::resolve_revise_target(paths, queue, trimmed_key, &parsed_key)?;
+            (matched.alias_key, matched.observed_price, None, linkage)
+        } else {
+            let target = queue
+                .pending_items
+                .iter()
+                .find(|item| item.item_key == trimmed_key)
                 .with_context(|| {
                     format!(
-                        "valuation plan version conflict for {}: expected v{}, none exists",
-                        parsed_ticker.as_str(),
-                        target.plan_version
+                        "review item `{trimmed_key}` does not exist as a pending item for {}",
+                        parsed_ticker.as_str()
                     )
                 })?;
             ensure!(
-                history.current_version == target.plan_version,
-                "valuation plan version conflict for {}: review targets plan v{}, current is v{}",
-                parsed_ticker.as_str(),
-                target.plan_version,
-                history.current_version
+                target.ticker.eq_ignore_ascii_case(parsed_ticker.as_str()),
+                "ticker mismatch: queue item `{trimmed_key}` belongs to {}, not {}",
+                target.ticker,
+                parsed_ticker.as_str()
             );
-            let reason = if trimmed_note.is_empty() {
-                format!("Owner rejected review item: {}", target.headline)
+            ensure!(
+                target.judgment_version == parsed_key.judgment_version
+                    && target.plan_version == parsed_key.plan_version,
+                "version mismatch for review item `{trimmed_key}`"
+            );
+            let pause_intent = if resolution == ReviewResolution::Reject
+                && matches!(
+                    target.category,
+                    ReviewCategory::OperatingChange | ReviewCategory::PlanDueOrPriceReached
+                )
+                && target.plan_version > 0
+            {
+                let history =
+                    valuation_plan::load_valuation_history(paths, parsed_ticker.as_str())?
+                        .with_context(|| {
+                            format!(
+                                "valuation plan version conflict for {}: expected v{}, none exists",
+                                parsed_ticker.as_str(),
+                                target.plan_version
+                            )
+                        })?;
+                ensure!(
+                    history.current_version == target.plan_version,
+                    "valuation plan version conflict for {}: review targets plan v{}, current is v{}",
+                    parsed_ticker.as_str(),
+                    target.plan_version,
+                    history.current_version
+                );
+                let reason = if trimmed_note.is_empty() {
+                    format!("Owner rejected review item: {}", target.headline)
+                } else {
+                    format!("Owner rejected review item: {trimmed_note}")
+                };
+                Some(PendingPlanPause {
+                    ticker: parsed_ticker.as_str().to_owned(),
+                    expected_plan_version: target.plan_version,
+                    reason,
+                })
             } else {
-                format!("Owner rejected review item: {trimmed_note}")
+                None
             };
-            Some(PendingPlanPause {
-                ticker: parsed_ticker.as_str().to_owned(),
-                expected_plan_version: target.plan_version,
-                reason,
-            })
-        } else {
-            None
+            (
+                None,
+                target.price_vs_willing.as_ref().map(|p| p.current_price),
+                pause_intent,
+                revise::RevisionLinkage::default(),
+            )
         };
 
         let record = ReviewResolutionRecord {
@@ -515,11 +543,18 @@ pub fn resolve_today_review_item_in_queue(
             resolution,
             note: trimmed_note.to_owned(),
             resolved_at_ms: now_ms(),
-            observed_price: target.price_vs_willing.as_ref().map(|p| p.current_price),
+            observed_price,
+            revised_understanding_version: revision_linkage.revised_understanding_version,
+            revised_valuation_plan_version: revision_linkage.revised_valuation_plan_version,
         };
         ledger
             .resolutions
             .insert(trimmed_key.to_owned(), record.clone());
+        if let Some(alias) = alias_key
+            && alias != trimmed_key
+        {
+            ledger.resolutions.insert(alias, record.clone());
+        }
         ledger.resolution_history.push(record.clone());
         if let Some(ref intent) = pause_intent {
             ledger
@@ -1215,6 +1250,14 @@ pub fn build_today_review_from_workspace(
     paths: &WorkspacePaths,
     current_ms: u64,
 ) -> Result<TodayReviewQueue> {
+    build_today_review_from_workspace_inner(paths, current_ms, true)
+}
+
+fn build_today_review_from_workspace_inner(
+    paths: &WorkspacePaths,
+    current_ms: u64,
+    persist_operating_pauses: bool,
+) -> Result<TodayReviewQueue> {
     replay_pending_plan_pauses(paths)?;
     let ts = if current_ms == 0 {
         now_ms()
@@ -1419,6 +1462,9 @@ pub fn build_today_review_from_workspace(
         ..TodayReviewInput::default()
     };
     let queue = build_today_review_queue(paths, &input)?;
+    if !persist_operating_pauses {
+        return Ok(queue);
+    }
     // Durably persist `needs_review = true` on any active valuation plan affected by an open
     // operating change so `m3 valuation show` enforces the exact same pause gate.
     let mut paused_any = false;

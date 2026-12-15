@@ -533,7 +533,7 @@ fn m2_today_review_loads_honest_coverage_and_persists_owner_resolution() {
             p_ov2,
             key_b.to_owned(),
             "MSFT".to_owned(),
-            ReviewResolution::Revise,
+            ReviewResolution::Maintain,
             "overlap-2".to_owned(),
             idle_a,
             idle_b,
@@ -689,6 +689,182 @@ fn a4_today_comparison_open_close_preserves_focus_keeps_unresolved_and_guards_st
     // Confirm nothing was written to workbench/today_reviews.json.
     let ledger = today_review::load_today_review_ledger(&paths).unwrap();
     assert!(ledger.resolutions.is_empty());
+
+    let _ = fs::remove_dir_all(&paths.repo_root);
+}
+
+#[test]
+fn a5_revise_flow_opens_editor_keeps_pending_on_draft_or_cancel_and_resolves_only_on_confirmed_change()
+ {
+    let paths = temp_empty_workspace("a5_real_revise_flow");
+    let _ = understanding::confirm_understanding(
+        &paths,
+        &ConfirmUnderstandingRequest {
+            ticker: "QHMS".to_owned(),
+            expected_version: 0,
+            origin: JudgmentOrigin::HumanDirect,
+            understanding: UnderstandingLevel::Understood,
+            willing_to_own: OwnershipWillingness::Yes,
+            notes: SixQuestionNotes {
+                how_it_makes_money: "v1 fees".to_owned(),
+                why_customers_stay: "v1 sticky".to_owned(),
+                why_competitors_cant_replace: "v1 scale".to_owned(),
+                where_cash_goes: "v1 stores".to_owned(),
+                management_trust: "v1 aligned".to_owned(),
+                falsification_facts: vec!["renewal < 85%".to_owned()],
+                next_question: Some("Check Q3 renewal".to_owned()),
+                ..SixQuestionNotes::default()
+            },
+            change_summary: "v1 confirm".to_owned(),
+            evidence_snapshot_id: None,
+        },
+    )
+    .unwrap();
+
+    let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
+    let m2_slot: Rc<RefCell<Option<M2Store>>> = Rc::new(RefCell::new(None));
+    let m2_init = m2_slot.clone();
+    let p1 = paths.clone();
+    run_in_core(&mut core, 1, move || {
+        let (_owner, m2) = create_root(M2Store::new);
+        m2.refresh_today_review(p1);
+        *m2_init.borrow_mut() = Some(m2);
+    });
+
+    let m2_poll = m2_slot.clone();
+    pump_until(&mut core, move |c| {
+        let ready = Rc::new(RefCell::new(false));
+        let r = ready.clone();
+        let m2 = m2_poll.borrow().unwrap();
+        run_in_core(c, 2, move || {
+            *r.borrow_mut() = !m2.today_review_loading.get_untracked()
+                && m2
+                    .today_review
+                    .get_untracked()
+                    .is_some_and(|q| q.pending_items.iter().any(|i| i.ticker == "QHMS"));
+        });
+        *ready.borrow()
+    });
+
+    // 1. Clicking Revise opens pending revision context WITHOUT resolving the item; cancelling keeps it pending.
+    let item_slot: Rc<RefCell<Option<today_review::TodayReviewItem>>> = Rc::new(RefCell::new(None));
+    let m2_rev = m2_slot.clone();
+    let item_save = item_slot.clone();
+    let p2 = paths.clone();
+    run_in_core(&mut core, 3, move || {
+        let m2 = m2_rev.borrow().unwrap();
+        let item = m2
+            .today_review
+            .get_untracked()
+            .unwrap()
+            .pending_items
+            .into_iter()
+            .find(|i| i.ticker == "QHMS")
+            .unwrap();
+        *item_save.borrow_mut() = Some(item.clone());
+        m2.start_today_revision(&item);
+        assert!(m2.pending_today_revision.get_untracked().is_some());
+
+        // Cancelling keeps item unresolved.
+        m2.cancel_today_revision();
+        assert!(m2.pending_today_revision.get_untracked().is_none());
+
+        // Re-start Revise, save a DRAFT (no confirmation), and verify non-advancing version does not resolve!
+        m2.start_today_revision(&item);
+        let idle = nsh_core::prelude::signal(false);
+        assert!(!m2.complete_pending_revision_after_understanding_confirm(
+            p2.clone(),
+            "QHMS",
+            1,
+            "still v1",
+            idle,
+            idle,
+        ));
+        // Wrong ticker confirmation also must not resolve QHMS's pending revision.
+        assert!(!m2.complete_pending_revision_after_understanding_confirm(
+            p2.clone(),
+            "OTHER",
+            2,
+            "other company",
+            idle,
+            idle,
+        ));
+        // Empty revision summary must not resolve.
+        assert!(!m2.complete_pending_revision_after_understanding_confirm(
+            p2, "QHMS", 2, "   ", idle, idle,
+        ));
+    });
+    assert!(
+        today_review::load_today_review_ledger(&paths)
+            .unwrap()
+            .resolutions
+            .is_empty()
+    );
+
+    // 2. Persist real confirmed judgment v2, then complete pending revision -> resolves ONCE with linked v2!
+    let _ = understanding::confirm_understanding_replacing(
+        &paths,
+        &ConfirmUnderstandingRequest {
+            ticker: "QHMS".to_owned(),
+            expected_version: 1,
+            origin: JudgmentOrigin::HumanDirect,
+            understanding: UnderstandingLevel::Understood,
+            willing_to_own: OwnershipWillingness::Yes,
+            notes: SixQuestionNotes {
+                how_it_makes_money: "v2 fees".to_owned(),
+                why_customers_stay: "v2 renewal checked".to_owned(),
+                why_competitors_cant_replace: "v2 scale".to_owned(),
+                where_cash_goes: "v2 stores".to_owned(),
+                management_trust: "v2 aligned".to_owned(),
+                falsification_facts: vec!["renewal < 85%".to_owned()],
+                next_question: Some("Check Q3 renewal".to_owned()),
+                ..SixQuestionNotes::default()
+            },
+            change_summary: "Updated renewal evidence in v2".to_owned(),
+            evidence_snapshot_id: None,
+        },
+    )
+    .unwrap();
+
+    let m2_done = m2_slot.clone();
+    let p3 = paths.clone();
+    run_in_core(&mut core, 4, move || {
+        let m2 = m2_done.borrow().unwrap();
+        let idle = nsh_core::prelude::signal(false);
+        assert!(m2.complete_pending_revision_after_understanding_confirm(
+            p3.clone(),
+            "QHMS",
+            2,
+            "Updated renewal evidence in v2",
+            idle,
+            idle,
+        ));
+        // Repeating completion is a no-op (pending revision already cleared).
+        assert!(!m2.complete_pending_revision_after_understanding_confirm(
+            p3,
+            "QHMS",
+            2,
+            "Updated renewal evidence in v2",
+            idle,
+            idle,
+        ));
+    });
+
+    let p_poll = paths.clone();
+    let expected_key = item_slot.borrow().as_ref().unwrap().item_key.clone();
+    let poll_key = expected_key.clone();
+    pump_until(&mut core, move |_| {
+        today_review::load_today_review_ledger(&p_poll)
+            .map(|l| l.resolutions.contains_key(&poll_key))
+            .unwrap_or(false)
+    });
+
+    let ledger = today_review::load_today_review_ledger(&paths).unwrap();
+    assert_eq!(ledger.resolution_history.len(), 1);
+    let rec = ledger.resolutions.get(&expected_key).unwrap();
+    assert_eq!(rec.resolution, ReviewResolution::Revise);
+    assert_eq!(rec.revised_understanding_version, Some(2));
+    assert_eq!(rec.note, "Updated renewal evidence in v2");
 
     let _ = fs::remove_dir_all(&paths.repo_root);
 }

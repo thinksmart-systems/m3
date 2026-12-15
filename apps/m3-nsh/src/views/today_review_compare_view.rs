@@ -5,7 +5,7 @@
 //! evidence gaps without ever auto-resolving or backfilling missing history.
 
 use crate::components::{action_button, badge_pill};
-use crate::stores::AppStore;
+use crate::stores::{AppStore, CompanyViewTab};
 use crate::theme::*;
 use m3_core::i18n::UiLang;
 use m3_core::today_review::{
@@ -514,15 +514,9 @@ fn render_guarded_actions(
             );
         }))
         .child(action_button(l.t("修订", "Revise"), false, move || {
-            let paths = store.paths.get_untracked();
-            let _ = store.m2.resolve_from_today_comparison(
-                paths,
-                cmp_r.clone(),
-                ReviewResolution::Revise,
-                String::new(),
-                store.universe_syncing,
-                store.inbox_catching_up,
-            );
+            if let Ok(ticker) = store.m2.start_revision_from_today_comparison(&cmp_r) {
+                store.open_company(&ticker, CompanyViewTab::FinancialsMemo);
+            }
         }))
         .child(action_button(l.t("否决", "Reject"), false, move || {
             let paths = store.paths.get_untracked();

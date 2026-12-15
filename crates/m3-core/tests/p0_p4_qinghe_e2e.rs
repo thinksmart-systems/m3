@@ -768,19 +768,6 @@ fn operating_monitor_preserves_challenged_history_and_distinct_condition_ids() -
         },
     )?;
     let q_with_plan = build_today_review_from_workspace(&paths, now + 2_500)?;
-    for item in q_with_plan
-        .pending_items
-        .iter()
-        .filter(|i| i.category == ReviewCategory::OperatingChange && i.ticker == "QHMS")
-    {
-        let _ = resolve_today_review_item(
-            &paths,
-            &item.item_key,
-            "QHMS",
-            ReviewResolution::Revise,
-            "Lowered willing price to reflect higher CapEx",
-        )?;
-    }
     let revised_v2 = save_valuation_plan(
         &paths,
         &SaveValuationPlanRequest {
@@ -804,6 +791,20 @@ fn operating_monitor_preserves_challenged_history_and_distinct_condition_ids() -
     )?;
     assert_eq!(revised_v2.version, 2);
     assert!(!revised_v2.waiting_plan.needs_review);
+    for item in q_with_plan
+        .pending_items
+        .iter()
+        .filter(|i| i.category == ReviewCategory::OperatingChange && i.ticker == "QHMS")
+    {
+        let rec = resolve_today_review_item(
+            &paths,
+            &item.item_key,
+            "QHMS",
+            ReviewResolution::Revise,
+            "Lowered willing price to reflect higher CapEx",
+        )?;
+        assert_eq!(rec.revised_valuation_plan_version, Some(2));
+    }
 
     let q_after_revise = build_today_review_from_workspace(&paths, now + 3_000)?;
     assert!(

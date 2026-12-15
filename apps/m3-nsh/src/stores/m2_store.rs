@@ -8,8 +8,22 @@ use crate::stores::async_bridge::{can_open_duckdb_read_only, run_blocking_result
 use m3_core::discovery::{self, DiscoveryFeed, DiscoveryOptions};
 use m3_core::store::WorkspacePaths;
 use m3_core::today_review::{
-    self, ReviewResolution, TodayEvidenceComparison, TodayReviewItem, TodayReviewQueue,
+    self, ReviewCategory, ReviewResolution, TodayEvidenceComparison, TodayReviewItem,
+    TodayReviewQueue,
 };
+
+/// Active "Revise" editor context started from a P4 Today review card (A5).
+///
+/// The review item stays pending until the owner actually confirms a newer understanding version
+/// or saves a newer valuation plan version with a non-empty revision reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingTodayRevision {
+    pub item_key: String,
+    pub ticker: String,
+    pub category: ReviewCategory,
+    pub prior_understanding_version: u64,
+    pub prior_valuation_plan_version: u64,
+}
 use m3_core::understanding::{self, CompanyUnderstandingRecord};
 use m3_core::valuation_plan::{self, CompanyValuationHistory};
 use nsh_core::prelude::*;
@@ -54,6 +68,9 @@ pub struct M2Store {
     pub today_compare_loading: Signal<bool>,
     pub today_compare_error: Signal<Option<String>>,
     today_compare_gen: Signal<u64>,
+
+    // ── P4 A5: Real Revise Flow (Pending Editor Context) ─────────────────────
+    pub pending_today_revision: Signal<Option<PendingTodayRevision>>,
 }
 
 impl Default for M2Store {
@@ -97,6 +114,8 @@ impl M2Store {
             today_compare_loading: signal(false),
             today_compare_error: signal(None),
             today_compare_gen: signal(0),
+
+            pending_today_revision: signal(None),
         }
     }
 
@@ -135,6 +154,7 @@ impl M2Store {
         self.today_compare_data.set(None);
         self.today_compare_loading.set(false);
         self.today_compare_error.set(None);
+        self.pending_today_revision.set(None);
 
         self.clear_company_m2_state();
         self.hydrate_startup(paths, initial_ticker);
@@ -544,5 +564,189 @@ impl M2Store {
             inbox_catching_up,
         );
         Ok(())
+    }
+
+    /// Starts the A5 "Revise" flow for `item`: records the pending revision context so the review
+    /// item stays unresolved until the human actually confirms a newer judgment or valuation plan.
+    pub fn start_today_revision(self, item: &TodayReviewItem) {
+        self.today_compare_focused_key
+            .set(Some(item.item_key.clone()));
+        self.pending_today_revision.set(Some(PendingTodayRevision {
+            item_key: item.item_key.clone(),
+            ticker: item.ticker.trim().to_ascii_uppercase(),
+            category: item.category,
+            prior_understanding_version: item.judgment_version,
+            prior_valuation_plan_version: item.plan_version,
+        }));
+    }
+
+    /// Starts the A5 "Revise" flow from inside the A4 comparison drawer after verifying that the
+    /// drawer is still open and matches the live pending item. Never resolves the item directly.
+    pub fn start_revision_from_today_comparison(
+        self,
+        comparison: &TodayEvidenceComparison,
+    ) -> Result<String, String> {
+        let open_key = self.today_compare_item_key.get_untracked();
+        if open_key.as_deref() != Some(comparison.item_key.as_str()) {
+            let msg = format!(
+                "stale comparison window: active drawer `{}` does not match `{}`",
+                open_key.as_deref().unwrap_or("<closed>"),
+                comparison.item_key
+            );
+            self.today_compare_error.set(Some(msg.clone()));
+            return Err(msg);
+        }
+        let Some(queue) = self.today_review.get_untracked() else {
+            let msg = "cannot start revision: Today review queue is not loaded".to_owned();
+            self.today_compare_error.set(Some(msg.clone()));
+            return Err(msg);
+        };
+        let Some(active_item) = queue
+            .pending_items
+            .iter()
+            .find(|item| item.item_key == comparison.item_key)
+        else {
+            let msg = format!(
+                "stale comparison window: review item `{}` is no longer pending",
+                comparison.item_key
+            );
+            self.today_compare_error.set(Some(msg.clone()));
+            return Err(msg);
+        };
+        if let Err(err) = today_review::verify_comparison_action_guard(comparison, active_item) {
+            let msg = format!("{err:#}");
+            self.today_compare_error.set(Some(msg.clone()));
+            return Err(msg);
+        }
+        self.close_today_comparison();
+        self.start_today_revision(active_item);
+        Ok(active_item.ticker.clone())
+    }
+
+    /// Cancels any active pending revision context without resolving or dismissing the Today item.
+    pub fn cancel_today_revision(self) {
+        self.pending_today_revision.set(None);
+    }
+
+    /// Returns the current workspace epoch for guarding async revision completion callbacks
+    /// across workspace switches.
+    pub fn current_workspace_epoch(self) -> u64 {
+        self.workspace_epoch.get_untracked()
+    }
+
+    /// Convenience hook called after `confirm_understanding_replacing` succeeds: guards against
+    /// workspace switches (`expected_root` + `expected_epoch`) before completing any matching
+    /// pending Today revision.
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_revision_from_record(
+        self,
+        live_paths: WorkspacePaths,
+        expected_root: &std::path::Path,
+        expected_epoch: u64,
+        updated: &CompanyUnderstandingRecord,
+        universe_syncing: Signal<bool>,
+        inbox_catching_up: Signal<bool>,
+    ) -> bool {
+        if live_paths.repo_root != expected_root
+            || self.workspace_epoch.get_untracked() != expected_epoch
+        {
+            return false;
+        }
+        let summary = updated
+            .history
+            .last()
+            .map(|v| v.change_summary.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                format!(
+                    "Confirmed revised understanding v{}",
+                    updated.current_version
+                )
+            });
+        self.complete_pending_revision_after_understanding_confirm(
+            live_paths,
+            &updated.ticker,
+            updated.current_version,
+            &summary,
+            universe_syncing,
+            inbox_catching_up,
+        )
+    }
+
+    /// Completes a matching pending Today revision after the human confirmed a genuinely newer
+    /// understanding version (`new_version > prior_understanding_version`) with a non-empty note.
+    ///
+    /// Draft saves, wrong-ticker confirmations, empty notes, or non-advancing versions are ignored
+    /// and leave the Today review item unresolved.
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_pending_revision_after_understanding_confirm(
+        self,
+        paths: WorkspacePaths,
+        ticker: &str,
+        new_confirmed_version: u64,
+        change_summary: &str,
+        universe_syncing: Signal<bool>,
+        inbox_catching_up: Signal<bool>,
+    ) -> bool {
+        let Some(pending) = self.pending_today_revision.get_untracked() else {
+            return false;
+        };
+        let norm_ticker = ticker.trim().to_ascii_uppercase();
+        let trimmed_note = change_summary.trim();
+        if pending.ticker != norm_ticker
+            || new_confirmed_version <= pending.prior_understanding_version
+            || trimmed_note.is_empty()
+        {
+            return false;
+        }
+        self.pending_today_revision.set(None);
+        self.resolve_today_item(
+            paths,
+            pending.item_key,
+            pending.ticker,
+            ReviewResolution::Revise,
+            trimmed_note.to_owned(),
+            universe_syncing,
+            inbox_catching_up,
+        );
+        true
+    }
+
+    /// Completes a matching pending Today revision after the human saved a genuinely newer
+    /// valuation plan version (`new_plan_version > prior_valuation_plan_version`) with a non-empty
+    /// revision reason.
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_pending_revision_after_valuation_save(
+        self,
+        paths: WorkspacePaths,
+        ticker: &str,
+        new_plan_version: u64,
+        reason: &str,
+        universe_syncing: Signal<bool>,
+        inbox_catching_up: Signal<bool>,
+    ) -> bool {
+        let Some(pending) = self.pending_today_revision.get_untracked() else {
+            return false;
+        };
+        let norm_ticker = ticker.trim().to_ascii_uppercase();
+        let trimmed_note = reason.trim();
+        if pending.ticker != norm_ticker
+            || new_plan_version <= pending.prior_valuation_plan_version
+            || trimmed_note.is_empty()
+        {
+            return false;
+        }
+        self.pending_today_revision.set(None);
+        self.resolve_today_item(
+            paths,
+            pending.item_key,
+            pending.ticker,
+            ReviewResolution::Revise,
+            trimmed_note.to_owned(),
+            universe_syncing,
+            inbox_catching_up,
+        );
+        true
     }
 }
