@@ -22,14 +22,22 @@ cp "$target_dir/release/m3-nsh" "$bundle/MacOS/m3-desktop"
 chmod 755 "$bundle/MacOS/m3-desktop"
 rm -f "$bundle/MacOS/m3-nsh" "$bundle/MacOS/m3" "$bundle/MacOS/m3-paper"
 
-if [ -n "${ALAN_BUNDLE_BIN:-}" ] || [ -n "${ALAN_BUNDLE_VERSION:-}" ]; then
+# Keep local builds offline unless a release was requested. Probe local installs
+# through the same gate as release archives (the Alan installer may use a symlink).
+if [[ -n "${ALAN_BUNDLE_BIN:-}" || -n "${ALAN_BUNDLE_VERSION:-}" || -n "${ALAN_BUNDLE_TAG:-}" ||
+      -n "${ALAN_BUNDLE_BASE_URL:-}" || -n "${ALAN_BUNDLE_SHA256:-}" ]]; then
   "$root_dir/scripts/fetch-alan-bundle.sh" --dest "$bundle/Resources/bin/alan"
-elif [ -x "${HOME:-}/.local/bin/alan" ]; then
-  cp "$HOME/.local/bin/alan" "$bundle/Resources/bin/alan"
-  chmod 755 "$bundle/Resources/bin/alan"
-elif command -v alan >/dev/null 2>&1; then
-  cp "$(command -v alan)" "$bundle/Resources/bin/alan"
-  chmod 755 "$bundle/Resources/bin/alan"
+else
+  local_alan="${HOME:-}/.local/bin/alan"
+  if [ ! -x "$local_alan" ]; then
+    local_alan="$(command -v alan || true)"
+  fi
+  if [ -n "$local_alan" ]; then
+    resolved="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$local_alan")"
+    ALAN_BUNDLE_BIN="$resolved" "$root_dir/scripts/fetch-alan-bundle.sh" --dest "$bundle/Resources/bin/alan"
+  else
+    rm -f "$bundle/Resources/bin/alan"
+  fi
 fi
 
 if [ -f "assets/AppIcon.icns" ]; then

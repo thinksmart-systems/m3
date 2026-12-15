@@ -35,6 +35,10 @@ arch:
 governance-test:
     ./scripts/test-governance-scripts.sh
 
+# Test Alan release selection, host capabilities and archive integrity offline
+alan-bundle-test:
+    bash scripts/test-alan-bundle.sh
+
 # Check licenses, advisories, bans, and dependency sources with cargo-deny
 deny:
     cargo deny check
