@@ -286,11 +286,8 @@ fn finish_understanding_write(
 ) {
     // Guard against both workspace switches and disposed editor signals so a stale write
     // completion never panics or reloads old-workspace data into a newly active workspace.
-    let current_paths = untracked(|| store.paths.try_get());
-    let same_workspace = current_paths
-        .as_ref()
-        .is_some_and(|p| p.repo_root == saved_root);
-    let still_bound = same_workspace
+    let current_paths = untracked(|| store.paths.try_get()).filter(|p| p.repo_root == saved_root);
+    let still_bound = current_paths.is_some()
         && untracked(|| editor.bound_ticker.try_get()).as_deref() == Some(ticker_reload);
     if still_bound {
         editor.submitting.set(false);
@@ -304,14 +301,16 @@ fn finish_understanding_write(
                 editor.revoke_reason.set(String::new());
                 editor.open.set(false);
             }
-            if same_workspace
-                && let Some(paths) = current_paths
+            if let Some(paths) = current_paths
                 && untracked(|| store.selected_ticker.try_get())
-                    .unwrap_or_default()
-                    .trim()
-                    .eq_ignore_ascii_case(ticker_reload)
+                    .is_some_and(|ticker| ticker.trim().eq_ignore_ascii_case(ticker_reload))
             {
-                store.m2.load_company_m2_state(paths, ticker_reload);
+                store.m2.load_company_m2_state(paths.clone(), ticker_reload);
+                store.m2.refresh_today_review_guarded(
+                    paths,
+                    store.universe_syncing.get_untracked(),
+                    store.inbox_catching_up.get_untracked(),
+                );
             }
             store.set_info_notice(success_msg(&updated));
         }

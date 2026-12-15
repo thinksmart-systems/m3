@@ -11,7 +11,9 @@
 //!   from their original inputs.
 
 use crate::domain_types::Ticker;
-use crate::model::{parse_decimal_token, serde_decimal_opt};
+use crate::i18n::UiLang;
+use crate::model::{PriceSnapshot, parse_decimal_token, serde_decimal_opt};
+use crate::understanding::CompanyUnderstandingRecord;
 
 mod serde_decimal_str {
     use super::parse_decimal_token;
@@ -134,26 +136,23 @@ pub struct SaveValuationPlanRequest {
     pub formula_description: Option<String>,
 }
 
-/// Deterministic evaluation of whether a waiting plan's explicit `willing_price` is triggered.
+/// Only the owner-supplied thresholds participate in price comparisons.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum WaitingTrigger {
-    /// No `willing_price` has been set by the owner; reference scenarios alone never trigger.
     NoWillingPrice,
-    /// Plan is flagged `needs_review` and paused even if price is below the old willing price.
+    MissingQuote,
     PausedNeedsReview {
-        #[serde(with = "serde_decimal_str")]
-        willing_price: Decimal,
-        #[serde(with = "serde_decimal_str")]
-        current_price: Decimal,
+        #[serde(serialize_with = "serde_decimal_opt::serialize")]
+        willing_price: Option<Decimal>,
+        #[serde(serialize_with = "serde_decimal_opt::serialize")]
+        current_price: Option<Decimal>,
     },
-    /// Plan has passed `expires_at_ms` and must be renewed by the owner before triggering.
     Expired {
-        #[serde(with = "serde_decimal_str")]
-        willing_price: Decimal,
+        #[serde(serialize_with = "serde_decimal_opt::serialize")]
+        willing_price: Option<Decimal>,
         expires_at_ms: u64,
     },
-    /// Current price is at or below the owner's explicit `willing_price`.
     Triggered {
         #[serde(with = "serde_decimal_str")]
         willing_price: Decimal,
@@ -162,26 +161,133 @@ pub enum WaitingTrigger {
         #[serde(with = "serde_decimal_str")]
         margin_below_willing_pct: Decimal,
     },
-    /// Current price is above `willing_price` but at or below the owner's explicit `alert_price`.
     AlertReached {
-        #[serde(with = "serde_decimal_str")]
-        willing_price: Decimal,
+        #[serde(serialize_with = "serde_decimal_opt::serialize")]
+        willing_price: Option<Decimal>,
         #[serde(with = "serde_decimal_str")]
         alert_price: Decimal,
         #[serde(with = "serde_decimal_str")]
         current_price: Decimal,
-        #[serde(with = "serde_decimal_str")]
-        distance_above_willing_pct: Decimal,
+        #[serde(serialize_with = "serde_decimal_opt::serialize")]
+        distance_above_willing_pct: Option<Decimal>,
     },
-    /// Current price is above the owner's explicit `willing_price` (and `alert_price`, if set).
     Waiting {
-        #[serde(with = "serde_decimal_str")]
-        willing_price: Decimal,
+        #[serde(serialize_with = "serde_decimal_opt::serialize")]
+        willing_price: Option<Decimal>,
         #[serde(with = "serde_decimal_str")]
         current_price: Decimal,
-        #[serde(with = "serde_decimal_str")]
-        distance_above_willing_pct: Decimal,
+        #[serde(serialize_with = "serde_decimal_opt::serialize")]
+        distance_above_willing_pct: Option<Decimal>,
     },
+}
+
+/// Explicit prices are as-of inputs, never assigned a fictitious market timestamp.
+#[derive(Debug, Clone)]
+pub enum PlanQuote {
+    Current(Decimal),
+    Cached(PriceSnapshot),
+    Missing,
+}
+
+impl PlanQuote {
+    /// Keep rejected sessions for diagnostics. Only the evaluator may use a quote for comparison.
+    pub fn load(paths: &WorkspacePaths, ticker: &str) -> Self {
+        read_json::<PriceSnapshot>(&paths.price_path(ticker))
+            .ok()
+            .filter(|q| q.symbol.eq_ignore_ascii_case(ticker))
+            .map_or(Self::Missing, Self::Cached)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvaluatedPlanStatus {
+    pub trigger: WaitingTrigger,
+    pub investment_eligible: bool,
+    #[serde(serialize_with = "serde_decimal_opt::serialize")]
+    pub quote_price: Option<Decimal>,
+    pub quote_timestamp_ms: Option<u64>,
+    pub quote_fresh: Option<bool>,
+    pub validity_reason: PlanValidityReason,
+    pub plan_version: u64,
+    pub linked_judgment_version: Option<u64>,
+}
+
+impl EvaluatedPlanStatus {
+    pub(crate) fn hold_for_review(&mut self, plan: &OwnerWaitingPlan) {
+        if !matches!(self.trigger, WaitingTrigger::PausedNeedsReview { .. }) {
+            self.trigger = WaitingTrigger::PausedNeedsReview {
+                willing_price: plan.willing_price,
+                current_price: self.evaluated_price(),
+            };
+            self.investment_eligible = false;
+            self.validity_reason = PlanValidityReason::NeedsReview;
+        }
+    }
+
+    pub fn evaluated_price(&self) -> Option<Decimal> {
+        self.quote_price.filter(|_| self.quote_fresh != Some(false))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanValidityReason {
+    InvalidJudgment,
+    NeedsReview,
+    Expired,
+    NoThreshold,
+    MissingQuote,
+    InvalidSession,
+    AlertOnly,
+    AlertReached,
+    Waiting,
+    Unlinked,
+    Eligible,
+}
+
+impl PlanValidityReason {
+    pub fn message(self, l: UiLang) -> &'static str {
+        match self {
+            Self::InvalidJudgment => l.t(
+                "关联判断已失效，请重新确认理解与持有意愿",
+                "Linked judgment is no longer valid. Reconfirm understanding and ownership.",
+            ),
+            Self::NeedsReview => l.t(
+                "计划已暂停，请复查原有假设",
+                "Plan paused. Review the original assumptions.",
+            ),
+            Self::Expired => l.t(
+                "计划已过期，请复查有效期",
+                "Plan expired. Review its expiry date.",
+            ),
+            Self::NoThreshold => l.t("未设定愿付价或提醒价", "No willing price or alert set."),
+            Self::MissingQuote => l.t("缺少报价，等待行情更新", "Waiting for a quote."),
+            Self::InvalidSession => l.t(
+                "报价已过期或无效，等待行情更新",
+                "Quote stale or invalid. Waiting for an update.",
+            ),
+            Self::AlertOnly => l.t(
+                "提醒已到，尚未设定愿付价，不具备模拟投入资格",
+                "Alert reached. No willing price set. Ineligible for paper allocation.",
+            ),
+            Self::AlertReached => l.t(
+                "提醒已到，尚未触及愿付价，不具备模拟投入资格",
+                "Alert only. Willing price has not been reached.",
+            ),
+            Self::Waiting => l.t(
+                "尚未触及设定价格",
+                "Price thresholds have not been reached.",
+            ),
+            Self::Unlinked => l.t(
+                "未关联本人确认看懂且愿意拥有的判断",
+                "No linked confirmation of understanding and willingness to own.",
+            ),
+            Self::Eligible => l.t(
+                "已触及愿付价，关联的本人确认仍有效",
+                "Willing price reached with an active owner confirmation.",
+            ),
+        }
+    }
 }
 
 /// Directory storing versioned valuation plan histories inside protected `workbench/`.
@@ -303,121 +409,154 @@ pub fn recompute_version_scenarios(
         .collect()
 }
 
-/// Evaluates whether a [`ValuationPlanVersion`] triggers at `current_price`.
-///
-/// Never triggers when `willing_price` is `None`, even if `current_price` is below every
-/// calculated scenario reference price.
-pub fn evaluate_plan_trigger(
+/// One decision for Company, Today and CLI. Callers supply ticker-bound workspace
+/// snapshots so rendering never performs I/O. Only a confirmed willing-price hit qualifies.
+pub fn evaluate_plan_status(
     version: &ValuationPlanVersion,
-    current_price: Decimal,
-    now_ms_val: u64,
-) -> Result<WaitingTrigger> {
-    ensure!(
-        current_price > Decimal::ZERO,
-        "current_price must be positive (got {current_price})"
-    );
-    let Some(willing_price) = version.waiting_plan.willing_price else {
-        return Ok(WaitingTrigger::NoWillingPrice);
+    record: Option<&CompanyUnderstandingRecord>,
+    quote: &PlanQuote,
+    now: u64,
+) -> Result<EvaluatedPlanStatus> {
+    use PlanValidityReason as Reason;
+    let linked = version.waiting_plan.linked_judgment_version;
+    let valid =
+        linked.is_some_and(|v| record.is_some_and(|r| is_active_confirmed_eligible_judgment(r, v)));
+    let (quote_price, quote_timestamp_ms, quote_fresh) = match quote {
+        PlanQuote::Current(p) => (Some(*p), None, None),
+        PlanQuote::Missing => (None, None, None),
+        PlanQuote::Cached(q) => (
+            Some(q.price),
+            q.market_time_ms,
+            Some(crate::market::validate_quote_session(q, now).is_ok()),
+        ),
     };
-    ensure!(
-        willing_price > Decimal::ZERO,
-        "willing_price must be positive (got {willing_price})"
-    );
-    if version.waiting_plan.needs_review {
+    let usable = quote_price.filter(|_| quote_fresh != Some(false));
+    let invalid_link = linked.is_some() && !valid;
+    let trigger = evaluate_trigger(&version.waiting_plan, usable, now, invalid_link)?;
+    let validity_reason = match trigger {
+        WaitingTrigger::PausedNeedsReview { .. } if invalid_link => Reason::InvalidJudgment,
+        WaitingTrigger::PausedNeedsReview { .. } => Reason::NeedsReview,
+        WaitingTrigger::Expired { .. } => Reason::Expired,
+        WaitingTrigger::NoWillingPrice => Reason::NoThreshold,
+        WaitingTrigger::MissingQuote if quote_fresh == Some(false) => Reason::InvalidSession,
+        WaitingTrigger::MissingQuote => Reason::MissingQuote,
+        WaitingTrigger::AlertReached {
+            willing_price: None,
+            ..
+        } => Reason::AlertOnly,
+        WaitingTrigger::AlertReached { .. } => Reason::AlertReached,
+        WaitingTrigger::Waiting { .. } => Reason::Waiting,
+        WaitingTrigger::Triggered { .. } if valid => Reason::Eligible,
+        WaitingTrigger::Triggered { .. } => Reason::Unlinked,
+    };
+    Ok(EvaluatedPlanStatus {
+        trigger,
+        investment_eligible: validity_reason == Reason::Eligible,
+        quote_price,
+        quote_timestamp_ms,
+        quote_fresh,
+        validity_reason,
+        plan_version: version.version,
+        linked_judgment_version: linked,
+    })
+}
+
+fn evaluate_trigger(
+    plan: &OwnerWaitingPlan,
+    price: Option<Decimal>,
+    now: u64,
+    invalid_link: bool,
+) -> Result<WaitingTrigger> {
+    let willing_price = plan.willing_price;
+    if plan.needs_review || invalid_link {
         return Ok(WaitingTrigger::PausedNeedsReview {
             willing_price,
-            current_price,
+            current_price: price,
         });
     }
-    if let Some(expires_at_ms) = version.waiting_plan.expires_at_ms
-        && now_ms_val >= expires_at_ms
+    if let Some(expires_at_ms) = plan.expires_at_ms
+        && now >= expires_at_ms
     {
         return Ok(WaitingTrigger::Expired {
             willing_price,
             expires_at_ms,
         });
     }
-
-    let hundred = Decimal::from(100);
-    if current_price <= willing_price {
-        let diff = willing_price
-            .checked_sub(current_price)
-            .context("decimal overflow computing margin below willing price")?;
-        let pct = diff
-            .checked_mul(hundred)
-            .and_then(|v| v.checked_div(willing_price))
-            .context("decimal overflow computing margin percentage")?
-            .round_dp(2)
-            .normalize();
-        Ok(WaitingTrigger::Triggered {
-            willing_price,
-            current_price,
-            margin_below_willing_pct: pct,
-        })
-    } else {
-        let diff = current_price
+    if willing_price.is_none() && plan.alert_price.is_none() {
+        return Ok(WaitingTrigger::NoWillingPrice);
+    }
+    let Some(current_price) = price else {
+        return Ok(WaitingTrigger::MissingQuote);
+    };
+    ensure!(
+        current_price > Decimal::ZERO,
+        "current_price must be positive (got {current_price})"
+    );
+    // Compare unrounded prices. Only the reported percentage is rounded to two decimals.
+    let mut distance_above_willing_pct = None;
+    if let Some(willing_price) = willing_price {
+        ensure!(
+            willing_price > Decimal::ZERO,
+            "willing_price must be positive (got {willing_price})"
+        );
+        let pct = current_price
             .checked_sub(willing_price)
-            .context("decimal overflow computing distance above willing price")?;
-        let pct = diff
-            .checked_mul(hundred)
+            .and_then(|v| v.abs().checked_mul(Decimal::from(100)))
             .and_then(|v| v.checked_div(willing_price))
-            .context("decimal overflow computing distance percentage")?
+            .context("decimal overflow computing willing price percentage")?
             .round_dp(2)
             .normalize();
-        if let Some(alert_price) = version.waiting_plan.alert_price
-            && alert_price > Decimal::ZERO
-            && current_price <= alert_price
-        {
-            return Ok(WaitingTrigger::AlertReached {
+        if current_price <= willing_price {
+            return Ok(WaitingTrigger::Triggered {
                 willing_price,
-                alert_price,
                 current_price,
-                distance_above_willing_pct: pct,
+                margin_below_willing_pct: pct,
             });
         }
-        Ok(WaitingTrigger::Waiting {
-            willing_price,
-            current_price,
-            distance_above_willing_pct: pct,
-        })
+        distance_above_willing_pct = Some(pct);
     }
+    if let Some(alert_price) = plan.alert_price
+        && current_price <= alert_price
+    {
+        return Ok(WaitingTrigger::AlertReached {
+            willing_price,
+            alert_price,
+            current_price,
+            distance_above_willing_pct,
+        });
+    }
+    Ok(WaitingTrigger::Waiting {
+        willing_price,
+        current_price,
+        distance_above_willing_pct,
+    })
 }
 
-/// Workspace-aware variant of [`evaluate_plan_trigger`] that also verifies any
-/// `linked_judgment_version` is still the active, human-confirmed, owner-eligible judgment
-/// (`Understood` + `Yes`). If the linked judgment was revoked, superseded, or is no longer
-/// owner-eligible, the plan is treated as [`WaitingTrigger::PausedNeedsReview`].
+/// Historical threshold comparison only. Does not assert investment eligibility.
+pub fn evaluate_plan_trigger(
+    version: &ValuationPlanVersion,
+    current_price: Decimal,
+    now: u64,
+) -> Result<WaitingTrigger> {
+    evaluate_trigger(&version.waiting_plan, Some(current_price), now, false)
+}
+
+/// Evaluate a supplied price against the workspace's current confirmation.
 pub fn evaluate_plan_trigger_checked(
     paths: &WorkspacePaths,
     ticker: &str,
     version: &ValuationPlanVersion,
     current_price: Decimal,
-    now_ms_val: u64,
+    now: u64,
 ) -> Result<WaitingTrigger> {
-    let base = evaluate_plan_trigger(version, current_price, now_ms_val)?;
-    let Some(linked_ver) = version.waiting_plan.linked_judgment_version else {
-        return Ok(base);
-    };
-    let Some(willing_price) = version.waiting_plan.willing_price else {
-        return Ok(base);
-    };
-    if matches!(
-        base,
-        WaitingTrigger::PausedNeedsReview { .. } | WaitingTrigger::Expired { .. }
-    ) {
-        return Ok(base);
-    }
-    let rec = crate::understanding::load_understanding(paths, ticker)?;
-    let still_valid = rec
-        .as_ref()
-        .is_some_and(|r| is_active_confirmed_eligible_judgment(r, linked_ver));
-    if !still_valid {
-        return Ok(WaitingTrigger::PausedNeedsReview {
-            willing_price,
-            current_price,
-        });
-    }
-    Ok(base)
+    let record = crate::understanding::load_understanding(paths, ticker)?;
+    Ok(evaluate_plan_status(
+        version,
+        record.as_ref(),
+        &PlanQuote::Current(current_price),
+        now,
+    )?
+    .trigger)
 }
 
 fn is_active_confirmed_eligible_judgment(
@@ -1266,10 +1405,10 @@ mod tests {
         assert_eq!(
             evaluate_plan_trigger(&v1, Decimal::from(41), now_ms())?,
             WaitingTrigger::AlertReached {
-                willing_price: Decimal::from(40),
+                willing_price: Some(Decimal::from(40)),
                 alert_price: Decimal::from(42),
                 current_price: Decimal::from(41),
-                distance_above_willing_pct: Decimal::new(250, 2),
+                distance_above_willing_pct: Some(Decimal::new(250, 2)),
             }
         );
         // 40 <= willing (40) -> Triggered!
@@ -1283,25 +1422,27 @@ mod tests {
             WaitingTrigger::Waiting { .. }
         ));
 
-        // When willing_price is None, alert_price alone MUST NOT trigger (P3 invariant).
-        let v2 = save_valuation_plan(
-            &paths,
-            &SaveValuationPlanRequest {
-                ticker: "QHMS".to_owned(),
-                expected_version: 1,
-                scenarios: Vec::new(),
-                waiting_plan: OwnerWaitingPlan {
+        // An independent reminder never manufactures a willing price or its distance.
+        let mut v2 = v1;
+        v2.waiting_plan.willing_price = None;
+        for price in [41, 39] {
+            let status = evaluate_plan_status(
+                &v2,
+                None,
+                &PlanQuote::Current(Decimal::from(price)),
+                now_ms(),
+            )?;
+            assert!(matches!(
+                status.trigger,
+                WaitingTrigger::AlertReached {
                     willing_price: None,
-                    alert_price: Some(Decimal::from(42)),
-                    ..OwnerWaitingPlan::default()
-                },
-                formula_description: None,
-            },
-        )?;
-        assert_eq!(
-            evaluate_plan_trigger(&v2, Decimal::from(41), now_ms())?,
-            WaitingTrigger::NoWillingPrice
-        );
+                    distance_above_willing_pct: None,
+                    ..
+                }
+            ));
+            assert!(!status.investment_eligible);
+            assert_eq!(status.validity_reason, PlanValidityReason::AlertOnly);
+        }
 
         let _ = fs::remove_dir_all(&paths.repo_root);
         Ok(())

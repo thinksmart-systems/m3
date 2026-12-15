@@ -25,7 +25,7 @@ pub struct PendingTodayRevision {
     pub prior_valuation_plan_version: u64,
 }
 use m3_core::understanding::{self, CompanyUnderstandingRecord};
-use m3_core::valuation_plan::{self, CompanyValuationHistory};
+use m3_core::valuation_plan::{self, CompanyValuationHistory, PlanQuote};
 use nsh_core::prelude::*;
 
 /// Copyable reactive handle owning M2 P1–P3 state inside [`crate::stores::AppStore`].
@@ -50,6 +50,7 @@ pub struct M2Store {
     // ── P3: Deterministic Valuation Scenarios & Waiting Plan (ticker-bound) ──
     pub valuation_ticker: Signal<Option<String>>,
     pub valuation_history: Signal<Option<CompanyValuationHistory>>,
+    pub valuation_quote: Signal<PlanQuote>,
     pub valuation_loading: Signal<bool>,
     pub valuation_error: Signal<Option<String>>,
     valuation_gen: Signal<u64>,
@@ -98,6 +99,7 @@ impl M2Store {
 
             valuation_ticker: signal(None),
             valuation_history: signal_with(None, SignalEquals::Never),
+            valuation_quote: signal_with(PlanQuote::Missing, SignalEquals::Never),
             valuation_loading: signal(false),
             valuation_error: signal(None),
             valuation_gen: signal(0),
@@ -311,6 +313,7 @@ impl M2Store {
         self.valuation_gen.set(v_gen);
         self.valuation_ticker.set(Some(upper.clone()));
         self.valuation_history.set(None);
+        self.valuation_quote.set(PlanQuote::Missing);
         self.valuation_loading.set(true);
         self.valuation_error.set(None);
 
@@ -319,6 +322,7 @@ impl M2Store {
         run_blocking_result(
             move || {
                 valuation_plan::load_valuation_history(&paths, &v_ticker)
+                    .map(|hist| (hist, PlanQuote::load(&paths, &v_ticker)))
                     .map_err(|err| format!("{err:#}"))
             },
             move |res| {
@@ -330,7 +334,8 @@ impl M2Store {
                 }
                 self.valuation_loading.set(false);
                 match res {
-                    Ok(hist) => {
+                    Ok((hist, quote)) => {
+                        self.valuation_quote.set(quote);
                         self.valuation_history.set(hist);
                         self.valuation_error.set(None);
                     }
@@ -355,6 +360,7 @@ impl M2Store {
             .set(self.valuation_gen.get_untracked().wrapping_add(1));
         self.valuation_ticker.set(None);
         self.valuation_history.set(None);
+        self.valuation_quote.set(PlanQuote::Missing);
         self.valuation_loading.set(false);
         self.valuation_error.set(None);
     }
@@ -378,6 +384,7 @@ impl M2Store {
     pub fn refresh_today_review(self, paths: WorkspacePaths) {
         let next_gen = self.today_review_gen.get_untracked().wrapping_add(1);
         self.today_review_gen.set(next_gen);
+        let company_paths = paths.clone();
         self.today_review_loading.set(true);
         self.today_review_error.set(None);
 
@@ -393,6 +400,16 @@ impl M2Store {
                 self.today_review_loading.set(false);
                 match res {
                     Ok(queue) => {
+                        // Today can append a pause version (operating change or rejection).
+                        if let Some(ticker) = self.valuation_ticker.get_untracked()
+                            && let Some(status) = queue.plan_statuses.get(&ticker)
+                            && self
+                                .valuation_history
+                                .get_untracked()
+                                .is_none_or(|h| h.current_version < status.plan_version)
+                        {
+                            self.load_company_m2_state(company_paths, &ticker);
+                        }
                         self.today_review.set(Some(queue));
                         self.today_review_error.set(None);
                     }

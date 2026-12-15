@@ -28,7 +28,8 @@ use crate::model::SyncStatusFile;
 use crate::store::{self, WorkspacePaths, now_ms, read_json, write_json_atomic};
 use crate::understanding;
 use crate::valuation_plan::{
-    self, SaveValuationPlanRequest, ValuationPlanVersion, ValuationScenarioInput, WaitingTrigger,
+    self, EvaluatedPlanStatus, PlanQuote, SaveValuationPlanRequest, ValuationPlanVersion,
+    ValuationScenarioInput, WaitingTrigger,
 };
 
 #[path = "today_review_compare.rs"]
@@ -282,12 +283,29 @@ pub struct TodayReviewInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TodayReviewQueue {
     pub generated_at_ms: u64,
+    /// Latest evaluations, including plans that do not produce a pending item.
+    #[serde(default)]
+    pub plan_statuses: BTreeMap<String, EvaluatedPlanStatus>,
     pub quiet_state: TodayQuietState,
     pub pending_items: Vec<TodayReviewItem>,
     pub resolved_items: Vec<TodayReviewItem>,
     pub checked_sources: Vec<SourceCoverageStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub company_coverage: Option<CompanyCoverageSummary>,
+}
+
+impl TodayReviewQueue {
+    fn observed_price(&self, item: &TodayReviewItem) -> Option<Decimal> {
+        if item.category != ReviewCategory::PlanDueOrPriceReached {
+            return None;
+        }
+        // Alert-only plans have no price_vs_willing. Older queues may lack plan_statuses.
+        self.plan_statuses
+            .get(&item.ticker)
+            .filter(|status| status.plan_version == item.plan_version)
+            .and_then(EvaluatedPlanStatus::evaluated_price)
+            .or_else(|| item.price_vs_willing.as_ref().map(|p| p.current_price))
+    }
 }
 
 /// Canonical path to the protected review resolution ledger (`workbench/today_reviews.json`).
@@ -407,6 +425,7 @@ pub fn resolve_today_review_item(
     if existing_ledger.resolutions.contains_key(&trimmed_key) {
         let empty = TodayReviewQueue {
             generated_at_ms: 0,
+            plan_statuses: BTreeMap::new(),
             quiet_state: TodayQuietState::HasPendingItems { pending_count: 0 },
             pending_items: Vec::new(),
             resolved_items: Vec::new(),
@@ -531,7 +550,7 @@ pub fn resolve_today_review_item_in_queue(
             };
             (
                 None,
-                target.price_vs_willing.as_ref().map(|p| p.current_price),
+                queue.observed_price(target),
                 pause_intent,
                 revise::RevisionLinkage::default(),
             )
@@ -837,47 +856,44 @@ pub fn build_today_review_queue(
         }
     }
 
-    // Evaluate verified prices & update durable price-crossing episodes before reading resolutions.
-    let mut evaluated_triggers: BTreeMap<String, (Option<Decimal>, Option<WaitingTrigger>)> =
-        BTreeMap::new();
-    let mut episode_observations: Vec<PriceEpisodeObservation> = Vec::new();
+    // Track crossings on the saved version before applying transient review holds.
+    let mut plan_statuses = BTreeMap::new();
+    let mut observations = Vec::new();
     for (ticker, history) in &valuation_by_ticker {
         let Some(latest) = history.versions.last() else {
             continue;
         };
-        let price_opt =
-            input.current_prices.get(ticker).copied().or_else(|| {
-                store::load_cached_price_at(paths, ticker, current_ms).map(|p| p.price)
-            });
-        let trigger_opt = match price_opt {
-            Some(price) => {
-                let trig = valuation_plan::evaluate_plan_trigger_checked(
-                    paths, ticker, latest, price, current_ms,
-                )?;
-                let (willing_active, alert_active) = match &trig {
-                    WaitingTrigger::Triggered { .. } => (Some(true), None),
-                    WaitingTrigger::AlertReached { .. } => (Some(false), Some(true)),
-                    WaitingTrigger::Waiting { .. } => (Some(false), Some(false)),
-                    WaitingTrigger::PausedNeedsReview { .. }
-                    | WaitingTrigger::Expired { .. }
-                    | WaitingTrigger::NoWillingPrice => (None, None),
-                };
-                if willing_active.is_some() || alert_active.is_some() {
-                    episode_observations.push(PriceEpisodeObservation {
-                        ticker: ticker.clone(),
-                        plan_version: latest.version,
-                        willing_active,
-                        alert_active,
-                        current_price: price,
-                    });
-                }
-                Some(trig)
-            }
-            None => None,
+        let quote = input
+            .current_prices
+            .get(ticker)
+            .copied()
+            .map_or_else(|| PlanQuote::load(paths, ticker), PlanQuote::Current);
+        let status = valuation_plan::evaluate_plan_status(
+            latest,
+            understanding_by_ticker.get(ticker),
+            &quote,
+            current_ms,
+        )?;
+        let (willing_active, alert_active) = match status.trigger {
+            WaitingTrigger::Triggered { .. } => (Some(true), None),
+            WaitingTrigger::AlertReached { .. } => (Some(false), Some(true)),
+            WaitingTrigger::Waiting { .. } => (Some(false), Some(false)),
+            _ => (None, None),
         };
-        evaluated_triggers.insert(ticker.clone(), (price_opt, trigger_opt));
+        if let Some(current_price) = status.quote_price
+            && (willing_active.is_some() || alert_active.is_some())
+        {
+            observations.push(PriceEpisodeObservation {
+                ticker: ticker.clone(),
+                plan_version: latest.version,
+                willing_active,
+                alert_active,
+                current_price,
+            });
+        }
+        plan_statuses.insert(ticker.clone(), status);
     }
-    let ledger = sync_price_episodes(paths, &episode_observations, current_ms)?;
+    let ledger = sync_price_episodes(paths, &observations, current_ms)?;
 
     let mut dedup_items: BTreeMap<String, TodayReviewItem> = BTreeMap::new();
     let mut open_operating_change_tickers: BTreeSet<String> = BTreeSet::new();
@@ -1005,108 +1021,58 @@ pub fn build_today_review_queue(
         }
     }
 
-    // 3. Valuation waiting plans (expired, paused for review, alert price, or willing price).
-    for (ticker, history) in &valuation_by_ticker {
-        let Some(latest) = history.versions.last() else {
+    // 3. An open filing can hold a price hit, but cannot itself create a price item.
+    for (ticker, status) in &mut plan_statuses {
+        let Some(latest) = valuation_by_ticker
+            .get(ticker)
+            .and_then(|h| h.versions.last())
+        else {
             continue;
         };
         let jv = confirmed_judgment_version(understanding_by_ticker.get(ticker));
-        let pv = latest.version;
-        let has_open_operating_change = open_operating_change_tickers.contains(ticker);
-
-        let (price_opt, trigger_opt) = evaluated_triggers
-            .get(ticker)
-            .cloned()
-            .unwrap_or((None, None));
-
-        let Some(price) = price_opt else {
-            if let Some(wp) = latest.waiting_plan.willing_price {
-                if let Some(exp) = latest.waiting_plan.expires_at_ms
-                    && current_ms >= exp
-                {
-                    let item_key =
-                        build_item_key("plan_due", ticker, "valuation_plan", "expired", jv, pv);
-                    let resolution = ledger.resolutions.get(&item_key).cloned();
-                    dedup_items
-                        .entry(item_key.clone())
-                        .or_insert(TodayReviewItem {
-                            item_key,
-                            category: ReviewCategory::PlanDueOrPriceReached,
-                            ticker: ticker.clone(),
-                            source_id: "valuation_plan".to_owned(),
-                            source_revision: "expired".to_owned(),
-                            judgment_version: jv,
-                            plan_version: pv,
-                            condition_outcome: ConditionCheckOutcome::Triggered,
-                            headline: format!(
-                                "{ticker} waiting plan (willing {}) expired; renew or revise",
-                                wp.normalize()
-                            ),
-                            prior_assumption: Some(latest.waiting_plan.waiting_reason.clone()),
-                            new_evidence: Some(format!("expired_at_ms={exp}")),
-                            price_vs_willing: None,
-                            plan_paused_for_review: has_open_operating_change
-                                || latest.waiting_plan.needs_review,
-                            resolution,
-                        });
-                } else {
-                    let gap_msg = format!(
-                        "price_quote:{ticker}: missing or stale quote; willing {} unchecked",
-                        wp.normalize()
-                    );
-                    missing_or_stale_sources.push(gap_msg.clone());
-                    let item_key = build_item_key(
-                        "price_gap",
-                        ticker,
-                        "market_prices",
-                        "missing_quote",
-                        jv,
-                        pv,
-                    );
-                    let resolution = ledger.resolutions.get(&item_key).cloned();
-                    dedup_items
-                        .entry(item_key.clone())
-                        .or_insert(TodayReviewItem {
-                            item_key,
-                            category: ReviewCategory::DataGapOrStale,
-                            ticker: ticker.clone(),
-                            source_id: "market_prices".to_owned(),
-                            source_revision: "missing_quote".to_owned(),
-                            judgment_version: jv,
-                            plan_version: pv,
-                            condition_outcome: ConditionCheckOutcome::NeedsVerification {
-                                missing_items: vec![gap_msg],
-                            },
-                            headline: format!(
-                                "{ticker} quote missing or stale (willing {} unchecked)",
-                                wp.normalize()
-                            ),
-                            prior_assumption: (!latest.waiting_plan.waiting_reason.is_empty())
-                                .then(|| latest.waiting_plan.waiting_reason.clone()),
-                            new_evidence: Some("quote absent or failed session check".to_owned()),
-                            price_vs_willing: None,
-                            plan_paused_for_review: has_open_operating_change
-                                || latest.waiting_plan.needs_review,
-                            resolution,
-                        });
-                }
-            }
-            continue;
-        };
-
-        let Some(trigger) = trigger_opt else {
-            continue;
-        };
-        if let Some(item) = build_plan_trigger_item(
-            ticker,
-            latest,
-            trigger,
-            price,
-            jv,
-            has_open_operating_change,
-            &ledger,
-        ) {
+        let pv = status.plan_version;
+        let held = open_operating_change_tickers.contains(ticker);
+        if matches!(status.trigger, WaitingTrigger::MissingQuote) {
+            let reason = status.validity_reason.message(crate::i18n::UiLang::En);
+            let gap_msg = format!("price_quote:{ticker}: {reason}");
+            missing_or_stale_sources.push(gap_msg.clone());
+            let item_key = build_item_key(
+                "price_gap",
+                ticker,
+                "market_prices",
+                "missing_quote",
+                jv,
+                pv,
+            );
+            let resolution = ledger.resolutions.get(&item_key).cloned();
+            dedup_items
+                .entry(item_key.clone())
+                .or_insert(TodayReviewItem {
+                    item_key,
+                    category: ReviewCategory::DataGapOrStale,
+                    ticker: ticker.clone(),
+                    source_id: "market_prices".to_owned(),
+                    source_revision: "missing_quote".to_owned(),
+                    judgment_version: jv,
+                    plan_version: pv,
+                    condition_outcome: ConditionCheckOutcome::NeedsVerification {
+                        missing_items: vec![gap_msg],
+                    },
+                    headline: format!("{ticker} quote missing or stale"),
+                    prior_assumption: (!latest.waiting_plan.waiting_reason.is_empty())
+                        .then(|| latest.waiting_plan.waiting_reason.clone()),
+                    new_evidence: Some(reason.to_owned()),
+                    price_vs_willing: None,
+                    plan_paused_for_review: held,
+                    resolution,
+                });
+        } else if let Some(item) =
+            build_plan_trigger_item(ticker, latest, status, jv, held, &ledger)
+        {
             dedup_items.entry(item.item_key.clone()).or_insert(item);
+        }
+        if held && !latest.waiting_plan.needs_review {
+            status.hold_for_review(&latest.waiting_plan);
         }
     }
 
@@ -1235,6 +1201,7 @@ pub fn build_today_review_queue(
 
     Ok(TodayReviewQueue {
         generated_at_ms: current_ms,
+        plan_statuses,
         quiet_state,
         pending_items,
         resolved_items,
@@ -1300,7 +1267,8 @@ fn build_today_review_from_workspace_inner(
     for ticker in &scoped_tickers {
         if let Some(hist) = valuation_plan::load_valuation_history(paths, ticker)?
             && let Some(latest) = hist.versions.last()
-            && latest.waiting_plan.willing_price.is_some()
+            && (latest.waiting_plan.willing_price.is_some()
+                || latest.waiting_plan.alert_price.is_some())
             && !latest.waiting_plan.needs_review
         {
             active_plan_tickers.insert(ticker.clone());
