@@ -454,6 +454,8 @@ fn render_briefing_view(store: AppStore, l: UiLang) -> View {
                     .any(|h| h.verdict == TriageVerdict::FalsificationAlert);
                 let dot_col = if has_alerts {
                     CORAL_FG
+                } else if b.pending_verification_count > 0 {
+                    GOLD_FG
                 } else if b.is_quiet {
                     INK_MUTED
                 } else {
@@ -675,6 +677,7 @@ fn render_briefing_reading_pane(store: AppStore, b: &CircleBriefing, l: UiLang) 
         format!("{} tokens", b.summary_tokens_used)
     };
 
+    let pending = b.pending_verification_count > 0;
     let exec_card = if b.is_quiet
         || b.executive_summary
             .as_deref()
@@ -682,7 +685,7 @@ fn render_briefing_reading_pane(store: AppStore, b: &CircleBriefing, l: UiLang) 
     {
         obsidian_card()
             .p(px(20.0))
-            .border_color(rgba(EMERALD_BORDER))
+            .border_color(rgba(if pending { GOLD_BORDER } else { EMERALD_BORDER }))
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -720,21 +723,11 @@ fn render_briefing_reading_pane(store: AppStore, b: &CircleBriefing, l: UiLang) 
                     )),
             )
             .child(
-                text(l.t(
-                    "无球可挥 · 耐心等待 · 0 LLM Token",
-                    "No Fat Pitches · Stay Patient · 0 LLM Tokens",
-                ))
-                .font_family(FONT_UI)
-                .text_size(px(TEXT_LG))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(EMERALD_FG)),
-            )
-            .child(
                 text(b.headline.clone())
                     .font_family(FONT_UI)
-                    .text_size(px(TEXT_BASE))
-                    .line_height(px(21.0))
-                    .text_color(rgb(INK_SECONDARY)),
+                    .text_size(px(TEXT_LG))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(if pending { GOLD_FG } else { INK_HERO })),
             )
     } else {
         obsidian_card()
@@ -1050,7 +1043,13 @@ fn render_briefing_reading_pane(store: AppStore, b: &CircleBriefing, l: UiLang) 
             format!("{} {}", sorted_hits.len(), l.t("条命中", "hits")),
         ));
 
-    if sorted_hits.is_empty() {
+    if pending {
+        let label = l.t("待核查", "Pending verification");
+        let count = b.pending_verification_count;
+        watchdog_card =
+            watchdog_card.child(text(format!("{label} ({count})")).text_color(rgb(GOLD_FG)));
+    }
+    if sorted_hits.is_empty() && !pending {
         watchdog_card = watchdog_card.child(
             text(l.t(
                 "本周期 Alan L1.5 巡检未发现证伪警报或实质异动（常规低噪信号已保留在「事件流」折叠区）。",

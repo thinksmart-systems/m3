@@ -10007,6 +10007,7 @@ mod tests {
             generated_at_ms: nov_mid,
             lang: crate::UiLang::En,
             is_quiet: false,
+            pending_verification_count: 0,
             headline: "1 Watchdog Hit".into(),
             executive_summary: Some("Calm summary".into()),
             summary_tokens_used: 200,
@@ -10028,10 +10029,8 @@ mod tests {
                 .len(),
             1
         );
-        assert_eq!(
-            db.count_briefing_summaries_today(nov_mid + 60_000).unwrap(),
-            1
-        );
+        let summaries = db.count_briefing_summaries_today(nov_mid + 60_000).unwrap();
+        assert_eq!(summaries, 1);
 
         let (pro_tok, pro_usd) = db.monthly_proactive_usage(month_start).unwrap();
         assert_eq!(pro_tok, 600);

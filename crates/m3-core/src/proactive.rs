@@ -275,6 +275,9 @@ pub struct CircleBriefing {
     pub generated_at_ms: u64,
     pub lang: UiLang,
     pub is_quiet: bool,
+    /// Unresolved Circle triages, including those predating the reporting window.
+    #[serde(default)]
+    pub pending_verification_count: usize,
     pub headline: String,
     pub executive_summary: Option<String>,
     pub summary_tokens_used: u64,
@@ -662,6 +665,7 @@ fn read_circle_briefing_row(row: &duckdb::Row<'_>) -> duckdb::Result<CircleBrief
         generated_at_ms,
         lang: UiLang::Zh,
         is_quiet,
+        pending_verification_count: 0,
         headline,
         executive_summary,
         summary_tokens_used,
@@ -1280,34 +1284,34 @@ pub fn build_deterministic_briefing(
             .then_with(|| a.ticker.cmp(&b.ticker))
     });
 
-    // Part 3: Alan L1.5 Watchdog Hits (`Material` and `FalsificationAlert` only; `Noise` excluded).
-    let mut watchdog_hits: Vec<WatchdogHitItem> = lake
-        .list_signal_triages(None, None, 200)?
-        .into_iter()
-        .filter(|rec| {
-            rec.created_at_ms >= window_start_ms
-                && matches!(
-                    rec.verdict,
-                    TriageVerdict::Material | TriageVerdict::FalsificationAlert
-                )
-                && is_proactive_triage_eligible(
-                    bucket_by_ticker
-                        .get(&rec.ticker.trim().to_ascii_uppercase())
-                        .copied(),
-                )
-        })
-        .map(|rec| WatchdogHitItem {
-            signal_id: rec.signal_id,
-            ticker: rec.ticker,
-            verdict: rec.verdict,
-            inference: rec.inference,
-            headline: rec.headline,
-            rationale: rec.rationale,
-            fallback_no_metrics_warning: rec.fallback_no_metrics_warning,
-            quotes: rec.quotes,
-            created_at_ms: rec.created_at_ms,
-        })
-        .collect();
+    // A pending check stays open until its verdict changes, regardless of age or display limits.
+    let mut pending_verification_count = 0;
+    let mut watchdog_hits = Vec::new();
+    for rec in lake.list_signal_triages(None, None, usize::MAX)? {
+        let ticker = rec.ticker.trim().to_ascii_uppercase();
+        if !is_proactive_triage_eligible(bucket_by_ticker.get(&ticker).copied()) {
+            continue;
+        }
+        match rec.verdict {
+            TriageVerdict::NeedsVerification => pending_verification_count += 1,
+            TriageVerdict::Material | TriageVerdict::FalsificationAlert
+                if rec.created_at_ms >= window_start_ms && watchdog_hits.len() < 200 =>
+            {
+                watchdog_hits.push(WatchdogHitItem {
+                    signal_id: rec.signal_id,
+                    ticker,
+                    verdict: rec.verdict,
+                    inference: rec.inference,
+                    headline: rec.headline,
+                    rationale: rec.rationale,
+                    fallback_no_metrics_warning: rec.fallback_no_metrics_warning,
+                    quotes: rec.quotes,
+                    created_at_ms: rec.created_at_ms,
+                });
+            }
+            _ => {}
+        }
+    }
     watchdog_hits.sort_by(|a, b| {
         b.verdict
             .priority()
@@ -1316,31 +1320,26 @@ pub fn build_deterministic_briefing(
             .then_with(|| a.ticker.cmp(&b.ticker))
     });
 
-    let is_quiet = strike_radar.is_empty() && filing_deltas.is_empty() && watchdog_hits.is_empty();
+    let (radar, deltas, hits) = (strike_radar.len(), filing_deltas.len(), watchdog_hits.len());
+    let is_quiet = pending_verification_count == 0 && radar == 0 && deltas == 0 && hits == 0;
     let headline = if is_quiet {
         lang.t("无球可挥 · 耐心等待", "No Fat Pitches · Stay Patient")
             .to_owned()
     } else {
+        let title = match period {
+            BriefingPeriod::Daily => lang.t("能力圈每日简报", "Circle Daily Briefing"),
+            BriefingPeriod::Weekly => lang.t("能力圈每周简报", "Circle Weekly Briefing"),
+        };
+        let pending = match pending_verification_count {
+            0 => String::new(),
+            n => format!(" · {} ({n})", lang.t("待核查", "Pending verification")),
+        };
         match lang {
             UiLang::Zh => format!(
-                "能力圈{} · 击球雷达 {} · 公告与预警异动 {} · Watchdog 命中 {}",
-                match period {
-                    BriefingPeriod::Daily => "每日简报",
-                    BriefingPeriod::Weekly => "每周简报",
-                },
-                strike_radar.len(),
-                filing_deltas.len(),
-                watchdog_hits.len()
+                "{title}{pending} · 击球雷达 {radar} · 公告与预警异动 {deltas} · Watchdog 命中 {hits}"
             ),
             UiLang::En => format!(
-                "Circle {} Briefing · {} Strike Radar · {} Filing Deltas · {} Watchdog Hits",
-                match period {
-                    BriefingPeriod::Daily => "Daily",
-                    BriefingPeriod::Weekly => "Weekly",
-                },
-                strike_radar.len(),
-                filing_deltas.len(),
-                watchdog_hits.len()
+                "{title}{pending} · {radar} Strike Radar · {deltas} Filing Deltas · {hits} Watchdog Hits"
             ),
         }
     };
@@ -1352,6 +1351,7 @@ pub fn build_deterministic_briefing(
         generated_at_ms: now_ms,
         lang,
         is_quiet,
+        pending_verification_count,
         headline,
         executive_summary: None,
         summary_tokens_used: 0,
@@ -1384,7 +1384,7 @@ pub fn generate_and_save_briefing_blocking(
 }
 
 /// Generates a deterministic 3-part briefing, optionally adds at most 1 lightweight Alan
-/// Munger-style executive summary when `!is_quiet`, and persists the result to `circle_briefings`.
+/// Munger-style executive summary for complete, non-quiet checks, and persists the result to `circle_briefings`.
 pub async fn generate_and_save_briefing(
     paths: &WorkspacePaths,
     lake: &LakeDb,
@@ -1408,7 +1408,7 @@ pub async fn generate_and_save_briefing_with_backend(
     ensure_proactive_schema(&lake.conn)?;
     let mut briefing = build_deterministic_briefing(paths, lake, period, lang)?;
 
-    if !briefing.is_quiet && allow_llm_summary {
+    if allow_llm_summary && !briefing.is_quiet && briefing.pending_verification_count == 0 {
         let backend_opt = match backend_override {
             Some(b) => Some(b),
             None => resolve_ready_alan_model()?.map(|_| M3AlanBackend::Live),
@@ -1888,6 +1888,7 @@ mod tests {
             generated_at_ms: now,
             lang: UiLang::En,
             is_quiet: false,
+            pending_verification_count: 0,
             headline: "Circle Daily Briefing".to_owned(),
             executive_summary: Some("Watch AAPL margin trend.".to_owned()),
             summary_tokens_used: 300,
@@ -2123,31 +2124,65 @@ mod tests {
         assert!(blocked.budget_reason.is_some());
     }
 
-    #[tokio::test]
-    async fn calm_briefing_quiet_uses_zero_tokens_and_active_summarizes_once() {
-        let ws = TempWorkspace::new("briefing_e2e");
-        // Strike price for 300M OE / 100M shares = $3.00/sh; at 10% target return, 10% growth?
-        // With price = $500, distance_to_strike_pct >> 15% so Strike Radar is empty.
+    fn quiet_circle(tag: &str) -> Result<(TempWorkspace, LakeDb)> {
+        let ws = TempWorkspace::new(tag);
         seed_watchlist_and_journal(
             &ws.paths,
             vec![sample_company("COST", Bucket::Core, "0000909832")],
         );
         seed_financials_and_price(&ws.paths, "COST", "0000909832", 500);
+        let lake = LakeDb::open(&ws.paths)?;
+        lake.ensure_l1_schema(&ws.paths)?;
+        ensure_proactive_schema(&lake.conn)?;
+        Ok((ws, lake))
+    }
 
-        let lake = LakeDb::open(&ws.paths).unwrap();
-        lake.ensure_l1_schema(&ws.paths).unwrap();
-        ensure_proactive_schema(&lake.conn).unwrap();
+    fn discovery_triage(sig: &SignalInboxRow, raw: &str) -> SignalTriageRecord {
+        parse_l15_triage_response(raw, sig, false, "mock", 1, Decimal::ZERO, store::now_ms())
+    }
 
-        let quiet_briefing = generate_and_save_briefing_with_backend(
-            &ws.paths,
-            &lake,
-            BriefingPeriod::Daily,
-            UiLang::En,
-            true,
-            Some(mock_sequence_backend(vec![])),
-        )
-        .await
-        .unwrap();
+    #[tokio::test]
+    async fn pending_discovery_blocks_quiet_briefing_until_resolved() -> Result<()> {
+        let (ws, lake) = quiet_circle("pending")?;
+        let sig = sample_signal("pending", "COST", SignalKind::Discovery);
+        lake.upsert_signals(std::slice::from_ref(&sig))?;
+        let mut rec = discovery_triage(&sig, "broken");
+        assert_eq!(rec.verdict, TriageVerdict::NeedsVerification);
+        lake.upsert_signal_triage(&rec)?;
+        let (period, lang) = (BriefingPeriod::Daily, UiLang::En);
+        let build = || {
+            let backend = Some(mock_sequence_backend(vec!["No Fat Pitches · Stay Patient"]));
+            generate_and_save_briefing_with_backend(&ws.paths, &lake, period, lang, true, backend)
+        };
+        let b = build().await?;
+        assert!(
+            b.strike_radar.is_empty() && b.filing_deltas.is_empty() && b.watchdog_hits.is_empty()
+        );
+        assert!(!b.is_quiet);
+        assert_eq!(b.pending_verification_count, 1);
+        assert!(b.headline.contains("Pending verification (1)"));
+        assert!(b.executive_summary.is_none());
+        assert!(!b.headline.contains("No Fat Pitches"));
+        rec.created_at_ms = 1;
+        lake.upsert_signal_triage(&rec)?;
+        assert!(!build().await?.is_quiet);
+        lake.upsert_signal_triage(&discovery_triage(&sig, r#"{"verdict":"noise"}"#))?;
+        let resolved = build().await?;
+        assert_eq!(resolved.pending_verification_count, 0);
+        assert!(resolved.is_quiet);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn calm_briefing_quiet_uses_zero_tokens_and_active_summarizes_once() {
+        let (ws, lake) = quiet_circle("briefing_e2e").unwrap();
+        let generate = |period, lang, reply| {
+            let backend = Some(mock_sequence_backend(vec![reply]));
+            generate_and_save_briefing_with_backend(&ws.paths, &lake, period, lang, true, backend)
+        };
+        let quiet_briefing = generate(BriefingPeriod::Daily, UiLang::En, "unexpected")
+            .await
+            .unwrap();
         assert!(quiet_briefing.is_quiet);
         assert_eq!(quiet_briefing.headline, "No Fat Pitches · Stay Patient");
         assert!(quiet_briefing.executive_summary.is_none());
@@ -2171,40 +2206,14 @@ mod tests {
             processed_mask: 0,
         }])
         .unwrap();
-        upsert_signal_triage(
-            &lake.conn,
-            &SignalTriageRecord {
-                signal_id: "sig-cost-mat".to_owned(),
-                ticker: "COST".to_owned(),
-                verdict: TriageVerdict::Material,
-                inference: Default::default(),
-                headline: "Membership pricing update".to_owned(),
-                rationale: "Positive pricing power signal".to_owned(),
-                matched_metrics: vec![],
-                suggested_metrics: vec![],
-                quotes: vec![],
-                fallback_no_metrics_warning: false,
-                model_used: "mock".to_owned(),
-                tokens_used: 50,
-                cost_usd: Decimal::ZERO,
-                created_at_ms: now,
-            },
-        )
-        .unwrap();
+        let sig = sample_signal("sig-cost-mat", "COST", SignalKind::Discovery);
+        let rec = discovery_triage(&sig, r#"{"verdict":"material"}"#);
+        upsert_signal_triage(&lake.conn, &rec).unwrap();
 
-        let active_backend = mock_sequence_backend(vec![
-            "COST entered the strike zone with an 8-K fee disclosure; verify renewal elasticity before acting.",
-        ]);
-        let active_briefing = generate_and_save_briefing_with_backend(
-            &ws.paths,
-            &lake,
-            BriefingPeriod::Daily,
-            UiLang::En,
-            true,
-            Some(active_backend),
-        )
-        .await
-        .unwrap();
+        let reply = "COST entered the strike zone with an 8-K fee disclosure.";
+        let active_briefing = generate(BriefingPeriod::Daily, UiLang::En, reply)
+            .await
+            .unwrap();
         assert!(!active_briefing.is_quiet);
         assert_eq!(active_briefing.strike_radar.len(), 1);
         assert!(active_briefing.strike_radar[0].in_strike_zone);
@@ -2215,16 +2224,9 @@ mod tests {
         assert_eq!(lake.count_briefing_summaries_today(now).unwrap(), 1);
 
         // Second run same day hits daily_briefing_summary_quota = 1 and uses 0 extra LLM tokens.
-        let quota_limited = generate_and_save_briefing_with_backend(
-            &ws.paths,
-            &lake,
-            BriefingPeriod::Weekly,
-            UiLang::Zh,
-            true,
-            Some(mock_sequence_backend(vec![])),
-        )
-        .await
-        .unwrap();
+        let quota_limited = generate(BriefingPeriod::Weekly, UiLang::Zh, "unexpected")
+            .await
+            .unwrap();
         assert!(!quota_limited.is_quiet);
         assert!(quota_limited.executive_summary.is_none());
         assert_eq!(quota_limited.summary_tokens_used, 0);
@@ -2235,16 +2237,10 @@ mod tests {
             &ws.paths,
             vec![sample_company("COST", Bucket::Watch, "0000909832")],
         );
-        let watch_briefing = generate_and_save_briefing_with_backend(
-            &ws.paths,
-            &lake,
-            BriefingPeriod::Daily,
-            UiLang::En,
-            false,
-            None,
-        )
-        .await
-        .unwrap();
+        let watch_briefing =
+            generate_and_save_briefing(&ws.paths, &lake, BriefingPeriod::Daily, UiLang::En, false)
+                .await
+                .unwrap();
         assert_eq!(watch_briefing.strike_radar.len(), 1);
         assert_eq!(watch_briefing.strike_radar[0].bucket, Bucket::Watch);
         assert!(!watch_briefing.strike_radar[0].in_strike_zone);

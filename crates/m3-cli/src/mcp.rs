@@ -3141,6 +3141,7 @@ mod tests {
                 generated_at_ms: now,
                 lang: m3_core::UiLang::En,
                 is_quiet: false,
+                pending_verification_count: 0,
                 headline: "Circle Daily Briefing · 1 Watchdog Hits".into(),
                 executive_summary: Some("Watchdog flagged MIS issuance acceleration.".into()),
                 summary_tokens_used: 300,
@@ -3169,10 +3170,9 @@ mod tests {
             json!({"period": "daily"}),
         ));
         assert!(!err);
-        assert_eq!(
-            latest["data"]["briefing"]["briefing_id"],
-            "briefing-daily-2026-11-26"
-        );
+        let briefing = &latest["data"]["briefing"];
+        assert_eq!(briefing["briefing_id"], "briefing-daily-2026-11-26");
+        assert_eq!(briefing["pending_verification_count"], 0);
 
         let (err, list) = parse_tool_payload(&call_tool(
             &mut server,

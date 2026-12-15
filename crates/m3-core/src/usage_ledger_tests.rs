@@ -296,6 +296,7 @@ fn crash_reclaim_preserves_partial_usage_flags_unknown_and_survives_duckdb_clean
         generated_at_ms: now + 500,
         lang: UiLang::En,
         is_quiet: false,
+        pending_verification_count: 0,
         headline: "1 Watchdog Hit".to_owned(),
         executive_summary: Some("Summary returned without provider usage headers.".to_owned()),
         summary_tokens_used: 0,
