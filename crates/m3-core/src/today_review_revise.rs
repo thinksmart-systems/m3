@@ -107,7 +107,7 @@ pub(super) fn resolve_revise_target(
         );
         return Ok(ReviseTargetMatch {
             alias_key: None,
-            observed_price: exact.price_vs_willing.as_ref().map(|p| p.current_price),
+            observed_price: queue.observed_price(exact),
         });
     }
 
@@ -184,7 +184,7 @@ pub(super) fn resolve_revise_target(
     {
         return Ok(ReviseTargetMatch {
             alias_key: Some(bumped.item_key.clone()),
-            observed_price: bumped.price_vs_willing.as_ref().map(|p| p.current_price),
+            observed_price: queue.observed_price(bumped),
         });
     }
 

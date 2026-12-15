@@ -18,7 +18,7 @@ use crate::today_review::{
     ReviewResolutionRecord, TodayReviewItem, TodayReviewLedger, build_item_key,
 };
 use crate::understanding::{CompanyUnderstandingRecord, JudgmentStatus};
-use crate::valuation_plan::{ValuationPlanVersion, WaitingTrigger};
+use crate::valuation_plan::{EvaluatedPlanStatus, ValuationPlanVersion, WaitingTrigger};
 
 /// Serde helper for required `Decimal` fields serialized as normalized strings.
 pub(crate) mod serde_decimal_str {
@@ -91,7 +91,7 @@ pub(crate) struct PriceEpisodeObservation {
     pub plan_version: u64,
     /// `Some(true)` = price at/below willing price; `Some(false)` = price recovered above willing price.
     pub willing_active: Option<bool>,
-    /// `Some(true)` = price in alert zone (`willing < price <= alert`); `Some(false)` = price recovered above alert price.
+    /// `Some(true)` = price reached the reminder without a willing-price hit; `Some(false)` = price recovered above alert price.
     pub alert_active: Option<bool>,
     pub current_price: Decimal,
 }
@@ -256,174 +256,106 @@ pub(crate) fn apply_price_episode_observations(
 pub(crate) fn build_plan_trigger_item(
     ticker: &str,
     latest: &ValuationPlanVersion,
-    trigger: WaitingTrigger,
-    price: Decimal,
+    status: &EvaluatedPlanStatus,
     jv: u64,
-    has_open_operating_change: bool,
+    held: bool,
     ledger: &TodayReviewLedger,
 ) -> Option<TodayReviewItem> {
-    let pv = latest.version;
-    let (source_id, rev_tag, headline, new_evidence, price_summary, paused) = match trigger {
+    let pv = status.plan_version;
+    let episode = |kind| {
+        let seq = ledger
+            .price_episodes
+            .get(&episode_key(ticker, pv, kind))
+            .map_or(1, |e| e.episode_seq);
+        if held {
+            format!("ep{seq}_paused")
+        } else {
+            format!("ep{seq}")
+        }
+    };
+    let reason = status.validity_reason.message(crate::i18n::UiLang::En);
+    let (source_id, rev_tag, headline, state) = match status.trigger {
         WaitingTrigger::Triggered {
             willing_price,
             current_price,
             ..
-        } => {
-            let paused = has_open_operating_change || latest.waiting_plan.needs_review;
-            let ep_seq = ledger
-                .price_episodes
-                .get(&episode_key(ticker, pv, PriceTriggerKind::WillingPrice))
-                .map(|e| e.episode_seq)
-                .unwrap_or(1);
-            let rev_tag = if paused {
-                format!("ep{ep_seq}_paused")
-            } else {
-                format!("ep{ep_seq}")
-            };
-            let headline = if paused {
-                format!(
-                    "{ticker} reached {} (willing {}), PAUSED pending operating-change review",
-                    current_price.normalize(),
-                    willing_price.normalize()
-                )
-            } else {
-                format!(
-                    "{ticker} reached {} (at or below willing {})",
-                    current_price.normalize(),
-                    willing_price.normalize()
-                )
-            };
-            (
-                PriceTriggerKind::WillingPrice.as_source_id(),
-                rev_tag,
-                headline,
-                Some(format!("current_price={}", current_price.normalize())),
-                Some(PriceVsWillingSummary {
-                    current_price,
-                    willing_price,
-                    trigger_state: if paused {
-                        "paused_needs_review".to_owned()
-                    } else {
-                        "triggered".to_owned()
-                    },
-                }),
-                paused,
-            )
-        }
-        WaitingTrigger::AlertReached {
-            willing_price,
-            alert_price,
-            current_price,
-            ..
-        } => {
-            let paused = has_open_operating_change || latest.waiting_plan.needs_review;
-            let ep_seq = ledger
-                .price_episodes
-                .get(&episode_key(ticker, pv, PriceTriggerKind::AlertPrice))
-                .map(|e| e.episode_seq)
-                .unwrap_or(1);
-            let rev_tag = if paused {
-                format!("ep{ep_seq}_paused")
-            } else {
-                format!("ep{ep_seq}")
-            };
-            let headline = if paused {
-                format!(
-                    "{ticker} alert price reached ({} <= {}, willing {}), PAUSED pending operating-change review",
-                    current_price.normalize(),
-                    alert_price.normalize(),
-                    willing_price.normalize()
-                )
-            } else {
-                format!(
-                    "{ticker} alert price reached ({} <= {}, willing {})",
-                    current_price.normalize(),
-                    alert_price.normalize(),
-                    willing_price.normalize()
-                )
-            };
-            (
-                PriceTriggerKind::AlertPrice.as_source_id(),
-                rev_tag,
-                headline,
-                Some(format!(
-                    "current_price={}, alert_price={}, willing_price={}",
-                    current_price.normalize(),
-                    alert_price.normalize(),
-                    willing_price.normalize()
-                )),
-                Some(PriceVsWillingSummary {
-                    current_price,
-                    willing_price,
-                    trigger_state: if paused {
-                        "paused_needs_review".to_owned()
-                    } else {
-                        "alert_reached".to_owned()
-                    },
-                }),
-                paused,
-            )
-        }
-        WaitingTrigger::PausedNeedsReview {
-            willing_price,
-            current_price,
         } => (
-            "valuation_plan",
-            "paused_needs_review".to_owned(),
+            PriceTriggerKind::WillingPrice.as_source_id(),
+            episode(PriceTriggerKind::WillingPrice),
             format!(
-                "{ticker} plan paused for review (price {}, prior willing {})",
+                "{ticker} reached {} (at or below willing {})",
                 current_price.normalize(),
                 willing_price.normalize()
             ),
-            Some(format!("current_price={}", current_price.normalize())),
-            Some(PriceVsWillingSummary {
-                current_price,
-                willing_price,
-                trigger_state: "paused_needs_review".to_owned(),
-            }),
-            true,
+            "triggered",
         ),
-        WaitingTrigger::Expired {
-            willing_price,
-            expires_at_ms,
+        WaitingTrigger::AlertReached {
+            alert_price,
+            current_price,
+            ..
         } => (
+            PriceTriggerKind::AlertPrice.as_source_id(),
+            episode(PriceTriggerKind::AlertPrice),
+            format!(
+                "{ticker} alert price reached ({} <= {}). {reason}",
+                current_price.normalize(),
+                alert_price.normalize()
+            ),
+            "alert_reached",
+        ),
+        WaitingTrigger::PausedNeedsReview { .. } => (
+            "valuation_plan",
+            "paused_needs_review".to_owned(),
+            format!("{ticker} plan paused for review. {reason}"),
+            "paused_needs_review",
+        ),
+        WaitingTrigger::Expired { expires_at_ms, .. } => (
             "valuation_plan",
             "expired".to_owned(),
-            format!(
-                "{ticker} waiting plan expired (expires_at_ms={expires_at_ms}, willing {})",
-                willing_price.normalize()
-            ),
-            Some(format!("current_price={}", price.normalize())),
-            Some(PriceVsWillingSummary {
-                current_price: price,
-                willing_price,
-                trigger_state: "expired".to_owned(),
-            }),
-            has_open_operating_change || latest.waiting_plan.needs_review,
+            format!("{ticker} waiting plan expired (expires_at_ms={expires_at_ms})"),
+            "expired",
         ),
-        WaitingTrigger::NoWillingPrice | WaitingTrigger::Waiting { .. } => return None,
+        WaitingTrigger::NoWillingPrice
+        | WaitingTrigger::Waiting { .. }
+        | WaitingTrigger::MissingQuote => return None,
     };
-
-    let item_key = build_item_key("plan_due", ticker, source_id, &rev_tag, jv, pv);
-    let legacy_ep1_key = if source_id == PriceTriggerKind::WillingPrice.as_source_id()
-        && matches!(rev_tag.as_str(), "ep1" | "ep1_paused")
-    {
-        let legacy_rev = if paused {
-            "price_reached_paused"
+    let paused = held || matches!(status.trigger, WaitingTrigger::PausedNeedsReview { .. });
+    let (headline, state) =
+        if held && !matches!(status.trigger, WaitingTrigger::PausedNeedsReview { .. }) {
+            (
+                format!("{headline} · PAUSED pending operating-change review"),
+                "paused_needs_review",
+            )
         } else {
-            "price_reached"
+            (headline, state)
         };
-        Some(build_item_key(
+    let price = status.evaluated_price();
+    let price_summary =
+        price
+            .zip(latest.waiting_plan.willing_price)
+            .map(|(current_price, willing_price)| PriceVsWillingSummary {
+                current_price,
+                willing_price,
+                trigger_state: state.to_owned(),
+            });
+    let new_evidence = price.map(|p| format!("current_price={}", p.normalize()));
+    let item_key = build_item_key("plan_due", ticker, source_id, &rev_tag, jv, pv);
+    let legacy_ep1_key = (source_id == PriceTriggerKind::WillingPrice.as_source_id()
+        && matches!(rev_tag.as_str(), "ep1" | "ep1_paused"))
+    .then(|| {
+        build_item_key(
             "plan_due",
             ticker,
             "valuation_plan",
-            legacy_rev,
+            if held {
+                "price_reached_paused"
+            } else {
+                "price_reached"
+            },
             jv,
             pv,
-        ))
-    } else {
-        None
-    };
+        )
+    });
     let resolution = ledger
         .resolutions
         .get(&item_key)
