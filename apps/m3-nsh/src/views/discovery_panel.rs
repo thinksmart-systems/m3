@@ -492,7 +492,7 @@ fn render_feed_body(mut card: View, store: AppStore, feed: &DiscoveryFeed, l: Ui
         for cand in &feed.candidates {
             card = card.child(render_candidate_row(store, cand, feed.demo_mode, l));
         }
-        card = card.child(render_primary_excerpt_panel(store, l));
+        card = card.child(render_primary_excerpt_panel(store, feed.demo_mode, l));
     }
 
     if !feed.incomplete_skipped.is_empty() {
@@ -532,8 +532,9 @@ fn render_candidate_row(
     let deferral = store.discovery.deferral_for(&cand.ticker, demo_mode);
     let existing_reason = deferral.as_ref().map(|d| d.reason.clone());
     let saved_questions = store.discovery.open_questions_for(&cand.ticker, demo_mode);
-    let is_deferring =
-        store.discovery.defer_target_ticker.get().as_deref() == Some(cand.ticker.as_str());
+    let is_deferring = store.discovery.defer_target_ticker.get().as_deref()
+        == Some(cand.ticker.as_str())
+        && store.discovery.defer_target_demo_mode.get() == demo_mode;
 
     let mut title_badges = view()
         .flex()
@@ -615,9 +616,11 @@ fn render_candidate_row(
             l.t("稍后研究", "Defer"),
             false,
             move || {
-                store
-                    .discovery
-                    .begin_defer(ticker_defer.clone(), existing_reason.clone());
+                store.discovery.begin_defer(
+                    ticker_defer.clone(),
+                    existing_reason.clone(),
+                    demo_mode,
+                );
             },
         ));
     }
@@ -773,12 +776,15 @@ fn render_candidate_row(
     row
 }
 
-fn render_primary_excerpt_panel(store: AppStore, l: UiLang) -> View {
+fn render_primary_excerpt_panel(store: AppStore, active_demo_mode: bool, l: UiLang) -> View {
     view().w_full().child(dynamic(move || {
         let Some(ticker) = store.discovery.selected_ticker.get() else {
             return view().into_element();
         };
         let demo_mode = store.discovery.selected_demo_mode.get();
+        if demo_mode != active_demo_mode {
+            return view().into_element();
+        }
         let loading = store.discovery.excerpt_loading.get();
         let lookup_opt = store.discovery.excerpt_result.get();
         let err_opt = store.discovery.excerpt_error.get();

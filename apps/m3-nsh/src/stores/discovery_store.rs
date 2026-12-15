@@ -33,6 +33,7 @@ pub struct DiscoveryStore {
 
     // ── Durable Deferral ("稍后研究 / Defer") Form ───────────────────────────
     pub defer_target_ticker: Signal<Option<String>>,
+    pub defer_target_demo_mode: Signal<bool>,
     pub defer_reason_draft: Signal<String>,
     pub defer_saving: Signal<bool>,
 
@@ -66,6 +67,7 @@ impl DiscoveryStore {
             question_saving: signal(false),
 
             defer_target_ticker: signal(None),
+            defer_target_demo_mode: signal(false),
             defer_reason_draft: signal(String::new()),
             defer_saving: signal(false),
 
@@ -91,6 +93,7 @@ impl DiscoveryStore {
         self.question_draft.set(String::new());
         self.question_saving.set(false);
         self.defer_target_ticker.set(None);
+        self.defer_target_demo_mode.set(false);
         self.defer_reason_draft.set(String::new());
         self.defer_saving.set(false);
         self.workspace_notes.set(DiscoveryNotesStore::default());
@@ -202,9 +205,10 @@ impl DiscoveryStore {
         self.question_draft.set(String::new());
     }
 
-    /// Opens the inline deferral reason editor for `ticker`.
-    pub fn begin_defer(self, ticker: String, existing_reason: Option<String>) {
+    /// Opens the inline deferral reason editor for `ticker` scoped to `demo_mode`.
+    pub fn begin_defer(self, ticker: String, existing_reason: Option<String>, demo_mode: bool) {
         self.defer_target_ticker.set(Some(ticker));
+        self.defer_target_demo_mode.set(demo_mode);
         self.defer_reason_draft
             .set(existing_reason.unwrap_or_default());
         self.action_error.set(None);
@@ -214,6 +218,7 @@ impl DiscoveryStore {
     /// Cancels the inline deferral reason editor.
     pub fn cancel_defer(self) {
         self.defer_target_ticker.set(None);
+        self.defer_target_demo_mode.set(false);
         self.defer_reason_draft.set(String::new());
     }
 
