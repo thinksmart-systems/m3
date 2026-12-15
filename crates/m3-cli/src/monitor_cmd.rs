@@ -119,9 +119,41 @@ mod tests {
             &p,
             "valuation save QHMS --expected-version 0 --scenario conservative:3:15 --willing-price 39",
         )?;
-        let define = "monitor define qhms --id renewal --metric custom:member_renewal_rate --description Stable --op drops:2 --linked-judgment-version 7";
+        // Audit A1: non-existent linked judgment version MUST be rejected.
+        assert!(
+            run(
+                &p,
+                "monitor define qhms --id bogus --metric custom:member_renewal_rate --description Stable --op drops:2 --linked-judgment-version 999",
+            )
+            .is_err()
+        );
+        // Confirm real owner-eligible understanding v1 before binding `--linked-judgment-version 1`.
+        let confirmed = m3_core::understanding::confirm_understanding(
+            &p,
+            &m3_core::understanding::ConfirmUnderstandingRequest {
+                ticker: "QHMS".into(),
+                expected_version: 0,
+                origin: m3_core::understanding::JudgmentOrigin::HumanDirect,
+                understanding: m3_core::understanding::UnderstandingLevel::Understood,
+                willing_to_own: m3_core::understanding::OwnershipWillingness::Yes,
+                notes: m3_core::understanding::SixQuestionNotes {
+                    how_it_makes_money: "Membership fees".into(),
+                    why_customers_stay: "Low unit cost".into(),
+                    why_competitors_cant_replace: "Scale".into(),
+                    where_cash_goes: "Disciplined clubs".into(),
+                    management_trust: "Aligned".into(),
+                    falsification_facts: vec!["Renewal drops 2 periods".into()],
+                    ..Default::default()
+                },
+                change_summary: "Confirm v1".into(),
+                evidence_snapshot_id: None,
+            },
+        )?;
+        assert_eq!(confirmed.current_version, 1);
+
+        let define = "monitor define qhms --id renewal --metric custom:member_renewal_rate --description Stable --op drops:2 --linked-judgment-version 1";
         let condition = run(&p, define)?;
-        assert_eq!(condition["linked_judgment_version"], 7);
+        assert_eq!(condition["linked_judgment_version"], 1);
         assert!(run(&p, define).is_err());
         assert_eq!(
             run(&p, "monitor list QHMS")?["conditions"],
