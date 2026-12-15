@@ -332,17 +332,7 @@ fn sec_edgar_company_url(cik: Option<&str>) -> Option<String> {
     ))
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
-
-fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+fn read_bounded_prefix_and_full_sha256(path: &Path, max_bytes: usize) -> Result<(Vec<u8>, String)> {
     ensure_not_symlink(path)?;
     let meta = fs::symlink_metadata(path)
         .with_context(|| format!("failed to stat filing {}", path.display()))?;
@@ -351,16 +341,32 @@ fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
         "expected regular file at {}",
         path.display()
     );
-    let file = fs::File::open(path)
+    let mut file = fs::File::open(path)
         .with_context(|| format!("failed to open filing {}", path.display()))?;
-    let mut buf = Vec::new();
-    file.take((max_bytes + 1) as u64)
-        .read_to_end(&mut buf)
-        .with_context(|| format!("failed to read filing {}", path.display()))?;
-    if buf.len() > max_bytes {
-        buf.truncate(max_bytes);
+    let mut hasher = Sha256::new();
+    let mut prefix = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut chunk)
+            .with_context(|| format!("failed to read filing {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        let slice = &chunk[..n];
+        hasher.update(slice);
+        if prefix.len() < max_bytes {
+            let take = (max_bytes - prefix.len()).min(n);
+            prefix.extend_from_slice(&slice[..take]);
+        }
     }
-    Ok(buf)
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok((prefix, hex))
 }
 
 fn detect_explicit_form_type(text: &str) -> Option<&'static str> {
@@ -543,7 +549,9 @@ pub fn load_primary_source_excerpt(
     });
 
     for file_path in cached_files {
-        let Ok(bytes) = read_bounded_file(&file_path, MAX_EXCERPT_FILE_BYTES) else {
+        let Ok((bytes, full_sha256)) =
+            read_bounded_prefix_and_full_sha256(&file_path, MAX_EXCERPT_FILE_BYTES)
+        else {
             continue;
         };
         if bytes.is_empty() {
@@ -630,7 +638,7 @@ pub fn load_primary_source_excerpt(
                 excerpt_text,
                 surrounding_context,
                 source_url,
-                source_sha256: Some(sha256_hex(&bytes)),
+                source_sha256: Some(full_sha256),
                 is_demo: false,
             }));
         }

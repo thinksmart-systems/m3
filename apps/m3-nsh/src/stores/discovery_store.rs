@@ -236,6 +236,8 @@ impl DiscoveryStore {
             return;
         }
         let epoch = self.workspace_epoch.get_untracked();
+        let expected_ticker = ticker.clone();
+        let expected_draft = question;
         self.question_saving.set(true);
         self.action_error.set(None);
         self.action_notice.set(None);
@@ -264,7 +266,13 @@ impl DiscoveryStore {
                 self.question_saving.set(false);
                 match res {
                     Ok(saved) => {
-                        self.question_draft.set(String::new());
+                        if self.selected_ticker.get_untracked().as_deref()
+                            == Some(expected_ticker.as_str())
+                            && self.selected_demo_mode.get_untracked() == demo_mode
+                            && self.question_draft.get_untracked() == expected_draft
+                        {
+                            self.question_draft.set(String::new());
+                        }
                         let target_signal = if demo_mode {
                             self.demo_notes
                         } else {
@@ -300,6 +308,8 @@ impl DiscoveryStore {
         demo_mode: bool,
     ) {
         let epoch = self.workspace_epoch.get_untracked();
+        let expected_ticker = ticker.clone();
+        let expected_reason = reason.clone();
         self.defer_saving.set(true);
         self.action_error.set(None);
         self.action_notice.set(None);
@@ -321,8 +331,13 @@ impl DiscoveryStore {
                 self.defer_saving.set(false);
                 match res {
                     Ok(rec) => {
-                        self.defer_target_ticker.set(None);
-                        self.defer_reason_draft.set(String::new());
+                        if self.defer_target_ticker.get_untracked().as_deref()
+                            == Some(expected_ticker.as_str())
+                            && self.defer_reason_draft.get_untracked() == expected_reason
+                        {
+                            self.defer_target_ticker.set(None);
+                            self.defer_reason_draft.set(String::new());
+                        }
                         let target_signal = if demo_mode {
                             self.demo_notes
                         } else {
