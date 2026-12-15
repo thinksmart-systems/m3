@@ -266,6 +266,11 @@ pub(super) fn evaluate_company_coverage(
                     }
                     CompanyCoverageStatus::Complete => {
                         let age = now_ms_val.saturating_sub(entry.checked_at_ms);
+                        let period_gap = period_staleness_reason(
+                            &entry.checked_through_date,
+                            now_ms_val,
+                            stale_after_ms,
+                        );
                         if age > stale_after_ms {
                             ticker_complete = false;
                             missing_or_failed_tickers.push(CompanyCoverageGap {
@@ -276,6 +281,13 @@ pub(super) fn evaluate_company_coverage(
                                     source.as_str(),
                                     entry.checked_through_date
                                 ),
+                            });
+                        } else if let Some(period_reason) = period_gap {
+                            ticker_complete = false;
+                            missing_or_failed_tickers.push(CompanyCoverageGap {
+                                ticker: ticker.clone(),
+                                source,
+                                reason: format!("{} {period_reason}", source.as_str()),
                             });
                         } else {
                             match source {
@@ -311,4 +323,36 @@ pub(super) fn evaluate_company_coverage(
         latest_sec_ms,
         latest_price_ms,
     )
+}
+
+/// Formats an epoch millisecond timestamp as a UTC `YYYY-MM-DD` coverage date string.
+pub fn coverage_date_for_ms(ms: u64) -> String {
+    i64::try_from(ms)
+        .ok()
+        .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| "1970-01-01".to_owned())
+}
+
+fn period_staleness_reason(
+    checked_through_date: &str,
+    now_ms_val: u64,
+    stale_after_ms: u64,
+) -> Option<String> {
+    let Ok(through) = NaiveDate::parse_from_str(checked_through_date.trim(), "%Y-%m-%d") else {
+        return Some(format!(
+            "has invalid checked_through_date `{checked_through_date}`"
+        ));
+    };
+    let now_i64 = i64::try_from(now_ms_val).ok()?;
+    let now_utc = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now_i64)?;
+    let review_date = now_utc.date_naive();
+    let max_lag_days = i64::try_from((stale_after_ms / 86_400_000).max(1)).unwrap_or(7);
+    let lag_days = review_date.signed_duration_since(through).num_days();
+    if lag_days > max_lag_days {
+        return Some(format!(
+            "checked_through_date {through} lags review date {review_date} by {lag_days}d (max {max_lag_days}d)"
+        ));
+    }
+    None
 }

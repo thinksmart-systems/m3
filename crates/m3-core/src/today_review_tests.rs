@@ -1198,7 +1198,7 @@ fn a3_per_company_coverage_15_of_15_reaches_all_quiet_verified() -> Result<()> {
             CompanySourceCoverage {
                 ticker: ticker.clone(),
                 source: CoverageSource::SecFilingEvents,
-                checked_through_date: "2026-12-15".to_owned(),
+                checked_through_date: "2033-05-18".to_owned(),
                 checked_at_ms: now - 60_000,
                 status: CompanyCoverageStatus::Complete,
             },
@@ -1209,7 +1209,7 @@ fn a3_per_company_coverage_15_of_15_reaches_all_quiet_verified() -> Result<()> {
         CompanySourceCoverage {
             ticker: "CMP01".to_owned(),
             source: CoverageSource::DailyPrice,
-            checked_through_date: "2026-12-15".to_owned(),
+            checked_through_date: "2033-05-18".to_owned(),
             checked_at_ms: now - 30_000,
             status: CompanyCoverageStatus::Complete,
         },
@@ -1253,7 +1253,7 @@ fn a3_per_company_coverage_14_of_15_and_1_partial_failure_names_only_failed_comp
             CompanySourceCoverage {
                 ticker: ticker.clone(),
                 source: CoverageSource::SecFilingEvents,
-                checked_through_date: "2026-12-15".to_owned(),
+                checked_through_date: "2033-05-18".to_owned(),
                 checked_at_ms: now - 60_000,
                 status,
             },
@@ -1311,7 +1311,7 @@ fn a3_per_company_coverage_survives_cache_cleanup_and_backup_restore() -> Result
             CompanySourceCoverage {
                 ticker: ticker.clone(),
                 source: CoverageSource::SecFilingEvents,
-                checked_through_date: "2026-12-15".to_owned(),
+                checked_through_date: "2033-05-18".to_owned(),
                 checked_at_ms: now - 30_000,
                 status: CompanyCoverageStatus::Complete,
             },
@@ -1380,5 +1380,102 @@ fn a3_per_company_coverage_survives_cache_cleanup_and_backup_restore() -> Result
     );
 
     let _ = fs::remove_dir_all(&paths.repo_root);
+    Ok(())
+}
+
+#[test]
+fn a3_stale_through_date_and_corrupt_duckdb_never_claim_all_quiet() -> Result<()> {
+    let now = 2_000_000_000_000u64; // 2033-05-18 UTC
+
+    // 1. Fresh checked_at_ms with an old checked_through_date (2020-01-01) must fail freshness!
+    let stale_paths = temp_ws("a3-stale-through-date");
+    let _ = seed_n_watchlist_companies(&stale_paths, 2)?;
+    let _ = record_company_coverage(
+        &stale_paths,
+        CompanySourceCoverage {
+            ticker: "CMP01".to_owned(),
+            source: CoverageSource::SecFilingEvents,
+            checked_through_date: "2033-05-18".to_owned(),
+            checked_at_ms: now - 10_000,
+            status: CompanyCoverageStatus::Complete,
+        },
+    )?;
+    let _ = record_company_coverage(
+        &stale_paths,
+        CompanySourceCoverage {
+            ticker: "CMP02".to_owned(),
+            source: CoverageSource::SecFilingEvents,
+            checked_through_date: "2020-01-01".to_owned(),
+            checked_at_ms: now - 10_000,
+            status: CompanyCoverageStatus::Complete,
+        },
+    )?;
+    let q_stale = build_today_review_from_workspace(&stale_paths, now)?;
+    assert!(
+        matches!(
+            q_stale.quiet_state,
+            TodayQuietState::CoverageIncomplete { .. }
+        ),
+        "expected CoverageIncomplete for old checked_through_date, got {:?}",
+        q_stale.quiet_state
+    );
+    let summary = q_stale
+        .company_coverage
+        .as_ref()
+        .context("expected company_coverage summary")?;
+    assert_eq!(summary.checked_tickers, vec!["CMP01".to_owned()]);
+    assert_eq!(summary.missing_or_failed_tickers.len(), 1);
+    assert_eq!(summary.missing_or_failed_tickers[0].ticker, "CMP02");
+    assert!(
+        summary.missing_or_failed_tickers[0]
+            .reason
+            .contains("2020-01-01")
+    );
+    let _ = fs::remove_dir_all(&stale_paths.repo_root);
+
+    // 2. Corrupt/unopenable m3.duckdb must surface a gap instead of silently reporting AllQuietVerified.
+    let corrupt_paths = temp_ws("a3-corrupt-duckdb");
+    let tickers = seed_n_watchlist_companies(&corrupt_paths, 2)?;
+    for ticker in &tickers {
+        let _ = record_company_coverage(
+            &corrupt_paths,
+            CompanySourceCoverage {
+                ticker: ticker.clone(),
+                source: CoverageSource::SecFilingEvents,
+                checked_through_date: "2033-05-18".to_owned(),
+                checked_at_ms: now - 10_000,
+                status: CompanyCoverageStatus::Complete,
+            },
+        )?;
+    }
+    let db_path = corrupt_paths.lake_db_path();
+    if let Some(parent) = db_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&db_path, b"corrupt-non-duckdb-bytes")?;
+
+    let q_corrupt = build_today_review_from_workspace(&corrupt_paths, now)?;
+    assert!(
+        matches!(
+            q_corrupt.quiet_state,
+            TodayQuietState::CoverageIncomplete { .. }
+        ),
+        "expected CoverageIncomplete when m3.duckdb cannot open, got {:?}",
+        q_corrupt.quiet_state
+    );
+    let sec_cov = q_corrupt
+        .checked_sources
+        .iter()
+        .find(|s| s.source_name == "sec_filing_events")
+        .context("expected sec_filing_events source coverage")?;
+    assert!(
+        sec_cov
+            .gap_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("failed to open L1 SEC filing database")
+    );
+    let _ = fs::remove_dir_all(&corrupt_paths.repo_root);
+
     Ok(())
 }

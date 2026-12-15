@@ -36,7 +36,7 @@ mod coverage;
 pub use coverage::{
     CompanyCoverageGap, CompanyCoverageStatus, CompanyCoverageSummary, CompanySourceCoverage,
     CoverageSource, TODAY_COVERAGE_FILENAME, TODAY_COVERAGE_SCHEMA_VERSION, TodayCoverageLedger,
-    load_company_coverage, record_company_coverage, today_coverage_path,
+    coverage_date_for_ms, load_company_coverage, record_company_coverage, today_coverage_path,
 };
 
 #[path = "today_review_episodes.rs"]
@@ -1271,73 +1271,82 @@ pub fn build_today_review_from_workspace(
         episodes::load_operating_monitor_signals(paths, &scoped_tickers)?;
     let mut query_err: Option<String> = None;
     let mut lake_sec_ts: Option<u64> = None;
-    if let Ok(Some(db)) = crate::lake::LakeDb::open_read_only_if_exists(paths) {
-        'outer: for ticker in &scoped_tickers {
-            let incorporated_filing_end = valuation_plan::load_valuation_history(paths, ticker)?
-                .and_then(|h| {
-                    h.versions
-                        .last()
-                        .and_then(|v| v.waiting_plan.evidence_snapshot_id.clone())
-                })
-                .and_then(|id| crate::evidence_snapshot::load_evidence_snapshot(paths, &id).ok())
-                .and_then(|snap| snap.report_summary.latest_filing_end);
-            for form in SEC_FILING_FORMS {
-                match db.list_events(Some(ticker), Some(form), false, usize::MAX) {
-                    Ok(events) => {
-                        for ev in events {
-                            if !ev.source.eq_ignore_ascii_case("sec_edgar") {
-                                continue;
+    match crate::lake::LakeDb::open_read_only_if_exists(paths) {
+        Ok(Some(db)) => {
+            'outer: for ticker in &scoped_tickers {
+                let incorporated_filing_end =
+                    valuation_plan::load_valuation_history(paths, ticker)?
+                        .and_then(|h| {
+                            h.versions
+                                .last()
+                                .and_then(|v| v.waiting_plan.evidence_snapshot_id.clone())
+                        })
+                        .and_then(|id| {
+                            crate::evidence_snapshot::load_evidence_snapshot(paths, &id).ok()
+                        })
+                        .and_then(|snap| snap.report_summary.latest_filing_end);
+                for form in SEC_FILING_FORMS {
+                    match db.list_events(Some(ticker), Some(form), false, usize::MAX) {
+                        Ok(events) => {
+                            for ev in events {
+                                if !ev.source.eq_ignore_ascii_case("sec_edgar") {
+                                    continue;
+                                }
+                                if let (Some(bound_end), Some(ev_date)) = (
+                                    incorporated_filing_end.as_deref(),
+                                    ev.filing_date
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|d| !d.is_empty()),
+                                ) && ev_date <= bound_end
+                                {
+                                    continue;
+                                }
+                                let rev = ev
+                                    .filing_date
+                                    .clone()
+                                    .filter(|d| !d.trim().is_empty())
+                                    .unwrap_or_else(|| ev.occurred_at_ms.to_string());
+                                corpus_filings.push(ReviewFilingSignal {
+                                    ticker: ticker.clone(),
+                                    source_id: ev.event_id,
+                                    source_revision: rev.clone(),
+                                    headline: ev.title,
+                                    new_evidence: ev.summary,
+                                    prior_assumption: None,
+                                    undermines_assumption: false,
+                                    missing_fields: vec![format!(
+                                        "Compare {} ({rev}) against saved understanding & valuation premises",
+                                        ev.event_type
+                                    )],
+                                    global_rank: None,
+                                    published_at_ms: ev.occurred_at_ms,
+                                });
                             }
-                            if let (Some(bound_end), Some(ev_date)) = (
-                                incorporated_filing_end.as_deref(),
-                                ev.filing_date
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|d| !d.is_empty()),
-                            ) && ev_date <= bound_end
-                            {
-                                continue;
-                            }
-                            let rev = ev
-                                .filing_date
-                                .clone()
-                                .filter(|d| !d.trim().is_empty())
-                                .unwrap_or_else(|| ev.occurred_at_ms.to_string());
-                            corpus_filings.push(ReviewFilingSignal {
-                                ticker: ticker.clone(),
-                                source_id: ev.event_id,
-                                source_revision: rev.clone(),
-                                headline: ev.title,
-                                new_evidence: ev.summary,
-                                prior_assumption: None,
-                                undermines_assumption: false,
-                                missing_fields: vec![format!(
-                                    "Compare {} ({rev}) against saved understanding & valuation premises",
-                                    ev.event_type
-                                )],
-                                global_rank: None,
-                                published_at_ms: ev.occurred_at_ms,
-                            });
                         }
-                    }
-                    Err(err) => {
-                        query_err = Some(format!("query {form} events for {ticker}: {err}"));
-                        break 'outer;
+                        Err(err) => {
+                            query_err = Some(format!("query {form} events for {ticker}: {err}"));
+                            break 'outer;
+                        }
                     }
                 }
             }
+            let b_ts = db
+                .read_watermark(crate::events::WM_L1_BOOTSTRAP)
+                .ok()
+                .flatten()
+                .map(|w| w.synced_at_ms);
+            let c_ts = db
+                .read_watermark(crate::events::WM_L1_CATCHUP)
+                .ok()
+                .flatten()
+                .map(|w| w.synced_at_ms);
+            lake_sec_ts = b_ts.into_iter().chain(c_ts).max();
         }
-        let b_ts = db
-            .read_watermark(crate::events::WM_L1_BOOTSTRAP)
-            .ok()
-            .flatten()
-            .map(|w| w.synced_at_ms);
-        let c_ts = db
-            .read_watermark(crate::events::WM_L1_CATCHUP)
-            .ok()
-            .flatten()
-            .map(|w| w.synced_at_ms);
-        lake_sec_ts = b_ts.into_iter().chain(c_ts).max();
+        Ok(None) => {}
+        Err(err) => {
+            query_err = Some(format!("failed to open L1 SEC filing database: {err}"));
+        }
     }
 
     let sec_gaps: Vec<String> = company_cov

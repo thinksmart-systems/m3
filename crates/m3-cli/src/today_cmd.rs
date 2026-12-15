@@ -452,6 +452,8 @@ mod tests {
             },
         )?;
 
+        let today_str = m3_core::today_review::coverage_date_for_ms(store::now_ms());
+
         // Record AAPL complete, MSFT failed -> CoverageIncomplete naming only MSFT.
         let rec_aapl = run(
             &paths,
@@ -462,7 +464,7 @@ mod tests {
                 "--source".into(),
                 "sec_filing_events".into(),
                 "--through".into(),
-                "2026-12-15".into(),
+                today_str.clone(),
             ],
         )?;
         assert_eq!(rec_aapl["ok"], true);
@@ -476,7 +478,7 @@ mod tests {
                 "--source".into(),
                 "sec_filing_events".into(),
                 "--through".into(),
-                "2026-12-15".into(),
+                today_str.clone(),
                 "--status".into(),
                 "failed".into(),
                 "--reason".into(),
@@ -513,7 +515,7 @@ mod tests {
                 "--source".into(),
                 "sec_filing_events".into(),
                 "--through".into(),
-                "2026-12-15".into(),
+                today_str,
             ],
         )?;
         assert_eq!(rec_msft_ok["ok"], true);
