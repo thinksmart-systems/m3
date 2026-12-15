@@ -349,10 +349,29 @@ fn load_validated_record(
 /// Saves an unconfirmed understanding draft bound to `(ticker, expected_version, origin)`.
 ///
 /// Always strips `confirmed_at_ms` (`status = Draft`), never modifies `history`, and rejects
-/// stale `expected_version` with a conflict error.
+/// stale `expected_version` with a conflict error. Empty fields inherit values from any
+/// currently active draft (partial-update CLI semantics).
 pub fn save_understanding_draft(
     paths: &WorkspacePaths,
     req: &DraftUnderstandingRequest,
+) -> Result<CompanyUnderstandingRecord> {
+    save_understanding_draft_with_mode(paths, req, false)
+}
+
+/// Saves an unconfirmed understanding draft using full-form replacement semantics:
+/// cleared fields in `req.notes` are persisted as empty/absent rather than inherited from
+/// any previous `active_draft`.
+pub fn save_understanding_draft_replacing(
+    paths: &WorkspacePaths,
+    req: &DraftUnderstandingRequest,
+) -> Result<CompanyUnderstandingRecord> {
+    save_understanding_draft_with_mode(paths, req, true)
+}
+
+fn save_understanding_draft_with_mode(
+    paths: &WorkspacePaths,
+    req: &DraftUnderstandingRequest,
+    replace_notes: bool,
 ) -> Result<CompanyUnderstandingRecord> {
     let canonical = Ticker::parse(&req.ticker).map_err(anyhow::Error::from)?;
     let ticker = canonical.as_str().to_owned();
@@ -373,10 +392,14 @@ pub fn save_understanding_draft(
         let next_version = record.current_version.saturating_add(1);
         let merged_notes = match record.active_draft.take() {
             Some(mut outgoing) => {
-                let merged = merge_notes_with_draft(&req.notes, &outgoing.notes);
+                let notes = if replace_notes {
+                    normalize_notes(&req.notes)
+                } else {
+                    merge_notes_with_draft(&req.notes, &outgoing.notes)
+                };
                 outgoing.status = JudgmentStatus::Superseded;
                 record.draft_history.push(outgoing);
-                merged
+                notes
             }
             None => normalize_notes(&req.notes),
         };
@@ -406,9 +429,28 @@ pub fn save_understanding_draft(
 /// Requires `origin == JudgmentOrigin::HumanDirect`, validates `expected_version`, supersedes
 /// any prior `Confirmed` version while keeping it immutable in `history`, captures an
 /// `evidence_snapshot_id` when a computed report exists, and clears `active_draft`.
+/// Empty fields inherit from any currently active draft (partial-update CLI semantics).
 pub fn confirm_understanding(
     paths: &WorkspacePaths,
     req: &ConfirmUnderstandingRequest,
+) -> Result<CompanyUnderstandingRecord> {
+    confirm_understanding_with_mode(paths, req, false)
+}
+
+/// Records a new immutable `Confirmed` understanding version using full-form replacement
+/// semantics: cleared fields in `req.notes` are persisted as empty/absent so human sign-off
+/// matches the exact reviewed form verbatim.
+pub fn confirm_understanding_replacing(
+    paths: &WorkspacePaths,
+    req: &ConfirmUnderstandingRequest,
+) -> Result<CompanyUnderstandingRecord> {
+    confirm_understanding_with_mode(paths, req, true)
+}
+
+fn confirm_understanding_with_mode(
+    paths: &WorkspacePaths,
+    req: &ConfirmUnderstandingRequest,
+    replace_notes: bool,
 ) -> Result<CompanyUnderstandingRecord> {
     ensure!(
         req.origin == JudgmentOrigin::HumanDirect,
@@ -460,10 +502,14 @@ pub fn confirm_understanding(
         let next_version = record.current_version.saturating_add(1);
         let merged_notes = match record.active_draft.take() {
             Some(mut draft) => {
-                let merged = merge_notes_with_draft(&req.notes, &draft.notes);
+                let notes = if replace_notes {
+                    normalize_notes(&req.notes)
+                } else {
+                    merge_notes_with_draft(&req.notes, &draft.notes)
+                };
                 draft.status = JudgmentStatus::Superseded;
                 record.draft_history.push(draft);
-                merged
+                notes
             }
             None => normalize_notes(&req.notes),
         };
