@@ -296,10 +296,24 @@ pub fn extract_verified_owner_earnings_per_share_as_of(
             let Some((parsed_period, canonical_label)) = resolve_fiscal_period(period) else {
                 continue;
             };
+            // Preserve calculator share-basis guards (e.g. BRK.B / diluted-vs-ending mismatch):
+            // never compute a per-share figure when the share basis is rejected.
+            let share_basis_rejected = snap.report_summary.share_basis_mismatched
+                || !crate::calculator::guards_from_provenance(
+                    &snap.ticker,
+                    &snap.report_summary.provenance_summary,
+                    period.diluted_shares.unwrap_or(Decimal::ZERO),
+                    None,
+                )
+                .share_basis_valid;
             // Pure Decimal division; never substitute revenue or zero-fill missing shares.
-            let value = match (period.strict_owner_earnings, period.diluted_shares) {
-                (Some(oe), Some(shares)) if shares > Decimal::ZERO => oe.checked_div(shares),
-                _ => None,
+            let value = if share_basis_rejected {
+                None
+            } else {
+                match (period.strict_owner_earnings, period.diluted_shares) {
+                    (Some(oe), Some(shares)) if shares > Decimal::ZERO => oe.checked_div(shares),
+                    _ => None,
+                }
             };
             let entries = by_period.entry(parsed_period).or_default();
             // Deduplicate equivalent financial disclosures independently of snapshot_id so
@@ -1133,6 +1147,117 @@ mod tests {
         assert_eq!(run2.period_disclosures.len(), 1);
         assert_eq!(run2.period_disclosures[0].snapshot_id, snap1.snapshot_id);
         assert_eq!(run2.evaluated_observations[0].source_ref, snap1.snapshot_id);
+
+        fs::remove_dir_all(p.repo_root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn share_basis_guard_suppresses_per_share_earnings_for_dual_class_and_flagged_snapshots()
+    -> Result<()> {
+        let p = temp_workspace()?;
+
+        // 1. Dual-class ticker BRK.B is rejected by calculator::is_share_basis_mismatched.
+        define_operating_condition(
+            &p,
+            OperatingCondition {
+                condition_id: "brk_oe".into(),
+                ticker: "BRK.B".into(),
+                linked_judgment_version: None,
+                description: "Owner earnings per share >= 10".into(),
+                source_wording: None,
+                check_mode: ConditionCheckMode::AutoCheckable,
+                metric: OperatingMetricKind::OwnerEarningsPerShare,
+                op: ComparisonOp::LessThan,
+                threshold: Some(Decimal::from(10)),
+                disclosed_required: true,
+                created_at_ms: 0,
+            },
+        )?;
+        let brk_snap = capture_snapshot(
+            &p,
+            "BRK.B",
+            &"f1".repeat(32),
+            vec![annual_row("FY2024", "2024-12-31", 1000, Some(500), 100)],
+        )?;
+        assert!(brk_snap.report_summary.share_basis_mismatched);
+        let brk_check = auto_check_operating_conditions(&p, "BRK.B", brk_snap.captured_at_ms)?;
+        assert_eq!(brk_check.evaluated_observations[0].value, None);
+        assert!(matches!(
+            brk_check.monitor_report.results[0].verdict,
+            OperatingConditionVerdict::NeedsManualVerification { .. }
+        ));
+
+        // 2. Ordinary ticker with SHARE_BASIS_MISMATCH warning (e.g. ending-vs-diluted mismatch)
+        // must also emit value = None and stay NeedsManualVerification.
+        define_operating_condition(
+            &p,
+            OperatingCondition {
+                condition_id: "qhms_oe".into(),
+                ticker: "QHMS".into(),
+                linked_judgment_version: None,
+                description: "Owner earnings per share >= 3".into(),
+                source_wording: None,
+                check_mode: ConditionCheckMode::AutoCheckable,
+                metric: OperatingMetricKind::OwnerEarningsPerShare,
+                op: ComparisonOp::LessThan,
+                threshold: Some(Decimal::from(3)),
+                disclosed_required: true,
+                created_at_ms: 0,
+            },
+        )?;
+        let flagged_report = MungerReport {
+            schema_version: crate::calculator::REPORT_SCHEMA_VERSION,
+            computed_at_ms: store::now_ms(),
+            ticker: "QHMS".into(),
+            name: "QHMS Corp.".into(),
+            bucket: Bucket::Core,
+            source: DataSource::SecEdgar,
+            cik: None,
+            currency: "USD".into(),
+            circle: "Test".into(),
+            too_hard_reason: None,
+            assumptions: ValuationAssumptions {
+                multiple_low: Decimal::from(15),
+                multiple_high: Decimal::from(18),
+                target_return_pct: Decimal::from(10),
+                expected_growth_pct: Decimal::from(6),
+                strike_price_override: None,
+            },
+            price: None,
+            raw_sha256: Some("f2".repeat(32)),
+            latest_filing_end: Some("2024-12-31".into()),
+            annual_rows: vec![annual_row("FY2024", "2024-12-31", 500, Some(200), 100)],
+            ttm_row: None,
+            latest_ytd: None,
+            roic_5y_avg_pct: None,
+            roic_5y_stddev_pct: None,
+            gross_margin_5y_avg_pct: None,
+            gross_margin_5y_stddev_pct: None,
+            share_change_3y_pct: None,
+            share_change_5y_pct: None,
+            net_debt: None,
+            net_debt_to_owner_earnings: None,
+            fy_valuation: None,
+            ttm_valuation: None,
+            warnings: vec![crate::model::WarningFlag {
+                code: "SHARE_BASIS_MISMATCH".into(),
+                severity: crate::model::WarningSeverity::Red,
+                title: "Share basis mismatch".into(),
+                detail: "Diluted shares differ from ending shares by >10x".into(),
+            }],
+            status: StrikeZoneStatus::Wait,
+            provenance_summary: Vec::new(),
+        };
+        let flagged_snap = evidence_snapshot::capture_evidence_snapshot(&p, &flagged_report)?;
+        assert!(flagged_snap.report_summary.share_basis_mismatched);
+        let flagged_check =
+            auto_check_operating_conditions(&p, "QHMS", flagged_snap.captured_at_ms)?;
+        assert_eq!(flagged_check.evaluated_observations[0].value, None);
+        assert!(matches!(
+            flagged_check.monitor_report.results[0].verdict,
+            OperatingConditionVerdict::NeedsManualVerification { .. }
+        ));
 
         fs::remove_dir_all(p.repo_root)?;
         Ok(())
