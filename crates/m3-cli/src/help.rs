@@ -90,6 +90,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--scope-limitation",
     "--input-file",
     "--as-of",
+    "--through",
 ];
 
 /// Returns true when the CLI flag at `flag_idx` consumes the immediately following token as a value.
@@ -733,16 +734,24 @@ USAGE:
 USAGE:
   m3 today [status]
   m3 today resolve <ITEM_KEY> --action maintain|revise|reject|wait [--ticker <TICKER>] [--note <TEXT>]
+  m3 today record-coverage <TICKER> --source sec_filing_events|daily_price --through <YYYY-MM-DD> [--status complete|failed] [--reason <TEXT>]
 
 OPTIONS (resolve):
   --action <ACTION>     Owner decision: maintain, revise, reject, or wait
   --ticker <TICKER>     Explicit ticker (optional if inferable from <ITEM_KEY>)
   --note <TEXT>         Resolution note (required when --action wait)
 
+OPTIONS (record-coverage):
+  --source <SOURCE>     Coverage source: sec_filing_events or daily_price
+  --through <DATE>      Inclusive YYYY-MM-DD date checked through
+  --status <STATUS>     complete (default) or failed
+  --reason <TEXT>       Failure reason (required when --status failed)
+
 EXAMPLES:
   m3 today
   m3 today status
   m3 today resolve operating_change:QHMS:10-K-2026:rev1:jv1:pv1 --action wait --note \"Wait for Q2 footnote\"
+  m3 today record-coverage AAPL --source sec_filing_events --through 2026-12-15
 "
         }
         "monitor" => {

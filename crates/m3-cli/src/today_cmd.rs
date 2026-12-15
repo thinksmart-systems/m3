@@ -1,13 +1,13 @@
-//! `m3 today` CLI subcommand handlers (`status`, `resolve`).
+//! `m3 today` CLI subcommand handlers (`status`, `resolve`, `record-coverage`).
 
 use anyhow::{Context, Result, bail};
 use m3_core::{
     store::{self, WorkspacePaths},
-    today_review,
+    today_review::{self, CompanyCoverageStatus, CompanySourceCoverage, CoverageSource},
 };
 use serde_json::json;
 
-const TODAY_USAGE: &str = "usage: m3 today [status | resolve <ITEM_KEY> --action maintain|revise|reject|wait [--ticker <TICKER>] [--note <TEXT>]]";
+const TODAY_USAGE: &str = "usage: m3 today [status | resolve <ITEM_KEY> --action maintain|revise|reject|wait [--ticker <TICKER>] [--note <TEXT>] | record-coverage <TICKER> --source sec_filing_events|daily_price --through <YYYY-MM-DD> [--status complete|failed] [--reason <TEXT>]]";
 
 pub(crate) fn cmd_today(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value> {
     let sub = args.first().map(String::as_str).unwrap_or("status");
@@ -15,6 +15,7 @@ pub(crate) fn cmd_today(paths: &WorkspacePaths, args: &[String]) -> Result<serde
     match sub {
         "status" => cmd_today_status(paths, rest),
         "resolve" => cmd_today_resolve(paths, rest),
+        "record-coverage" => cmd_today_record_coverage(paths, rest),
         _ => bail!("{TODAY_USAGE}"),
     }
 }
@@ -80,6 +81,95 @@ fn cmd_today_resolve(paths: &WorkspacePaths, args: &[String]) -> Result<serde_js
         "ok": true,
         "data": {
             "resolution": record,
+        }
+    }))
+}
+
+fn cmd_today_record_coverage(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value> {
+    let mut ticker: Option<String> = None;
+    let mut source: Option<String> = None;
+    let mut through: Option<String> = None;
+    let mut status_raw = "complete".to_owned();
+    let mut reason: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--source" => {
+                i += 1;
+                source = Some(
+                    args.get(i)
+                        .context("--source requires sec_filing_events|daily_price")?
+                        .clone(),
+                );
+            }
+            "--through" => {
+                i += 1;
+                through = Some(
+                    args.get(i)
+                        .context("--through requires YYYY-MM-DD")?
+                        .clone(),
+                );
+            }
+            "--status" => {
+                i += 1;
+                status_raw = args
+                    .get(i)
+                    .context("--status requires complete|failed")?
+                    .clone();
+            }
+            "--reason" => {
+                i += 1;
+                reason = Some(args.get(i).context("--reason requires text")?.clone());
+            }
+            flag if flag.starts_with('-') => bail!("unknown today record-coverage flag: {flag}"),
+            value if ticker.is_none() => ticker = Some(value.to_owned()),
+            extra => bail!("unexpected extra argument for today record-coverage: {extra}"),
+        }
+        i += 1;
+    }
+
+    let ticker = ticker.context(
+        "usage: m3 today record-coverage <TICKER> --source sec_filing_events|daily_price --through <YYYY-MM-DD> [--status complete|failed] [--reason <TEXT>]",
+    )?;
+    let source: CoverageSource = source
+        .context("--source sec_filing_events|daily_price is required")?
+        .parse()?;
+    let checked_through_date = through.context("--through <YYYY-MM-DD> is required")?;
+
+    let status = match status_raw.trim().to_ascii_lowercase().as_str() {
+        "complete" => {
+            if reason.is_some() {
+                bail!("--reason is only valid when --status is failed");
+            }
+            CompanyCoverageStatus::Complete
+        }
+        "failed" | "partial_failure" => {
+            let reason = reason
+                .map(|r| r.trim().to_owned())
+                .filter(|r| !r.is_empty())
+                .context("--reason is required when --status is failed")?;
+            CompanyCoverageStatus::PartialFailure { reason }
+        }
+        other => bail!("unsupported coverage status `{other}` (expected complete|failed)"),
+    };
+
+    let record = today_review::record_company_coverage(
+        paths,
+        CompanySourceCoverage {
+            ticker,
+            source,
+            checked_through_date,
+            checked_at_ms: store::now_ms(),
+            status,
+        },
+    )?;
+
+    Ok(json!({
+        "schema_version": 1,
+        "ok": true,
+        "data": {
+            "coverage": record,
         }
     }))
 }
@@ -300,6 +390,150 @@ mod tests {
             ],
         )?;
         assert_eq!(val_show["data"]["trigger"]["state"], "paused_needs_review");
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn cli_today_record_coverage_reaches_all_quiet_and_reports_partial_failure() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "m3-cli-today-cov-{}-{}",
+            std::process::id(),
+            store::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let paths = WorkspacePaths::from_root(root.clone());
+        fs::create_dir_all(&paths.workbench_dir)?;
+
+        // Seed 2 watchlist companies via workbench/watchlist.json.
+        store::write_json_atomic(
+            &paths.watchlist_path(),
+            &m3_core::model::WatchlistFile {
+                schema_version: 1,
+                benchmark_symbol: "SPY".to_owned(),
+                default_target_return_pct: rust_decimal::Decimal::from(15),
+                companies: vec![
+                    m3_core::model::CompanyEntry {
+                        ticker: "AAPL".to_owned(),
+                        name: "Apple Inc.".to_owned(),
+                        bucket: m3_core::model::Bucket::Core,
+                        source: m3_core::model::DataSource::SecEdgar,
+                        cik: Some("0000320193".to_owned()),
+                        currency: "USD".to_owned(),
+                        circle: String::new(),
+                        too_hard_reason: None,
+                        assumptions: m3_core::model::ValuationAssumptions {
+                            multiple_low: rust_decimal::Decimal::from(15),
+                            multiple_high: rust_decimal::Decimal::from(20),
+                            target_return_pct: rust_decimal::Decimal::from(15),
+                            expected_growth_pct: rust_decimal::Decimal::from(8),
+                            strike_price_override: None,
+                        },
+                    },
+                    m3_core::model::CompanyEntry {
+                        ticker: "MSFT".to_owned(),
+                        name: "Microsoft Corp.".to_owned(),
+                        bucket: m3_core::model::Bucket::Core,
+                        source: m3_core::model::DataSource::SecEdgar,
+                        cik: Some("0000789019".to_owned()),
+                        currency: "USD".to_owned(),
+                        circle: String::new(),
+                        too_hard_reason: None,
+                        assumptions: m3_core::model::ValuationAssumptions {
+                            multiple_low: rust_decimal::Decimal::from(15),
+                            multiple_high: rust_decimal::Decimal::from(20),
+                            target_return_pct: rust_decimal::Decimal::from(15),
+                            expected_growth_pct: rust_decimal::Decimal::from(8),
+                            strike_price_override: None,
+                        },
+                    },
+                ],
+            },
+        )?;
+
+        let today_str = m3_core::today_review::coverage_date_for_ms(store::now_ms());
+
+        // Record AAPL complete, MSFT failed -> CoverageIncomplete naming only MSFT.
+        let rec_aapl = run(
+            &paths,
+            &[
+                "today".into(),
+                "record-coverage".into(),
+                "AAPL".into(),
+                "--source".into(),
+                "sec_filing_events".into(),
+                "--through".into(),
+                today_str.clone(),
+            ],
+        )?;
+        assert_eq!(rec_aapl["ok"], true);
+
+        let rec_msft_fail = run(
+            &paths,
+            &[
+                "today".into(),
+                "record-coverage".into(),
+                "MSFT".into(),
+                "--source".into(),
+                "sec_filing_events".into(),
+                "--through".into(),
+                today_str.clone(),
+                "--status".into(),
+                "failed".into(),
+                "--reason".into(),
+                "SEC EDGAR 503 timeout".into(),
+            ],
+        )?;
+        assert_eq!(rec_msft_fail["ok"], true);
+
+        let partial = run(&paths, &["today".into(), "status".into()])?;
+        assert_eq!(
+            partial["data"]["quiet_state"]["state"],
+            "coverage_incomplete"
+        );
+        let missing = partial["data"]["company_coverage"]["missing_or_failed_tickers"]
+            .as_array()
+            .context("expected missing_or_failed_tickers array")?;
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0]["ticker"], "MSFT");
+        assert_eq!(missing[0]["source"], "sec_filing_events");
+        assert!(
+            missing[0]["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("SEC EDGAR 503 timeout")
+        );
+
+        // Now record MSFT complete -> AllQuietVerified.
+        let rec_msft_ok = run(
+            &paths,
+            &[
+                "today".into(),
+                "record-coverage".into(),
+                "MSFT".into(),
+                "--source".into(),
+                "sec_filing_events".into(),
+                "--through".into(),
+                today_str,
+            ],
+        )?;
+        assert_eq!(rec_msft_ok["ok"], true);
+
+        let quiet = run(&paths, &["today".into(), "status".into()])?;
+        assert_eq!(quiet["data"]["quiet_state"]["state"], "all_quiet_verified");
+        assert_eq!(
+            quiet["data"]["company_coverage"]["checked_tickers"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(
+            quiet["data"]["company_coverage"]["missing_or_failed_tickers"]
+                .as_array()
+                .map(Vec::len),
+            Some(0)
+        );
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

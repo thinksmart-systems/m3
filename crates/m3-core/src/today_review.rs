@@ -31,6 +31,14 @@ use crate::valuation_plan::{
     self, SaveValuationPlanRequest, ValuationPlanVersion, ValuationScenarioInput, WaitingTrigger,
 };
 
+#[path = "today_review_coverage.rs"]
+mod coverage;
+pub use coverage::{
+    CompanyCoverageGap, CompanyCoverageStatus, CompanyCoverageSummary, CompanySourceCoverage,
+    CoverageSource, TODAY_COVERAGE_FILENAME, TODAY_COVERAGE_SCHEMA_VERSION, TodayCoverageLedger,
+    coverage_date_for_ms, load_company_coverage, record_company_coverage, today_coverage_path,
+};
+
 #[path = "today_review_episodes.rs"]
 mod episodes;
 pub use episodes::PriceEpisodeState;
@@ -249,6 +257,8 @@ pub struct TodayReviewInput {
     pub source_coverage: Vec<SourceCoverageStatus>,
     /// Optional P1 discovery candidates.
     pub discovery_candidates: Vec<DiscoveryReviewCandidate>,
+    /// Optional structured per-company coverage summary computed from `workbench/today_coverage.json`.
+    pub company_coverage: Option<CompanyCoverageSummary>,
 }
 
 /// Deterministic output of the P4 "Today" review engine.
@@ -259,6 +269,8 @@ pub struct TodayReviewQueue {
     pub pending_items: Vec<TodayReviewItem>,
     pub resolved_items: Vec<TodayReviewItem>,
     pub checked_sources: Vec<SourceCoverageStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company_coverage: Option<CompanyCoverageSummary>,
 }
 
 /// Canonical path to the protected review resolution ledger (`workbench/today_reviews.json`).
@@ -382,6 +394,7 @@ pub fn resolve_today_review_item(
             pending_items: Vec::new(),
             resolved_items: Vec::new(),
             checked_sources: Vec::new(),
+            company_coverage: None,
         };
         return resolve_today_review_item_in_queue(
             paths,
@@ -789,11 +802,10 @@ pub fn build_today_review_queue(
         let Some(latest) = history.versions.last() else {
             continue;
         };
-        let price_opt = input.current_prices.get(ticker).copied().or_else(|| {
-            store::load_cached_price(paths, ticker)
-                .filter(|p| crate::market::validate_quote_session(p, current_ms).is_ok())
-                .map(|p| p.price)
-        });
+        let price_opt =
+            input.current_prices.get(ticker).copied().or_else(|| {
+                store::load_cached_price_at(paths, ticker, current_ms).map(|p| p.price)
+            });
         let trigger_opt = match price_opt {
             Some(price) => {
                 let trig = valuation_plan::evaluate_plan_trigger_checked(
@@ -1184,6 +1196,7 @@ pub fn build_today_review_queue(
         pending_items,
         resolved_items,
         checked_sources: input.source_coverage.clone(),
+        company_coverage: input.company_coverage.clone(),
     })
 }
 
@@ -1232,18 +1245,35 @@ pub fn build_today_review_from_workspace(
         }
     }
 
+    let mut active_plan_tickers: BTreeSet<String> = BTreeSet::new();
+    for ticker in &scoped_tickers {
+        if let Some(hist) = valuation_plan::load_valuation_history(paths, ticker)?
+            && let Some(latest) = hist.versions.last()
+            && latest.waiting_plan.willing_price.is_some()
+            && !latest.waiting_plan.needs_review
+        {
+            active_plan_tickers.insert(ticker.clone());
+        }
+    }
+    let coverage_ledger = load_company_coverage(paths)?;
+    let (company_cov, latest_sec_cov_ms, latest_price_cov_ms) = coverage::evaluate_company_coverage(
+        &coverage_ledger,
+        &scoped_tickers,
+        &active_plan_tickers,
+        ts,
+        stale_7d_ms,
+    );
+
     const SEC_FILING_FORMS: &[&str] = &[
         "10-K", "10-K/A", "10-Q", "10-Q/A", "8-K", "8-K/A", "20-F", "20-F/A", "6-K", "DEF 14A",
     ];
     let mut corpus_filings: Vec<ReviewFilingSignal> =
         episodes::load_operating_monitor_signals(paths, &scoped_tickers)?;
-    let filing_coverage = match crate::lake::LakeDb::open_read_only_if_exists(paths) {
+    let mut query_err: Option<String> = None;
+    let mut lake_sec_ts: Option<u64> = None;
+    match crate::lake::LakeDb::open_read_only_if_exists(paths) {
         Ok(Some(db)) => {
-            let mut query_err: Option<String> = None;
             'outer: for ticker in &scoped_tickers {
-                // Only exclude historical filings explicitly incorporated into the saved plan's
-                // bound evidence snapshot (`latest_filing_end`); ordinary plan edits (e.g.
-                // adjusting willing_price) never hide unresolved filing reviews.
                 let incorporated_filing_end =
                     valuation_plan::load_valuation_history(paths, ticker)?
                         .and_then(|h| {
@@ -1277,9 +1307,6 @@ pub fn build_today_review_from_workspace(
                                     .clone()
                                     .filter(|d| !d.trim().is_empty())
                                     .unwrap_or_else(|| ev.occurred_at_ms.to_string());
-                                // Raw L1 filing metadata has not yet been compared against saved
-                                // premises; surface as NeedsVerification rather than an established
-                                // OperatingChange.
                                 corpus_filings.push(ReviewFilingSignal {
                                     ticker: ticker.clone(),
                                     source_id: ev.event_id,
@@ -1304,73 +1331,83 @@ pub fn build_today_review_from_workspace(
                     }
                 }
             }
-            // Global L1 watermarks (`WM_L1_BOOTSTRAP`/`WM_L1_CATCHUP`) track rotation attempts
-            // rather than guaranteed per-ticker SEC filing coverage, so keep coverage explicitly
-            // incomplete whenever scoped tickers exist instead of falsely claiming AllQuietVerified.
-            let bootstrap_ts = db
+            let b_ts = db
                 .read_watermark(crate::events::WM_L1_BOOTSTRAP)
                 .ok()
                 .flatten()
                 .map(|w| w.synced_at_ms);
-            let catchup_ts = db
+            let c_ts = db
                 .read_watermark(crate::events::WM_L1_CATCHUP)
                 .ok()
                 .flatten()
                 .map(|w| w.synced_at_ms);
-            let sec_sync_ts = match (bootstrap_ts, catchup_ts) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
-            let gap_reason = query_err.or_else(|| {
-                if sec_sync_ts.is_none() {
-                    Some("L1 SEC EDGAR filing sync has not completed yet".to_owned())
-                } else if !scoped_tickers.is_empty() {
-                    Some(
-                        "per-ticker L1 SEC filing coverage is not individually verified for all scoped tickers"
-                            .to_owned(),
-                    )
-                } else {
-                    None
-                }
-            });
-            SourceCoverageStatus {
-                source_name: "sec_filing_events".to_owned(),
-                checked_scope: "L1 SEC EDGAR filing events for scoped tickers".to_owned(),
-                last_success_ms: sec_sync_ts,
-                required: true,
-                stale_after_ms: Some(stale_7d_ms),
-                gap_reason,
-            }
+            lake_sec_ts = b_ts.into_iter().chain(c_ts).max();
         }
-        Ok(None) | Err(_) => SourceCoverageStatus {
-            source_name: "sec_filing_events".to_owned(),
-            checked_scope: "L1 SEC filing events for scoped tickers".to_owned(),
-            last_success_ms: None,
-            required: true,
-            stale_after_ms: Some(stale_7d_ms),
-            gap_reason: Some("L1 SEC filing event index not synced yet".to_owned()),
-        },
+        Ok(None) => {}
+        Err(err) => {
+            query_err = Some(format!("failed to open L1 SEC filing database: {err}"));
+        }
+    }
+
+    let sec_gaps: Vec<String> = company_cov
+        .missing_or_failed_tickers
+        .iter()
+        .filter(|g| g.source == CoverageSource::SecFilingEvents)
+        .map(|g| format!("{} ({}): {}", g.ticker, g.source, g.reason))
+        .collect();
+    let sec_gap_reason = query_err.or_else(|| {
+        if !sec_gaps.is_empty() {
+            Some(sec_gaps.join("; "))
+        } else if scoped_tickers.is_empty() && lake_sec_ts.is_none() {
+            Some("L1 SEC EDGAR filing sync has not completed yet".to_owned())
+        } else {
+            None
+        }
+    });
+    let filing_coverage = SourceCoverageStatus {
+        source_name: "sec_filing_events".to_owned(),
+        checked_scope: "per-company SEC EDGAR filing events".to_owned(),
+        last_success_ms: latest_sec_cov_ms.or(lake_sec_ts),
+        required: true,
+        stale_after_ms: Some(stale_7d_ms),
+        gap_reason: sec_gap_reason,
     };
 
-    let source_coverage = vec![
-        SourceCoverageStatus {
+    let mut source_coverage = Vec::new();
+    if sync_status.is_some() || scoped_tickers.is_empty() {
+        source_coverage.push(SourceCoverageStatus {
             source_name: "workspace_sync".to_owned(),
             checked_scope: "SEC EDGAR XBRL + daily prices".to_owned(),
             last_success_ms: sync_status.as_ref().map(|s| s.synced_at_ms),
             required: true,
             stale_after_ms: Some(stale_7d_ms),
             gap_reason: (!sync_gaps.is_empty()).then(|| sync_gaps.join("; ")),
-        },
-        filing_coverage,
-    ];
+        });
+    }
+    source_coverage.push(filing_coverage);
+    if !active_plan_tickers.is_empty() {
+        let price_gaps: Vec<String> = company_cov
+            .missing_or_failed_tickers
+            .iter()
+            .filter(|g| g.source == CoverageSource::DailyPrice)
+            .map(|g| format!("{} ({}): {}", g.ticker, g.source, g.reason))
+            .collect();
+        source_coverage.push(SourceCoverageStatus {
+            source_name: "daily_price".to_owned(),
+            checked_scope: "per-company daily prices for active waiting plans".to_owned(),
+            last_success_ms: latest_price_cov_ms,
+            required: true,
+            stale_after_ms: Some(stale_7d_ms),
+            gap_reason: (!price_gaps.is_empty()).then(|| price_gaps.join("; ")),
+        });
+    }
 
     let input = TodayReviewInput {
         now_ms: ts,
         scoped_tickers: scoped_tickers.into_iter().collect(),
         corpus_filings,
         source_coverage,
+        company_coverage: Some(company_cov),
         ..TodayReviewInput::default()
     };
     let queue = build_today_review_queue(paths, &input)?;

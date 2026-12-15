@@ -98,9 +98,11 @@ m3 valuation show AAPL --price 180
 m3 valuation save AAPL --expected-version 0 --scenario conservative:6:15 --scenario base:7:18 --source "2025 10-K" --willing-price 90 --reason "等待安全边际"
 m3 valuation history AAPL
 
-# 15. P4 “今天”日常复查队列（经营变化先于价格提醒、去重、诚实平静态与本人处理留痕）
+# 15. P4 “今天”日常复查队列（经营变化先于价格提醒、去重、逐公司检查覆盖与诚实平静态）
 m3 today status
 m3 today resolve <ITEM_KEY> --action maintain|revise|reject|wait --note "复查理由或等待下次披露说明"
+m3 today record-coverage AAPL --source sec_filing_events --through 2026-12-15
+m3 today record-coverage MSFT --source sec_filing_events --through 2026-12-15 --status failed --reason "SEC 429 rate limited"
 
 # 16. P5 单公司陪读，离线核验与保存
 m3 companion verify ABC --scope-file scope.json --response-file response.json
