@@ -394,6 +394,7 @@ fn submit_valuation_plan(store: AppStore, editor: ValuationEditorState) {
     editor.submitting.set(true);
     editor.form_error.set(None);
     let paths = store.paths.get_untracked();
+    let saved_root = paths.repo_root.clone();
     let paths_reload = paths.clone();
     let ticker_reload = active_ticker.clone();
     let l = store.lang.get_untracked();
@@ -401,11 +402,13 @@ fn submit_valuation_plan(store: AppStore, editor: ValuationEditorState) {
     run_blocking_result(
         move || valuation_plan::save_valuation_plan(&paths, &req).map_err(|e| format!("{e:#}")),
         move |res| {
-            // Editor-local signals may have been disposed if the user switched companies or left
-            // the Company view while the off-thread write was in flight; probe via `try_get()`
-            // so the detached completion callback never panics before store refresh & notices run.
-            let still_bound = untracked(|| editor.bound_ticker.try_get()).as_deref()
-                == Some(ticker_reload.as_str());
+            // Guard against both workspace switches and disposed editor signals so a stale
+            // write completion never panics or reloads old-workspace data into a new workspace.
+            let same_workspace =
+                untracked(|| store.paths.try_get()).is_some_and(|p| p.repo_root == saved_root);
+            let still_bound = same_workspace
+                && untracked(|| editor.bound_ticker.try_get()).as_deref()
+                    == Some(ticker_reload.as_str());
             if still_bound {
                 editor.submitting.set(false);
             }
@@ -415,11 +418,11 @@ fn submit_valuation_plan(store: AppStore, editor: ValuationEditorState) {
                         editor.form_error.set(None);
                         editor.open.set(false);
                     }
-                    if store
-                        .selected_ticker
-                        .get_untracked()
-                        .trim()
-                        .eq_ignore_ascii_case(&ticker_reload)
+                    if same_workspace
+                        && untracked(|| store.selected_ticker.try_get())
+                            .unwrap_or_default()
+                            .trim()
+                            .eq_ignore_ascii_case(&ticker_reload)
                     {
                         store.m2.load_company_m2_state(paths_reload, &ticker_reload);
                     }

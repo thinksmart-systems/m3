@@ -279,14 +279,19 @@ fn parse_falsification_facts(raw: &str) -> Vec<String> {
 fn finish_understanding_write(
     store: AppStore,
     editor: UnderstandingEditorState,
+    saved_root: &std::path::Path,
     ticker_reload: &str,
     res: Result<CompanyUnderstandingRecord, String>,
     success_msg: impl FnOnce(&CompanyUnderstandingRecord) -> String,
 ) {
-    // Editor-local signals may have been disposed if the user switched companies or left the
-    // Company view while the off-thread write was in flight; probe via `try_get()` so the
-    // detached completion callback never panics before store refresh & notices run.
-    let still_bound = untracked(|| editor.bound_ticker.try_get()).as_deref() == Some(ticker_reload);
+    // Guard against both workspace switches and disposed editor signals so a stale write
+    // completion never panics or reloads old-workspace data into a newly active workspace.
+    let current_paths = untracked(|| store.paths.try_get());
+    let same_workspace = current_paths
+        .as_ref()
+        .is_some_and(|p| p.repo_root == saved_root);
+    let still_bound = same_workspace
+        && untracked(|| editor.bound_ticker.try_get()).as_deref() == Some(ticker_reload);
     if still_bound {
         editor.submitting.set(false);
         editor.confirm_armed.set(false);
@@ -299,13 +304,13 @@ fn finish_understanding_write(
                 editor.revoke_reason.set(String::new());
                 editor.open.set(false);
             }
-            if store
-                .selected_ticker
-                .get_untracked()
-                .trim()
-                .eq_ignore_ascii_case(ticker_reload)
+            if same_workspace
+                && let Some(paths) = current_paths
+                && untracked(|| store.selected_ticker.try_get())
+                    .unwrap_or_default()
+                    .trim()
+                    .eq_ignore_ascii_case(ticker_reload)
             {
-                let paths = store.paths.get_untracked();
                 store.m2.load_company_m2_state(paths, ticker_reload);
             }
             store.set_info_notice(success_msg(&updated));
@@ -340,6 +345,7 @@ fn submit_understanding_draft(store: AppStore, editor: UnderstandingEditorState)
     editor.form_error.set(None);
     editor.confirm_armed.set(false);
     let paths = store.paths.get_untracked();
+    let saved_root = paths.repo_root.clone();
     let l = store.lang.get_untracked();
     run_blocking_result(
         move || {
@@ -347,16 +353,23 @@ fn submit_understanding_draft(store: AppStore, editor: UnderstandingEditorState)
                 .map_err(|e| format!("{e:#}"))
         },
         move |res| {
-            finish_understanding_write(store, editor, &active_ticker, res, |updated| match l {
-                UiLang::Zh => format!(
-                    "已保存 {} 未确认草稿 v{}（需本人确认才具备投资资格）",
-                    updated.ticker, updated.current_version
-                ),
-                UiLang::En => format!(
-                    "Saved {} unconfirmed draft v{} (requires human sign-off for eligibility)",
-                    updated.ticker, updated.current_version
-                ),
-            });
+            finish_understanding_write(
+                store,
+                editor,
+                &saved_root,
+                &active_ticker,
+                res,
+                |updated| match l {
+                    UiLang::Zh => format!(
+                        "已保存 {} 未确认草稿 v{}（需本人确认才具备投资资格）",
+                        updated.ticker, updated.current_version
+                    ),
+                    UiLang::En => format!(
+                        "Saved {} unconfirmed draft v{} (requires human sign-off for eligibility)",
+                        updated.ticker, updated.current_version
+                    ),
+                },
+            );
         },
     );
 }
@@ -381,6 +394,7 @@ fn submit_understanding_confirm(store: AppStore, editor: UnderstandingEditorStat
     editor.submitting.set(true);
     editor.form_error.set(None);
     let paths = store.paths.get_untracked();
+    let saved_root = paths.repo_root.clone();
     let l = store.lang.get_untracked();
     run_blocking_result(
         move || {
@@ -388,16 +402,23 @@ fn submit_understanding_confirm(store: AppStore, editor: UnderstandingEditorStat
                 .map_err(|e| format!("{e:#}"))
         },
         move |res| {
-            finish_understanding_write(store, editor, &active_ticker, res, |updated| match l {
-                UiLang::Zh => format!(
-                    "已由本人签字确认 {} 理解版本 v{}",
-                    updated.ticker, updated.current_version
-                ),
-                UiLang::En => format!(
-                    "Human sign-off recorded for {} understanding v{}",
-                    updated.ticker, updated.current_version
-                ),
-            });
+            finish_understanding_write(
+                store,
+                editor,
+                &saved_root,
+                &active_ticker,
+                res,
+                |updated| match l {
+                    UiLang::Zh => format!(
+                        "已由本人签字确认 {} 理解版本 v{}",
+                        updated.ticker, updated.current_version
+                    ),
+                    UiLang::En => format!(
+                        "Human sign-off recorded for {} understanding v{}",
+                        updated.ticker, updated.current_version
+                    ),
+                },
+            );
         },
     );
 }
@@ -422,6 +443,7 @@ fn submit_understanding_revoke(store: AppStore, editor: UnderstandingEditorState
     editor.submitting.set(true);
     editor.form_error.set(None);
     let paths = store.paths.get_untracked();
+    let saved_root = paths.repo_root.clone();
     let ticker_reload = ticker.clone();
     let l = store.lang.get_untracked();
     run_blocking_result(
@@ -436,16 +458,23 @@ fn submit_understanding_revoke(store: AppStore, editor: UnderstandingEditorState
             .map_err(|e| format!("{e:#}"))
         },
         move |res| {
-            finish_understanding_write(store, editor, &ticker_reload, res, |updated| match l {
-                UiLang::Zh => format!(
-                    "已撤回 {} 理解确认（v{}，历史完整保留）",
-                    updated.ticker, updated.current_version
-                ),
-                UiLang::En => format!(
-                    "Revoked {} understanding sign-off (v{}, history preserved)",
-                    updated.ticker, updated.current_version
-                ),
-            });
+            finish_understanding_write(
+                store,
+                editor,
+                &saved_root,
+                &ticker_reload,
+                res,
+                |updated| match l {
+                    UiLang::Zh => format!(
+                        "已撤回 {} 理解确认（v{}，历史完整保留）",
+                        updated.ticker, updated.current_version
+                    ),
+                    UiLang::En => format!(
+                        "Revoked {} understanding sign-off (v{}, history preserved)",
+                        updated.ticker, updated.current_version
+                    ),
+                },
+            );
         },
     );
 }
