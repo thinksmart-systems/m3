@@ -354,7 +354,7 @@ fn ensure_preserved_sec_ref(
     Ok(None)
 }
 
-fn summarize_report(report: &MungerReport) -> EvidenceReportSummary {
+pub(crate) fn summarize_report(report: &MungerReport) -> EvidenceReportSummary {
     let strict_fcf_yield_pct = report
         .ttm_valuation
         .as_ref()
@@ -552,6 +552,21 @@ pub fn verify_evidence_snapshot(
     paths: &WorkspacePaths,
     snapshot_id: &str,
 ) -> Result<EvidenceVerifyReport> {
+    let (snapshot, source) = load_verified_snapshot(paths, snapshot_id)?;
+    Ok(EvidenceVerifyReport {
+        snapshot_id: snapshot.snapshot_id,
+        content_sha256: snapshot.content_sha256,
+        ticker: snapshot.ticker,
+        valid: true,
+        preserved_sec_verified: source.is_some(),
+    })
+}
+
+/// Return the exact snapshot and SEC bytes checked together, without a second disk read.
+pub(crate) fn load_verified_snapshot(
+    paths: &WorkspacePaths,
+    snapshot_id: &str,
+) -> Result<(EvidenceSnapshot, Option<Vec<u8>>)> {
     let snapshot = load_evidence_snapshot(paths, snapshot_id)?;
     ensure!(
         snapshot.schema_version == EVIDENCE_SNAPSHOT_SCHEMA_VERSION,
@@ -572,7 +587,7 @@ pub fn verify_evidence_snapshot(
         snapshot.snapshot_id
     );
 
-    let mut preserved_sec_verified = false;
+    let mut source = None;
     if let Some(ref preserved) = snapshot.raw_sec_preserved_ref {
         let clean_rel = validate_preserved_rel_path(&preserved.relative_path)?;
         let full_path = paths.repo_root.join(&clean_rel);
@@ -603,16 +618,10 @@ pub fn verify_evidence_snapshot(
             preserved.relative_path,
             preserved.sha256
         );
-        preserved_sec_verified = true;
+        source = Some(bytes);
     }
 
-    Ok(EvidenceVerifyReport {
-        snapshot_id: snapshot.snapshot_id,
-        content_sha256: snapshot.content_sha256,
-        ticker: snapshot.ticker,
-        valid: true,
-        preserved_sec_verified,
-    })
+    Ok((snapshot, source))
 }
 
 /// Lists immutable evidence snapshots under `workbench/evidence_snapshots/`, optionally filtered

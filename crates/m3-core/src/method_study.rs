@@ -2,8 +2,11 @@
 //! Point-in-time research only. Neither screen reads owner state or uses outcome labels.
 
 use crate::{
-    Ticker, WorkspacePaths,
-    model::{serde_decimal, serde_decimal_opt},
+    Cik, Ticker, WorkspacePaths, calculator, edgar, evidence_snapshot,
+    model::{
+        AnnualMetricRow, Bucket, CompanyEntry, DataSource, MungerReport, serde_decimal,
+        serde_decimal_opt,
+    },
     store, update,
 };
 use anyhow::{Context, Result, ensure};
@@ -114,6 +117,8 @@ pub struct MethodStudyRegistration {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperatingOutcome {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_snapshot_id: Option<String>,
     pub observed_at_date: String,
     #[serde(with = "serde_decimal")]
     pub roic: Decimal,
@@ -122,6 +127,8 @@ pub struct OperatingOutcome {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PointInTimeObservation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_snapshot_id: Option<String>,
     pub ticker: Ticker,
     #[serde(default)]
     pub eligible_for_personal_portfolio: bool,
@@ -138,6 +145,218 @@ pub struct PointInTimeObservation {
     #[serde(default, with = "serde_decimal_opt")]
     pub net_debt_to_ebit: Option<Decimal>,
     pub subsequent_operating_outcome: Option<OperatingOutcome>,
+}
+
+/// Produced only from verified evidence, never from caller-supplied hashes or tag names.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FilingProvenance {
+    pub cik: Cik,
+    pub period_end: String,
+    pub filed: String,
+    pub source_sha256: String,
+    pub xbrl_tags: Vec<String>,
+    pub calculation_record_sha256: String,
+    pub calculator_version: String,
+}
+
+fn verified_filing(
+    paths: &WorkspacePaths,
+    id: &str,
+    ticker: &Ticker,
+    filed: &str,
+) -> Result<(FilingProvenance, MungerReport)> {
+    #[derive(Deserialize)]
+    struct Issuer<'a> {
+        #[serde(borrow)]
+        cik: &'a serde_json::value::RawValue,
+    }
+    let (snapshot, source) = evidence_snapshot::load_verified_snapshot(paths, id)?;
+    ensure!(
+        snapshot.snapshot_id == id && snapshot.ticker == ticker.as_str(),
+        "wrong evidence snapshot or ticker"
+    );
+    let raw = source.context("snapshot has no preserved SEC source")?;
+    let issuer: Issuer<'_> = serde_json::from_slice(&raw)?;
+    let cik = Cik::parse(issuer.cik.get().trim_matches('"'))?;
+    ensure!(
+        snapshot.cik.as_deref() == Some(cik.as_str()),
+        "SEC issuer mismatch"
+    );
+    let facts = edgar::parse_companyfacts_bytes(
+        &raw,
+        ticker.as_str(),
+        cik.as_str(),
+        snapshot.source_url.as_deref().unwrap_or_default(),
+        snapshot.captured_at_ms,
+    )?;
+    ensure!(
+        snapshot.source_sha256.as_ref() == Some(&facts.raw_sha256),
+        "SEC source SHA-256 mismatch"
+    );
+    let latest = facts.annuals.last().context("missing annual filing")?;
+    date(&latest.period_end)?;
+    ensure!(
+        latest.period_end.as_str() <= filed,
+        "filing precedes period end"
+    );
+    let summary = &snapshot.report_summary;
+    ensure!(
+        summary.provenance_summary == latest.provenance,
+        "snapshot XBRL provenance mismatch"
+    );
+    ensure!(
+        latest
+            .provenance
+            .iter()
+            .filter_map(|p| p.filed.as_deref())
+            .max()
+            == Some(filed),
+        "disclosure date does not match annual filing"
+    );
+    let mut tags = std::collections::BTreeSet::new();
+    for p in facts
+        .annuals
+        .iter()
+        .rev()
+        .take(5)
+        .flat_map(|year| &year.provenance)
+    {
+        if matches!(p.source_tag.as_str(), "absent" | "fallback_ebit") {
+            continue;
+        }
+        let day = p.filed.as_deref().context("undated XBRL fact")?;
+        date(day)?;
+        ensure!(day <= filed, "later XBRL correction in filing evidence");
+        tags.insert(p.source_tag.clone());
+    }
+    ensure!(!tags.is_empty(), "missing XBRL tags");
+    let company = CompanyEntry {
+        ticker: snapshot.ticker,
+        name: snapshot.company_name,
+        cik: snapshot.cik,
+        bucket: Bucket::Watch,
+        source: DataSource::SecEdgar,
+        currency: summary.currency.clone(),
+        circle: String::new(),
+        too_hard_reason: None,
+        assumptions: summary.assumptions.clone(),
+    };
+    let mut report =
+        calculator::build_report(&company, Some(&facts), None, snapshot.captured_at_ms);
+    let replay = evidence_snapshot::summarize_report(&report);
+    ensure!(
+        summary.fiscal_periods == replay.fiscal_periods
+            && summary.roic_5y_avg_pct == replay.roic_5y_avg_pct,
+        "snapshot annual calculation mismatch"
+    );
+    // Journal snapshots may suppress per-share valuation. Never restore it by replay.
+    if let Some(fy) = &summary.fy_valuation {
+        ensure!(
+            fy.period_end == latest.period_end
+                && fy.owner_earnings_per_share
+                    == report
+                        .fy_valuation
+                        .as_ref()
+                        .and_then(|v| v.owner_earnings_per_share),
+            "snapshot owner earnings mismatch"
+        );
+    } else {
+        report.fy_valuation = None;
+    }
+    Ok((
+        FilingProvenance {
+            cik,
+            period_end: latest.period_end.clone(),
+            filed: filed.into(),
+            source_sha256: facts.raw_sha256,
+            xbrl_tags: tags.into_iter().collect(),
+            calculation_record_sha256: snapshot.content_sha256,
+            calculator_version: snapshot.calculator_version,
+        },
+        report,
+    ))
+}
+
+fn incremental_roic(rows: &[AnnualMetricRow]) -> Option<Decimal> {
+    let [prior, latest] = rows.last_chunk::<2>()?;
+    let days = edgar::parse_date_days(&latest.period_end).ok()?
+        - edgar::parse_date_days(&prior.period_end).ok()?;
+    let capital = latest
+        .invested_capital?
+        .checked_sub(prior.invested_capital?)?;
+    if !(300..=430).contains(&days) || capital <= Decimal::ZERO {
+        return None;
+    }
+    latest
+        .nopat?
+        .checked_sub(prior.nopat?)?
+        .checked_div(capital)?
+        .checked_mul(Decimal::ONE_HUNDRED)
+}
+
+fn verify_observation(
+    paths: &WorkspacePaths,
+    row: &PointInTimeObservation,
+    sources: &mut BTreeMap<String, FilingProvenance>,
+    limits: &mut Vec<String>,
+) -> Result<()> {
+    let key = format!("{}/{}", row.ticker, row.fiscal_period);
+    if let Some(id) = &row.evidence_snapshot_id {
+        let (source, report) = verified_filing(paths, id, &row.ticker, &row.disclosed_at_date)?;
+        let annual = report
+            .annual_rows
+            .last()
+            .context("missing annual calculation")?;
+        ensure!(row.fiscal_period == annual.label, "fiscal period mismatch");
+        let oe = report
+            .fy_valuation
+            .as_ref()
+            .and_then(|v| v.owner_earnings_per_share);
+        let leverage = annual
+            .net_debt
+            .and_then(|debt| debt.checked_div(annual.ebit));
+        for (metric, value, expected) in [
+            ("avg_5y_roic", row.avg_5y_roic, report.roic_5y_avg_pct),
+            (
+                "incremental_roic",
+                row.incremental_roic,
+                incremental_roic(&report.annual_rows),
+            ),
+            ("owner_earnings_per_share", row.owner_earnings_per_share, oe),
+            ("net_debt_to_ebit", row.net_debt_to_ebit, leverage),
+        ] {
+            ensure!(
+                value.is_none() || value == expected,
+                "{metric} differs from verified calculation"
+            );
+        }
+        sources.insert(id.clone(), source);
+    } else {
+        limits.push(format!("{key}: missing filing evidence_snapshot_id"));
+    }
+    if let Some(outcome) = &row.subsequent_operating_outcome {
+        let Some(id) = &outcome.evidence_snapshot_id else {
+            limits.push(format!("{key}: missing outcome evidence_snapshot_id"));
+            return Ok(());
+        };
+        let (source, report) = verified_filing(paths, id, &row.ticker, &outcome.observed_at_date)?;
+        if let Some(prior) = row
+            .evidence_snapshot_id
+            .as_ref()
+            .and_then(|id| sources.get(id))
+        {
+            ensure!(
+                prior.cik == source.cik && prior.period_end < source.period_end,
+                "outcome must be a later fiscal period for the same issuer"
+            );
+        }
+        ensure!(
+            report.annual_rows.last().and_then(|r| r.roic_pct) == Some(outcome.roic),
+            "subsequent ROIC differs from verified calculation"
+        );
+        sources.insert(id.clone(), source);
+    }
+    Ok(())
 }
 
 /// One filing per company and period. Same-day corrections are ordered by revision.
@@ -209,6 +428,9 @@ pub struct MethodStudyRun {
     pub input_sha256: String,
     pub variant_rule: ScreenerRule,
     pub observations: Vec<PointInTimeObservation>,
+    /// Verified sources for both screen inputs and later labels, keyed by snapshot ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub observation_provenance: BTreeMap<String, FilingProvenance>,
     pub eligible_for_personal_portfolio: bool,
     pub found_by_both: Vec<String>,
     pub found_only_by_baseline: Vec<String>,
@@ -482,6 +704,20 @@ pub fn run_study(
         holdout_inspected: study.holdout_inspected,
         ..Default::default()
     };
+    for row in &run.observations {
+        verify_observation(
+            paths,
+            row,
+            &mut run.observation_provenance,
+            &mut run.scope_limitations,
+        )
+        .with_context(|| {
+            format!(
+                "verify {}/{} revision {}",
+                row.ticker, row.fiscal_period, row.revision
+            )
+        })?;
+    }
     compare(reg, &mut run)?;
     if run.inspected_holdout_this_run {
         study
@@ -551,26 +787,173 @@ mod tests {
         Ok(())
     }
 
+    // Synthetic Company Facts flow through the same extractor, calculator and
+    // protected snapshot store as a local SEC-backed report.
+    fn snapshot(
+        p: &WorkspacePaths,
+        year: i32,
+        ebit: i32,
+    ) -> Result<evidence_snapshot::EvidenceSnapshot> {
+        use serde_json::json;
+        let mut tags = json!({});
+        for (tag, value, balance) in [
+            ("Revenues", 1000, false),
+            ("GrossProfit", 500, false),
+            ("OperatingIncomeLoss", ebit, false),
+            ("IncomeTaxExpenseBenefit", 0, false),
+            ("NetCashProvidedByUsedInOperatingActivities", 90, false),
+            ("PaymentsToAcquirePropertyPlantAndEquipment", 10, false),
+            ("ShareBasedCompensation", 5, false),
+            ("CashCashEquivalentsAndShortTermInvestments", 20, true),
+            ("DebtAndCapitalLeaseObligations", 20, true),
+            ("StockholdersEquity", 100, true),
+            ("WeightedAverageNumberOfDilutedSharesOutstanding", 10, false),
+        ] {
+            let unit = if tag.starts_with("Weighted") {
+                "shares"
+            } else {
+                "USD"
+            };
+            let mut rows = Vec::new();
+            for y in 2019..=year {
+                let filed = if y == 2023 {
+                    "2024-02-01".into()
+                } else {
+                    format!("{y}-09-01")
+                };
+                let val = match tag {
+                    "StockholdersEquity" => value + y - 2019,
+                    "OperatingIncomeLoss" if y < 2024 => 30,
+                    _ => value,
+                };
+                let mut item = json!({"end":format!("{y}-06-30"),"val":val,"form":"10-K","fp":"FY","filed":filed});
+                if !balance {
+                    item["start"] = json!(format!("{}-07-01", y - 1));
+                }
+                rows.push(item);
+            }
+            tags[tag] = json!({"units":{(unit):rows}});
+        }
+        let raw = serde_json::to_vec(&json!({"cik":99,"facts":{"us-gaap":tags}}))?;
+        let facts = edgar::parse_companyfacts_bytes(&raw, "OUT", "99", "", 0)?;
+        store::write_atomic(&p.sec_raw_path(&facts.cik), &raw)?;
+        let company = CompanyEntry {
+            ticker: "OUT".into(),
+            name: "Example".into(),
+            cik: Some(facts.cik.clone()),
+            source: DataSource::SecEdgar,
+            bucket: Bucket::Watch,
+            currency: "USD".into(),
+            circle: String::new(),
+            too_hard_reason: None,
+            assumptions: crate::universe::default_assumptions(),
+        };
+        let mut report = calculator::build_report(&company, Some(&facts), None, 0);
+        if year == 2024 {
+            report.fy_valuation = None;
+        }
+        evidence_snapshot::capture_evidence_snapshot(p, &report)
+    }
+
+    fn provenanced(p: &WorkspacePaths, later_ebit: i32) -> Result<serde_json::Value> {
+        let initial = snapshot(p, 2023, 30)?;
+        let later = snapshot(p, 2024, later_ebit)?;
+        Ok(serde_json::json!([{
+            "ticker":"OUT", "fiscal_period":"FY2023", "disclosed_at_date":"2024-02-01", "revision":1,
+            "evidence_snapshot_id":initial.snapshot_id, "delisted_at_date":"2024-11-01",
+            "avg_5y_roic": initial.report_summary.roic_5y_avg_pct.context("missing average")?,
+            "incremental_roic":0, "net_debt_to_ebit":0,
+            "owner_earnings_per_share":initial.report_summary.fy_valuation.and_then(|v| v.owner_earnings_per_share).context("missing OE")?,
+            "subsequent_operating_outcome":{"observed_at_date":"2024-09-01",
+                "evidence_snapshot_id":later.snapshot_id,
+                "roic":later.report_summary.fiscal_periods.last().and_then(|r| r.roic_pct).context("missing ROIC")?}
+        }]))
+    }
+
+    #[test]
+    fn support_requires_verified_inputs_and_outcome_and_retains_filing_evidence() -> Result<()> {
+        let p = fixture("sources", true)?;
+        let valid = provenanced(&p, 2)?;
+        let replay = |v: &serde_json::Value| {
+            run_study(&p, "test", &serde_json::to_vec(v)?, MARCH, false, None)
+        };
+        let mut missing = valid.clone();
+        missing[0]["evidence_snapshot_id"] = serde_json::Value::Null;
+        let limited = replay(&missing)?;
+        assert!(limited.scope_limited && limited.scope_limitations[0].contains("missing filing"));
+        assert_eq!(limited.experiment_outcome, InconclusiveDataLimited);
+        let mut missing = valid.clone();
+        missing[0]["subsequent_operating_outcome"]["evidence_snapshot_id"] =
+            serde_json::Value::Null;
+        assert_eq!(
+            replay(&missing)?.experiment_outcome,
+            InconclusiveDataLimited
+        );
+        assert_eq!(replay(&valid)?.experiment_outcome, Supported);
+        let study = load_study(&p, "test")?;
+        let sources = &study.runs[2].observation_provenance;
+        assert_eq!(sources.len(), 2);
+        let id = valid[0]["evidence_snapshot_id"]
+            .as_str()
+            .context("missing ID")?;
+        let snapshot = evidence_snapshot::load_evidence_snapshot(&p, id)?;
+        let source = &sources[id];
+        assert_eq!(Some(&source.source_sha256), snapshot.source_sha256.as_ref());
+        assert_eq!(source.calculation_record_sha256, snapshot.content_sha256);
+        for tag in ["OperatingIncomeLoss", "ShareBasedCompensation"] {
+            assert!(source.xbrl_tags.iter().any(|actual| actual == tag));
+        }
+        for field in [
+            "avg_5y_roic",
+            "owner_earnings_per_share",
+            "incremental_roic",
+            "net_debt_to_ebit",
+        ] {
+            let mut forged = valid.clone();
+            forged[0][field] = serde_json::json!("987");
+            assert!(replay(&forged).is_err());
+        }
+        for (pointer, value) in [
+            ("/0/ticker", "OTHER"),
+            ("/0/fiscal_period", "FY2022"),
+            ("/0/disclosed_at_date", "2024-01-01"),
+            ("/0/subsequent_operating_outcome/roic", "987"),
+        ] {
+            let mut forged = valid.clone();
+            *forged.pointer_mut(pointer).context("missing test field")? = value.into();
+            assert!(replay(&forged).is_err(), "{pointer}");
+        }
+        let raw = snapshot
+            .raw_sec_preserved_ref
+            .context("missing SEC reference")?;
+        fs::write(p.repo_root.join(raw.relative_path), b"corrupted")?;
+        assert!(replay(&valid).is_err());
+        assert_eq!(load_study(&p, "test")?.runs.len(), 3);
+        fs::remove_dir_all(p.repo_root)?;
+        Ok(())
+    }
+
     #[test]
     fn failed_screen_and_delisted_non_owner_survive_tuning() -> Result<()> {
         let p = fixture("history", true)?;
-        run_study(&p, "test", FILINGS, MARCH, false, None)?;
+        let input = serde_json::to_vec(&provenanced(&p, 30)?)?;
+        run_study(&p, "test", &input, MARCH, false, None)?;
         run_study(&p, "test", b"[]", "2025-01-01", false, None)?;
         let tuned = ScreenerRule {
-            min_incremental_roic: Some(Decimal::ONE),
+            min_incremental_roic: Some(Decimal::ZERO),
             ..Default::default()
         };
         for _ in 0..2 {
-            let run = run_study(&p, "test", FILINGS, MARCH, false, Some(tuned.clone()))?;
+            let run = run_study(&p, "test", &input, MARCH, false, Some(tuned.clone()))?;
             assert!(run.holdout_inspected && !run.inspected_holdout_this_run);
-            assert_eq!(run.found_by_both, ["OUT/FY23"]);
+            assert_eq!(run.found_by_both, ["OUT/FY2023"]);
         }
         let study = load_study(&p, "test")?;
         assert_eq!(study.runs.len(), 4);
         let first = &study.runs[0];
         assert!(!first.holdout_inspected && !first.observations[0].eligible_for_personal_portfolio);
         assert_eq!(first.experiment_outcome, Falsified);
-        assert_eq!(first.delisted_included, ["OUT/FY23"]);
+        assert_eq!(first.delisted_included, ["OUT/FY2023"]);
         assert_eq!(first.found_only_by_baseline, first.delisted_included);
         assert_eq!(
             first.missed_good_businesses.variant,
@@ -589,7 +972,8 @@ mod tests {
     #[test]
     fn incomplete_universe_and_delistings_limit_conclusions() -> Result<()> {
         let p = fixture("limited", false)?;
-        let run = run_study(&p, "test", FILINGS, MARCH, false, None)?;
+        let input = serde_json::to_vec(&provenanced(&p, 2)?)?;
+        let run = run_study(&p, "test", &input, MARCH, false, None)?;
         assert!(run.scope_limited && run.scope_limitations.len() == 2);
         assert_eq!(run.experiment_outcome, InconclusiveDataLimited);
         fs::remove_dir_all(p.repo_root)?;

@@ -617,6 +617,8 @@ USAGE:
 
 Rules combine min_avg_5y_roic, min_incremental_roic, min_owner_earnings_per_share
 and max_net_debt_to_ebit. Input is a JSON array (see docs/agent-interface.md).
+Provide evidence_snapshot_id on each filing and subsequent operating outcome.
+Missing evidence limits conclusions. Invalid evidence rejects the run.
 Only attest complete coverage when verified. Holdout inspection is permanent.
 "
         }

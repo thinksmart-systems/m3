@@ -110,7 +110,16 @@ mod tests {
             input.display()
         );
         let result = cli(&run)?;
-        assert_eq!(result["data"]["experiment_outcome"], "supported");
+        assert_eq!(
+            result["data"]["experiment_outcome"],
+            "inconclusive_data_limited"
+        );
+        assert_eq!(result["data"]["scope_limited"], true);
+        assert!(
+            result["data"]["scope_limitations"]
+                .to_string()
+                .contains("missing filing evidence_snapshot_id")
+        );
         assert_eq!(
             result["data"]["false_positives"]["baseline"],
             json!(["X/FY23"])
@@ -122,7 +131,11 @@ mod tests {
         assert!(cli(register).is_err());
         assert!(cli(&format!("{run} --reset")).is_err());
         let study = cli("study show abc")?;
-        assert_eq!(study["data"]["runs"][1]["experiment_outcome"], "falsified");
+        assert_eq!(
+            study["data"]["runs"][1]["experiment_outcome"],
+            "inconclusive_data_limited"
+        );
+        assert_eq!(study["data"]["runs"][1]["found_by_both"], json!(["X/FY23"]));
         assert_eq!(
             study["data"]["runs"][1]["eligible_for_personal_portfolio"],
             false
