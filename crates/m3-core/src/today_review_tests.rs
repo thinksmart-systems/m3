@@ -601,6 +601,8 @@ fn audit_rejects_wrong_ticker_or_fabricated_key_and_pauses_plan_on_reject() -> R
         note: "crash before pause".to_owned(),
         resolved_at_ms: now,
         observed_price: Some(Decimal::from(39)),
+        revised_understanding_version: None,
+        revised_valuation_plan_version: None,
     };
     partial
         .resolutions
@@ -1019,6 +1021,8 @@ fn audit_04_revocation_advances_jv_and_legacy_ep1_resolution_migrates() -> Resul
         note: "resolved before upgrade".to_owned(),
         resolved_at_ms: now,
         observed_price: None,
+        revised_understanding_version: None,
+        revised_valuation_plan_version: None,
     };
     legacy_ledger
         .resolutions

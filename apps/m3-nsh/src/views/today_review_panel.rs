@@ -8,7 +8,7 @@
 //!   off-thread to protected `workbench/today_reviews.json`.
 
 use crate::components::{action_button, badge_pill, obsidian_card};
-use crate::stores::AppStore;
+use crate::stores::{AppStore, CompanyViewTab};
 use crate::theme::*;
 use m3_core::i18n::UiLang;
 use m3_core::today_review::{
@@ -155,6 +155,59 @@ pub fn today_review_panel(store: AppStore) -> View {
 fn render_queue_body(mut card: View, store: AppStore, queue: &TodayReviewQueue, l: UiLang) -> View {
     // Honest quiet-state banner
     card = card.child(render_quiet_banner(&queue.quiet_state, l));
+
+    // Active A5 revision banner (never resolves until real confirmed edit lands)
+    if let Some(pending) = store.m2.pending_today_revision.get() {
+        let open_ticker = pending.ticker.clone();
+        card = card.child(
+            view()
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(rgb(SKY_BG))
+                .border_1()
+                .border_color(rgb(SKY_BORDER))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(format!(
+                        "{}: {}（{}）",
+                        l.t("修订进行中", "Revision in progress"),
+                        pending.ticker,
+                        l.t(
+                            "仅在完成新的签字确认或保存新版估价后才会结清，保存草稿或取消将保持待复查",
+                            "Clears only after a new confirmed judgment or valuation plan; drafts or cancel keep it pending"
+                        )
+                    ))
+                    .font_family(FONT_UI)
+                    .text_size(px(TEXT_XS))
+                    .text_color(rgb(SKY_FG)),
+                )
+                .child(
+                    view()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(action_button(
+                            l.t("前往编辑", "Open Editor"),
+                            false,
+                            move || {
+                                store.open_company(&open_ticker, CompanyViewTab::FinancialsMemo);
+                            },
+                        ))
+                        .child(action_button(
+                            l.t("取消修订", "Cancel"),
+                            false,
+                            move || {
+                                store.m2.cancel_today_revision();
+                            },
+                        )),
+                ),
+        );
+    }
 
     // Priority-ordered pending review cards
     for item in &queue.pending_items {
@@ -416,10 +469,9 @@ fn render_review_item_card(store: AppStore, item: &TodayReviewItem, l: UiLang) -
 
     // Owner resolution buttons (Compare Evidence + Maintain / Revise / Reject / WaitNextFiling)
     let item_for_compare = item.clone();
+    let item_for_revise = item.clone();
     let key_m = item.item_key.clone();
     let tick_m = item.ticker.clone();
-    let key_r = item.item_key.clone();
-    let tick_r = item.ticker.clone();
     let key_x = item.item_key.clone();
     let tick_x = item.ticker.clone();
     let key_w = item.item_key.clone();
@@ -460,7 +512,8 @@ fn render_review_item_card(store: AppStore, item: &TodayReviewItem, l: UiLang) -
                 dispatch_resolution(store, &key_m, &tick_m, ReviewResolution::Maintain, "");
             }))
             .child(action_button(l.t("修订", "Revise"), false, move || {
-                dispatch_resolution(store, &key_r, &tick_r, ReviewResolution::Revise, "");
+                store.m2.start_today_revision(&item_for_revise);
+                store.open_company(&item_for_revise.ticker, CompanyViewTab::FinancialsMemo);
             }))
             .child(action_button(l.t("否决", "Reject"), false, move || {
                 dispatch_resolution(store, &key_x, &tick_x, ReviewResolution::Reject, "");

@@ -402,6 +402,16 @@ fn submit_understanding_confirm(store: AppStore, editor: UnderstandingEditorStat
                 .map_err(|e| format!("{e:#}"))
         },
         move |res| {
+            if let Ok(ref updated) = res {
+                let _ = store
+                    .m2
+                    .maybe_complete_pending_revision_from_confirmed_record(
+                        store.paths.get_untracked(),
+                        updated,
+                        store.universe_syncing,
+                        store.inbox_catching_up,
+                    );
+            }
             finish_understanding_write(
                 store,
                 editor,
