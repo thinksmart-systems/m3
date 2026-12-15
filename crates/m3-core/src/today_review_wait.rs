@@ -317,8 +317,10 @@ pub fn resolve_today_review_wait_in_queue(
 pub(super) fn evaluate_active_waits(
     ledger: &TodayReviewLedger,
     corpus_filings: &[ReviewFilingSignal],
+    valuation_by_ticker: &BTreeMap<String, crate::valuation_plan::CompanyValuationHistory>,
     current_ms: u64,
     dedup_items: &mut BTreeMap<String, TodayReviewItem>,
+    open_operating_change_tickers: &mut BTreeSet<String>,
 ) -> Vec<ActiveWaitSummary> {
     let current_date = coverage_date_for_ms(current_ms);
     let mut seen_keys: BTreeSet<String> = BTreeSet::new();
@@ -430,6 +432,18 @@ pub(super) fn evaluate_active_waits(
                         ConditionCheckOutcome::Triggered,
                     )
                 };
+                let has_active_plan = !is_gap_kind
+                    && !already_handled
+                    && valuation_by_ticker
+                        .get(&rec.ticker)
+                        .and_then(|h| h.versions.last())
+                        .is_some_and(|v| {
+                            v.waiting_plan.willing_price.is_some()
+                                || v.waiting_plan.alert_price.is_some()
+                        });
+                if !is_gap_kind && !already_handled {
+                    open_operating_change_tickers.insert(rec.ticker.clone());
+                }
                 dedup_items
                     .entry(reopen_key.clone())
                     .or_insert(TodayReviewItem {
@@ -449,7 +463,7 @@ pub(super) fn evaluate_active_waits(
                         prior_assumption: Some(condition.note().to_owned()),
                         new_evidence: Some(evidence),
                         price_vs_willing: None,
-                        plan_paused_for_review: false,
+                        plan_paused_for_review: has_active_plan,
                         resolution,
                     });
                 if !already_handled {

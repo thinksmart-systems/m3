@@ -411,7 +411,10 @@ pub(super) fn resolve_today_review_item_in_queue_with_wait(
         let trimmed_note = note.trim();
         let path = today_reviews_path(paths);
         if let Some(existing) = ledger.resolutions.get(trimmed_key).cloned() {
-            if existing.resolution == resolution && existing.note == trimmed_note {
+            if existing.resolution == resolution
+                && existing.note == trimmed_note
+                && existing.wait_condition == wait_condition
+            {
                 if let Some(intent) = ledger.pending_plan_pauses.get(trimmed_key).cloned() {
                     complete_pending_plan_pause(paths, &intent)?;
                     ledger.pending_plan_pauses.remove(trimmed_key);
@@ -973,6 +976,17 @@ pub fn build_today_review_queue(
         }
     }
 
+    // Evaluate active Wait triggers BEFORE valuation plans so reopened operating waits restore
+    // the plan-review pause gate and block price triggers just like fresh operating changes.
+    let waiting_items = wait::evaluate_active_waits(
+        &ledger,
+        &input.corpus_filings,
+        &valuation_by_ticker,
+        current_ms,
+        &mut dedup_items,
+        &mut open_operating_change_tickers,
+    );
+
     // 3. Valuation waiting plans (expired, paused for review, alert price, or willing price).
     for (ticker, history) in &valuation_by_ticker {
         let Some(latest) = history.versions.last() else {
@@ -1143,9 +1157,6 @@ pub fn build_today_review_queue(
                 resolution,
             });
     }
-
-    let waiting_items =
-        wait::evaluate_active_waits(&ledger, &input.corpus_filings, current_ms, &mut dedup_items);
 
     let mut pending_items = Vec::new();
     let mut resolved_items = Vec::new();
