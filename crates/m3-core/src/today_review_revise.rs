@@ -9,7 +9,7 @@
 //!    immutable `ReviewResolutionRecord`,
 //! 4. Never implicitly unpauses a `PausedNeedsReview` valuation plan.
 
-use super::{ParsedItemKey, ReviewResolution, TodayReviewItem, TodayReviewQueue};
+use super::{ParsedItemKey, TodayReviewQueue};
 use crate::store::WorkspacePaths;
 use crate::understanding::{self, JudgmentOrigin, JudgmentStatus};
 use crate::valuation_plan;
@@ -66,42 +66,132 @@ pub(super) fn validate_revise_linkage(
     })
 }
 
-/// Locates the matching pending [`TodayReviewItem`] in `queue`.
+/// Resolved target metadata for a `ReviewResolution::Revise` operation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct ReviseTargetMatch {
+    /// Optional bumped `item_key` in the current queue that represents the exact same underlying
+    /// review item (so resolving `Revise` also clears the bumped key). Left `None` when the edit
+    /// replaced the item with a genuinely new question or a newly paused plan that must stay open.
+    pub alias_key: Option<String>,
+    pub observed_price: Option<rust_decimal::Decimal>,
+}
+
+/// Resolves the target of a `ReviewResolution::Revise` call against `queue` and historical
+/// workspace state.
 ///
-/// For `ReviewResolution::Revise`, if the owner already saved a newer confirmed judgment or
-/// valuation plan before submitting the resolution, the freshly rebuilt queue's `item_key` will
-/// carry the bumped `:jv<N>:pv<M>` suffix for the same `(kind, ticker, source_id, source_revision)`
-/// stem. This helper matches that superseded pending item cleanly so the revision clears it.
-pub(super) fn find_pending_target<'a>(
-    queue: &'a TodayReviewQueue,
+/// Handles three cases cleanly:
+/// 1. Exact `item_key` match in `queue.pending_items`.
+/// 2. Bumped `:jv<N>:pv<M>` pending item for the exact same `(kind, ticker, source_id, source_revision)`
+///    stem (or same `open_question` text — if the owner entered a *different* `next_question`,
+///    returns `alias_key: None` so the newly entered question stays pending!).
+/// 3. Historical `open_question` or `plan_due` whose trigger identity changed during the edit
+///    (e.g., confirming a revised judgment cleared `next_question` or auto-paused a linked
+///    `willing_price` plan into `valuation_plan:paused_needs_review`): validates that the
+///    historical version existed on disk and resolves `trimmed_key` without dismissing the new item.
+pub(super) fn resolve_revise_target(
+    paths: &WorkspacePaths,
+    queue: &TodayReviewQueue,
     trimmed_key: &str,
     parsed_key: &ParsedItemKey,
-    resolution: &ReviewResolution,
-) -> Option<&'a TodayReviewItem> {
+) -> Result<ReviseTargetMatch> {
     if let Some(exact) = queue
         .pending_items
         .iter()
         .find(|item| item.item_key == trimmed_key)
     {
-        return Some(exact);
+        ensure!(
+            exact.ticker.eq_ignore_ascii_case(&parsed_key.ticker),
+            "ticker mismatch: queue item `{trimmed_key}` belongs to {}, not {}",
+            exact.ticker,
+            parsed_key.ticker
+        );
+        return Ok(ReviseTargetMatch {
+            alias_key: None,
+            observed_price: exact.price_vs_willing.as_ref().map(|p| p.current_price),
+        });
     }
-    if *resolution != ReviewResolution::Revise {
-        return None;
+
+    if parsed_key.kind == "open_question" {
+        let prior_question = understanding::load_understanding(paths, &parsed_key.ticker)?
+            .and_then(|rec| {
+                rec.history
+                    .iter()
+                    .find(|v| v.version == parsed_key.judgment_version)
+                    .and_then(|v| v.notes.next_question.clone())
+                    .or_else(|| {
+                        rec.active_draft
+                            .as_ref()
+                            .filter(|d| d.version == parsed_key.judgment_version)
+                            .and_then(|d| d.notes.next_question.clone())
+                    })
+                    .or_else(|| {
+                        rec.draft_history
+                            .iter()
+                            .find(|d| d.version == parsed_key.judgment_version)
+                            .and_then(|d| d.notes.next_question.clone())
+                    })
+            })
+            .map(|q| q.trim().to_owned())
+            .filter(|q| !q.is_empty());
+
+        ensure!(
+            prior_question.is_some(),
+            "review item `{trimmed_key}` does not exist as a pending item for {}",
+            parsed_key.ticker
+        );
+
+        let same_question_item = queue.pending_items.iter().find(|item| {
+            item.category == super::ReviewCategory::OpenResearchQuestion
+                && item.ticker.eq_ignore_ascii_case(&parsed_key.ticker)
+                && item.source_id == "understanding"
+                && item.judgment_version >= parsed_key.judgment_version
+                && item.plan_version >= parsed_key.plan_version
+                && item
+                    .new_evidence
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    == prior_question.as_deref()
+        });
+        return Ok(ReviseTargetMatch {
+            alias_key: same_question_item.map(|i| i.item_key.clone()),
+            observed_price: None,
+        });
     }
-    let stem = trimmed_key.rsplit_once(":jv").map(|(s, _)| s)?;
-    queue.pending_items.iter().find(|item| {
-        if !item.ticker.eq_ignore_ascii_case(&parsed_key.ticker)
-            || item.judgment_version < parsed_key.judgment_version
-            || item.plan_version < parsed_key.plan_version
-        {
-            return false;
+
+    if let Some(stem) = trimmed_key.rsplit_once(":jv").map(|(s, _)| s)
+        && let Some(bumped) = queue.pending_items.iter().find(|item| {
+            item.ticker.eq_ignore_ascii_case(&parsed_key.ticker)
+                && item.item_key.rsplit_once(":jv").map(|(s, _)| s) == Some(stem)
+                && item.judgment_version >= parsed_key.judgment_version
+                && item.plan_version >= parsed_key.plan_version
+        })
+    {
+        return Ok(ReviseTargetMatch {
+            alias_key: Some(bumped.item_key.clone()),
+            observed_price: bumped.price_vs_willing.as_ref().map(|p| p.current_price),
+        });
+    }
+
+    if parsed_key.kind == "plan_due" && parsed_key.plan_version > 0 {
+        let prior_plan_exists = valuation_plan::load_valuation_history(paths, &parsed_key.ticker)?
+            .is_some_and(|hist| {
+                hist.versions
+                    .iter()
+                    .any(|v| v.version == parsed_key.plan_version)
+            });
+        if prior_plan_exists {
+            return Ok(ReviseTargetMatch {
+                alias_key: None,
+                observed_price: None,
+            });
         }
-        if parsed_key.kind == "open_question" {
-            return item.category == super::ReviewCategory::OpenResearchQuestion
-                && item.source_id == "understanding";
-        }
-        item.item_key.rsplit_once(":jv").map(|(s, _)| s) == Some(stem)
-    })
+    }
+
+    anyhow::bail!(
+        "review item `{trimmed_key}` does not exist as a pending item for {}",
+        parsed_key.ticker
+    )
 }
 
 #[cfg(test)]
@@ -297,6 +387,133 @@ mod tests {
         assert!(
             latest_plan.waiting_plan.needs_review,
             "Revise resolution must never implicitly unpause a PausedNeedsReview plan"
+        );
+
+        let _ = fs::remove_dir_all(&paths.repo_root);
+        Ok(())
+    }
+
+    #[test]
+    fn a5_revise_preserves_new_research_question_and_handles_paused_plan_trigger_transition()
+    -> Result<()> {
+        let paths = temp_ws("a5-new-q-and-plan-transition");
+        let now = 2_000_000_000_000u64;
+        seed_qhms_v1(&paths)?;
+        // Unpause plan v1 -> save plan v2 (willing=40, linked to jv1, needs_review=false) + cached price=39.
+        let _ = valuation_plan::save_valuation_plan(
+            &paths,
+            &SaveValuationPlanRequest {
+                ticker: "QHMS".to_owned(),
+                expected_version: 1,
+                scenarios: vec![ValuationScenarioInput {
+                    label: "conservative".to_owned(),
+                    per_share_owner_earnings: Some(Decimal::from(3)),
+                    multiple: Some(Decimal::from(15)),
+                    assumptions_source: "FY2025 10-K".to_owned(),
+                    maintenance_capex_note: None,
+                }],
+                waiting_plan: OwnerWaitingPlan {
+                    willing_price: Some(Decimal::from(40)),
+                    waiting_reason: "active wait".to_owned(),
+                    needs_review: false,
+                    linked_judgment_version: Some(1),
+                    ..OwnerWaitingPlan::default()
+                },
+                formula_description: None,
+            },
+        )?;
+        let price_path = paths.price_path("QHMS");
+        if let Some(parent) = price_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_json_atomic(
+            &price_path,
+            &crate::model::PriceSnapshot {
+                schema_version: 1,
+                symbol: "QHMS".to_owned(),
+                currency: "USD".to_owned(),
+                price: Decimal::from(39),
+                previous_close: None,
+                exchange: "NASDAQ".to_owned(),
+                market_time_ms: Some(now),
+                fetched_at_ms: now,
+                source_url: "https://example.test/quote/QHMS".to_owned(),
+            },
+        )?;
+
+        let q_before = build_today_review_from_workspace(&paths, now)?;
+        let old_q_item = q_before
+            .pending_items
+            .iter()
+            .find(|i| i.category == ReviewCategory::OpenResearchQuestion)
+            .context("expected old open_question item")?
+            .clone();
+        let old_price_item = q_before
+            .pending_items
+            .iter()
+            .find(|i| i.category == ReviewCategory::PlanDueOrPriceReached)
+            .context("expected willing_price item")?
+            .clone();
+
+        // Confirm judgment v2 with a DIFFERENT next_question (this also auto-pauses linked plan v2 -> v3!).
+        let _ = understanding::confirm_understanding_replacing(
+            &paths,
+            &ConfirmUnderstandingRequest {
+                ticker: "QHMS".to_owned(),
+                expected_version: 1,
+                origin: JudgmentOrigin::HumanDirect,
+                understanding: UnderstandingLevel::Understood,
+                willing_to_own: OwnershipWillingness::Yes,
+                notes: SixQuestionNotes {
+                    how_it_makes_money: "v2 membership".to_owned(),
+                    why_customers_stay: "v2 renewal".to_owned(),
+                    why_competitors_cant_replace: "v2 scale".to_owned(),
+                    where_cash_goes: "v2 stores".to_owned(),
+                    management_trust: "v2 aligned".to_owned(),
+                    falsification_facts: vec!["renewal < 85%".to_owned()],
+                    next_question: Some("Brand new Q4 CapEx question".to_owned()),
+                    ..SixQuestionNotes::default()
+                },
+                change_summary: "Answered Q3 renewal and opened new Q4 question".to_owned(),
+                evidence_snapshot_id: None,
+            },
+        )?;
+
+        // 1. Resolving old open_question MUST NOT dismiss the newly entered different next_question!
+        let rec_q = resolve_today_review_item(
+            &paths,
+            &old_q_item.item_key,
+            "QHMS",
+            ReviewResolution::Revise,
+            "Answered Q3 renewal",
+        )?;
+        assert_eq!(rec_q.revised_understanding_version, Some(2));
+        let q_after_q = build_today_review_from_workspace(&paths, now + 1_000)?;
+        assert!(
+            q_after_q.pending_items.iter().any(|i| {
+                i.category == ReviewCategory::OpenResearchQuestion
+                    && i.new_evidence.as_deref() == Some("Brand new Q4 CapEx question")
+            }),
+            "newly entered different next_question must remain pending!"
+        );
+
+        // 2. Resolving old willing_price item after judgment v2 auto-paused the plan MUST succeed
+        //    AND leave the newly created paused_needs_review item visible!
+        let rec_p = resolve_today_review_item(
+            &paths,
+            &old_price_item.item_key,
+            "QHMS",
+            ReviewResolution::Revise,
+            "Updated judgment v2; plan paused for re-review",
+        )?;
+        assert_eq!(rec_p.revised_understanding_version, Some(2));
+        let q_after_p = build_today_review_from_workspace(&paths, now + 2_000)?;
+        assert!(
+            q_after_p.pending_items.iter().any(|i| {
+                i.category == ReviewCategory::PlanDueOrPriceReached
+                    && i.source_revision == "paused_needs_review"
+            }),
+            "paused_needs_review item must remain pending until owner replaces plan"
         );
 
         let _ = fs::remove_dir_all(&paths.repo_root);

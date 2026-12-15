@@ -628,16 +628,30 @@ impl M2Store {
         self.pending_today_revision.set(None);
     }
 
-    /// Convenience hook called after `confirm_understanding_replacing` succeeds: extracts the
-    /// newly confirmed version and summary from `updated` and completes any matching pending
-    /// Today revision.
-    pub fn maybe_complete_pending_revision_from_confirmed_record(
+    /// Returns the current workspace epoch for guarding async revision completion callbacks
+    /// across workspace switches.
+    pub fn current_workspace_epoch(self) -> u64 {
+        self.workspace_epoch.get_untracked()
+    }
+
+    /// Convenience hook called after `confirm_understanding_replacing` succeeds: guards against
+    /// workspace switches (`expected_root` + `expected_epoch`) before completing any matching
+    /// pending Today revision.
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_revision_from_record(
         self,
-        paths: WorkspacePaths,
+        live_paths: WorkspacePaths,
+        expected_root: &std::path::Path,
+        expected_epoch: u64,
         updated: &CompanyUnderstandingRecord,
         universe_syncing: Signal<bool>,
         inbox_catching_up: Signal<bool>,
     ) -> bool {
+        if live_paths.repo_root != expected_root
+            || self.workspace_epoch.get_untracked() != expected_epoch
+        {
+            return false;
+        }
         let summary = updated
             .history
             .last()
@@ -651,7 +665,7 @@ impl M2Store {
                 )
             });
         self.complete_pending_revision_after_understanding_confirm(
-            paths,
+            live_paths,
             &updated.ticker,
             updated.current_version,
             &summary,

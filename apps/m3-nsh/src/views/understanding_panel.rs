@@ -393,39 +393,38 @@ fn submit_understanding_confirm(store: AppStore, editor: UnderstandingEditorStat
     };
     editor.submitting.set(true);
     editor.form_error.set(None);
-    let paths = store.paths.get_untracked();
+    let (paths, ws_epoch, l) = (
+        store.paths.get_untracked(),
+        store.m2.current_workspace_epoch(),
+        store.lang.get_untracked(),
+    );
     let saved_root = paths.repo_root.clone();
-    let l = store.lang.get_untracked();
     run_blocking_result(
         move || {
             understanding::confirm_understanding_replacing(&paths, &req)
                 .map_err(|e| format!("{e:#}"))
         },
         move |res| {
-            if let Ok(ref updated) = res {
-                let _ = store
-                    .m2
-                    .maybe_complete_pending_revision_from_confirmed_record(
-                        store.paths.get_untracked(),
-                        updated,
-                        store.universe_syncing,
-                        store.inbox_catching_up,
-                    );
-            }
+            crate::views::today_review_panel::complete_revision_on_confirm(
+                store,
+                &saved_root,
+                ws_epoch,
+                &res,
+            );
             finish_understanding_write(
                 store,
                 editor,
                 &saved_root,
                 &active_ticker,
                 res,
-                |updated| match l {
+                |u| match l {
                     UiLang::Zh => format!(
                         "已由本人签字确认 {} 理解版本 v{}",
-                        updated.ticker, updated.current_version
+                        u.ticker, u.current_version
                     ),
                     UiLang::En => format!(
                         "Human sign-off recorded for {} understanding v{}",
-                        updated.ticker, updated.current_version
+                        u.ticker, u.current_version
                     ),
                 },
             );

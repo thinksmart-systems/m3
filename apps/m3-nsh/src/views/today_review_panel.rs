@@ -543,6 +543,24 @@ fn render_review_item_card(store: AppStore, item: &TodayReviewItem, l: UiLang) -
     row
 }
 
+pub(crate) fn complete_revision_on_confirm(
+    store: AppStore,
+    saved_root: &std::path::Path,
+    ws_epoch: u64,
+    res: &Result<m3_core::understanding::CompanyUnderstandingRecord, String>,
+) {
+    if let Ok(updated) = res {
+        let _ = store.m2.complete_revision_from_record(
+            store.paths.get_untracked(),
+            saved_root,
+            ws_epoch,
+            updated,
+            store.universe_syncing,
+            store.inbox_catching_up,
+        );
+    }
+}
+
 fn dispatch_resolution(
     store: AppStore,
     item_key: &str,
