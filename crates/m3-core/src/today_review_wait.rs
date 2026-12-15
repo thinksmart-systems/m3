@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Result, bail, ensure};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::{
     ConditionCheckOutcome, ParsedItemKey, ReviewCategory, ReviewFilingSignal, ReviewResolution,
@@ -333,12 +334,26 @@ pub(super) fn evaluate_active_waits(
         let Ok(parsed) = parse_item_key(&rec.item_key) else {
             continue;
         };
+        let wait_tag = wait_identity_tag(&rec.item_key);
+        let until_prefix = format!("operating_change:{}:wait_until_", rec.ticker);
+        let filing_prefix = format!("operating_change:{}:wait_filing_{wait_tag}_", rec.ticker);
+
+        // If any reopened item for this originating wait has already been resolved in the durable
+        // ledger, the wait is permanently consumed (never re-alerts even if the triggering filing
+        // is later excluded from `corpus_filings` or a newer filing arrives).
+        let already_consumed = ledger.resolutions.keys().any(|k| {
+            k.starts_with(&filing_prefix)
+                || (k.starts_with(&until_prefix) && k.contains(&format!("_{wait_tag}:")))
+        });
+        if already_consumed {
+            continue;
+        }
 
         let trigger = match condition {
             WaitTriggerCondition::UntilDate { target_date, .. } => {
                 if current_date.as_str() >= target_date.as_str() {
                     Some((
-                        format!("wait_until_{target_date}"),
+                        format!("wait_until_{target_date}_{wait_tag}"),
                         target_date.clone(),
                         format!(
                             "Wait target date {target_date} reached (current date {current_date})"
@@ -361,7 +376,7 @@ pub(super) fn evaluate_active_waits(
             )
             .map(|f| {
                 (
-                    format!("wait_filing_{}", f.source_id),
+                    format!("wait_filing_{wait_tag}_{}", f.source_id),
                     f.source_revision.clone(),
                     format!(
                         "Expected filing arrived: {} ({}, {})",
@@ -437,6 +452,16 @@ pub(super) fn evaluate_active_waits(
     waiting_items
 }
 
+fn wait_identity_tag(origin_item_key: &str) -> String {
+    let digest = Sha256::digest(origin_item_key.as_bytes());
+    let mut out = String::with_capacity(12);
+    for byte in &digest[..6] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 fn find_matching_trigger_filing<'a>(
     corpus_filings: &'a [ReviewFilingSignal],
     ticker: &str,
@@ -450,6 +475,10 @@ fn find_matching_trigger_filing<'a>(
         .iter()
         .filter(|f| {
             if !f.ticker.eq_ignore_ascii_case(ticker) {
+                return false;
+            }
+            // Exclude local operating-monitor evaluations; only real filings can trigger filing waits.
+            if f.source_id.starts_with("operating_condition:") {
                 return false;
             }
             if f.published_at_ms <= recorded_at_ms {
@@ -588,7 +617,7 @@ mod tests {
         let reopened = q_reopen
             .pending_items
             .iter()
-            .find(|i| i.source_id == "wait_until_2099-01-15")
+            .find(|i| i.source_id.starts_with("wait_until_2099-01-15_"))
             .context("expected reopened item on target_date")?
             .clone();
 
@@ -735,11 +764,228 @@ mod tests {
                 ..TodayReviewInput::default()
             },
         )?;
+        let reopened_10q = q_10q
+            .pending_items
+            .iter()
+            .find(|i| i.source_id.ends_with("_10-Q-2026Q2"))
+            .context("expected reopened 10-Q wait item")?
+            .clone();
+
+        // Handling the reopened 10-Q wait permanently consumes it: even if 10-Q-2026Q2 is later
+        // excluded from corpus_filings and a newer 10-Q-2026Q3 arrives, it must NOT re-trigger!
+        let _ = resolve_today_review_item_in_queue(
+            &paths,
+            &q_10q,
+            &reopened_10q.item_key,
+            "QHMS",
+            ReviewResolution::Maintain,
+            "Handled Q2 10-Q",
+        )?;
+        let newer_10q = ReviewFilingSignal {
+            ticker: "QHMS".to_owned(),
+            source_id: "10-Q-2026Q3".to_owned(),
+            source_revision: "2026-11-10".to_owned(),
+            headline: "Q3 2026 10-Q filed".to_owned(),
+            new_evidence: "10-Q Q3".to_owned(),
+            prior_assumption: None,
+            undermines_assumption: false,
+            missing_fields: Vec::new(),
+            global_rank: Some(1),
+            published_at_ms: rec.resolved_at_ms + 90_000,
+        };
+        let q_later = build_today_review_queue(
+            &paths,
+            &TodayReviewInput {
+                now_ms: rec.resolved_at_ms + 100_000,
+                scoped_tickers: vec!["QHMS".to_owned()],
+                corpus_filings: vec![newer_10q],
+                ..TodayReviewInput::default()
+            },
+        )?;
         assert!(
-            q_10q
+            !q_later
                 .pending_items
                 .iter()
-                .any(|i| i.source_id == "wait_filing_10-Q-2026Q2")
+                .any(|i| i.source_id.starts_with("wait_filing_")),
+            "consumed filing wait must never re-trigger on a subsequent filing"
+        );
+
+        let _ = fs::remove_dir_all(&paths.repo_root);
+        Ok(())
+    }
+
+    #[test]
+    fn a6_distinct_waits_do_not_collide_and_operating_monitor_never_triggers_any_filing_wait()
+    -> Result<()> {
+        let paths = temp_ws("a6-no-collision-no-monitor-trigger");
+        let now = now_ms();
+        let f1 = ReviewFilingSignal {
+            ticker: "QHMS".to_owned(),
+            source_id: "10-Q-A".to_owned(),
+            source_revision: "2026-01-01".to_owned(),
+            headline: "Issue A".to_owned(),
+            new_evidence: "10-Q A".to_owned(),
+            prior_assumption: None,
+            undermines_assumption: true,
+            missing_fields: Vec::new(),
+            global_rank: Some(1),
+            published_at_ms: now.saturating_sub(20_000),
+        };
+        let f2 = ReviewFilingSignal {
+            ticker: "QHMS".to_owned(),
+            source_id: "10-Q-B".to_owned(),
+            source_revision: "2026-01-02".to_owned(),
+            headline: "Issue B".to_owned(),
+            new_evidence: "10-Q B".to_owned(),
+            prior_assumption: None,
+            undermines_assumption: true,
+            missing_fields: Vec::new(),
+            global_rank: Some(2),
+            published_at_ms: now.saturating_sub(10_000),
+        };
+        let q0 = build_today_review_queue(
+            &paths,
+            &TodayReviewInput {
+                now_ms: now,
+                scoped_tickers: vec!["QHMS".to_owned()],
+                corpus_filings: vec![f1.clone(), f2.clone()],
+                ..TodayReviewInput::default()
+            },
+        )?;
+        assert_eq!(q0.pending_items.len(), 2);
+
+        // Defer BOTH items to the exact same date 2099-05-01 -> must produce 2 distinct reopened items!
+        let _ = resolve_today_review_wait_in_queue(
+            &paths,
+            &q0,
+            &q0.pending_items[0].item_key,
+            "QHMS",
+            WaitTriggerCondition::UntilDate {
+                target_date: "2099-05-01".to_owned(),
+                note: "Wait A".to_owned(),
+            },
+        )?;
+        let _ = resolve_today_review_wait_in_queue(
+            &paths,
+            &q0,
+            &q0.pending_items[1].item_key,
+            "QHMS",
+            WaitTriggerCondition::UntilDate {
+                target_date: "2099-05-01".to_owned(),
+                note: "Wait B".to_owned(),
+            },
+        )?;
+        let on_date_ms = 4_081_276_800_000u64; // 2099-05-01
+        let q_reopen = build_today_review_queue(
+            &paths,
+            &TodayReviewInput {
+                now_ms: on_date_ms,
+                scoped_tickers: vec!["QHMS".to_owned()],
+                corpus_filings: vec![f1, f2],
+                ..TodayReviewInput::default()
+            },
+        )?;
+        let reopened_items: Vec<_> = q_reopen
+            .pending_items
+            .iter()
+            .filter(|i| i.source_id.starts_with("wait_until_2099-05-01_"))
+            .collect();
+        assert_eq!(
+            reopened_items.len(),
+            2,
+            "two distinct waits on the same date must not collide"
+        );
+        // Resolving one leaves the other pending!
+        let _ = resolve_today_review_item_in_queue(
+            &paths,
+            &q_reopen,
+            &reopened_items[0].item_key,
+            "QHMS",
+            ReviewResolution::Maintain,
+            "Resolved A only",
+        )?;
+        let q_after_one = build_today_review_queue(
+            &paths,
+            &TodayReviewInput {
+                now_ms: on_date_ms + 1_000,
+                scoped_tickers: vec!["QHMS".to_owned()],
+                ..TodayReviewInput::default()
+            },
+        )?;
+        assert_eq!(
+            q_after_one
+                .pending_items
+                .iter()
+                .filter(|i| i.source_id.starts_with("wait_until_2099-05-01_"))
+                .count(),
+            1
+        );
+
+        // Operating-monitor signal must NEVER trigger an AnyFiling wait!
+        let f_any = ReviewFilingSignal {
+            ticker: "AAPL".to_owned(),
+            source_id: "10-K-2026".to_owned(),
+            source_revision: "2026-01-01".to_owned(),
+            headline: "AAPL item".to_owned(),
+            new_evidence: "10-K".to_owned(),
+            prior_assumption: None,
+            undermines_assumption: true,
+            missing_fields: Vec::new(),
+            global_rank: Some(1),
+            published_at_ms: now.saturating_sub(5_000),
+        };
+        let q_aapl = build_today_review_queue(
+            &paths,
+            &TodayReviewInput {
+                now_ms: now,
+                scoped_tickers: vec!["AAPL".to_owned()],
+                corpus_filings: vec![f_any.clone()],
+                ..TodayReviewInput::default()
+            },
+        )?;
+        let aapl_item = q_aapl
+            .pending_items
+            .iter()
+            .find(|i| i.ticker == "AAPL")
+            .context("expected AAPL item")?;
+        let wait_rec = resolve_today_review_wait_in_queue(
+            &paths,
+            &q_aapl,
+            &aapl_item.item_key,
+            "AAPL",
+            WaitTriggerCondition::NextFiling {
+                form_type: "AnyFiling".to_owned(),
+                min_filing_date: None,
+                note: "Wait for any SEC filing".to_owned(),
+            },
+        )?;
+        let monitor_sig = ReviewFilingSignal {
+            ticker: "AAPL".to_owned(),
+            source_id: "operating_condition:margin".to_owned(),
+            source_revision: "FY2026".to_owned(),
+            headline: "Local monitor alert".to_owned(),
+            new_evidence: "margin challenged".to_owned(),
+            prior_assumption: None,
+            undermines_assumption: true,
+            missing_fields: Vec::new(),
+            global_rank: None,
+            published_at_ms: wait_rec.resolved_at_ms + 10_000,
+        };
+        let q_mon = build_today_review_queue(
+            &paths,
+            &TodayReviewInput {
+                now_ms: wait_rec.resolved_at_ms + 20_000,
+                scoped_tickers: vec!["AAPL".to_owned()],
+                corpus_filings: vec![f_any, monitor_sig],
+                ..TodayReviewInput::default()
+            },
+        )?;
+        assert!(
+            !q_mon
+                .pending_items
+                .iter()
+                .any(|i| i.ticker == "AAPL" && i.source_id.starts_with("wait_filing_")),
+            "operating_condition monitor signal must never trigger an AnyFiling wait"
         );
 
         let _ = fs::remove_dir_all(&paths.repo_root);
