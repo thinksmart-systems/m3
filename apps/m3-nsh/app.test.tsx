@@ -23,6 +23,14 @@ test("M3 shell renders 3 converged primary entries, honest empty state, and sett
 test("M3 shell switches primary views and opens Settings without crashing", async () => {
   const app = await open(".", { platform: "macos", width: 1380, height: 880 });
 
+  // Dismiss the first-run onboarding modal when starting from a fresh M3_APP_SUPPORT_DIR
+  const skipOnboarding = app
+    .texts()
+    .find((t) => t === "Skip for now" || t === "跳过，稍后在设置中配置");
+  if (skipOnboarding) {
+    await app.press(skipOnboarding);
+  }
+
   for (const label of [/^公司$|^Company$/, /^组合与复盘$|^Portfolio & Review$/, /^今天$|^Today$/]) {
     const text = app.texts().find((t) => label.test(t));
     expect(text).toBeTruthy();

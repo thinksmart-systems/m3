@@ -23,7 +23,7 @@ M3 帮助长期股东发现少数值得读懂的企业，判断自己愿意付�
 | [P2](#p2) | 写下自己看懂了什么、哪里可能错 | P0，可直接搜索公司 | 核心 + CLI + 桌面签字、不可变一手摘录与证据快照绑定（B2 #93）及判断撤回/变更联动（#69、A1 #77）已交付（#59、#62、#69、#77、#93），实机 macOS 窗口视觉验收另行记录 |
 | [P3](#p3) | 算出价格范围，留下自己的等候计划 | P2 | 核心 + CLI + 桌面估价情形、统一价位/计划状态引擎（A7 #86）、继承 P2 证据绑定（B2 #93）与缺失/陈旧报价防替代（D3 #92）已交付（#60、#62、#69、#86、#92、#93），实机 macOS 窗口视觉验收另行记录 |
 | [P4](#p4) | 新资料出现时，核对当初的判断 | P1、P3 | 核心 + CLI + 桌面「今天」复查队列、覆盖度账本（A3 #78）、核对依据对照抽屉（A4 #82）、真修改门禁（A5 #85）、显式等待触发（A6 #89）、经营条件溯源校验（A2 #83）、人话转条件（B3 #94）与已验真快照自动复查（B4 #98）已交付，实机 macOS 窗口视觉验收另行记录 |
-| [P5](#p5) | 请 Alan 针对一个疑点找反例 | P2 | 离线引文核验统一（C1 #80）、独立首读离线评测集（C2 #84）与受限 Alan Host 后端接入（C3 #88）已交付；桌面陪读反例对照面板（C4 #96）CI 收尾中 |
+| [P5](#p5) | 请 Alan 针对一个疑点找反例 | P2 | 离线引文核验统一（C1 #80）、独立首读离线评测集（C2 #84）、受限 Alan Host 后端接入（C3 #88）与桌面陪读反例对照面板（C4 #96 `a3f1806`）已交付，实机 macOS 窗口视觉验收另行记录 |
 | [P6](#p6) | 检验一条选股标准，看到误判和漏选 | P1、P2 | 核心 + CLI 时点方法验证（#66）、留出集密封与防污染（D1 #81）、案例级审计桶与 `m3 study inspect`（D2 #91）已交付；桌面可视化待补 |
 | [P7](#p7) | 比较一笔钱的不同去处 | P3 | 核心 + CLI 确定性四路互斥资金机会成本对比引擎 `m3 compare` 已交付（D4 #95 `9fc99e9`），桌面对比可视化待补 |
 | [P8](#p8) | 用有限的模拟资金持续记账和复盘 | P4、P7 | 核心 + CLI 缺失/陈旧报价防成本替代与意图/成交分离（D3 #92 `2585d48`）、有限资金首笔模拟买入与现金对账账本 `m3 ledger`（D5 #97 `ebee65a`）已交付，桌面组合记账视图待补 |
@@ -102,7 +102,7 @@ M3 帮助长期股东发现少数值得读懂的企业，判断自己愿意付�
 
 **撤回**　关闭模型入口，回到人工阅读。已核验的资料和个人决定独立可用。保留原连接设置，不改共享默认值。
 
-**交付证据（P5）**　离线引文核验统一（[#67](https://github.com/thinksmart-systems/m3/pull/67)、C1 [#80](https://github.com/thinksmart-systems/m3/pull/80) `832942e`）、Alan Host 发布契约与独立首读后端接入（[#70](https://github.com/thinksmart-systems/m3/pull/70) `db214c7`、[#76](https://github.com/thinksmart-systems/m3/pull/76) `602ef11`、C3 [#88](https://github.com/thinksmart-systems/m3/pull/88) `7f341b9`）、独立首读离线评测集（C2 [#84](https://github.com/thinksmart-systems/m3/pull/84) `ecf7ee3`）；桌面陪读反例对照面板（C4 [#96](https://github.com/thinksmart-systems/m3/pull/96)）CI 收尾中。
+**交付证据（P5）**　离线引文核验统一（[#67](https://github.com/thinksmart-systems/m3/pull/67)、C1 [#80](https://github.com/thinksmart-systems/m3/pull/80) `832942e`）、Alan Host 发布契约与独立首读后端接入（[#70](https://github.com/thinksmart-systems/m3/pull/70) `db214c7`、[#76](https://github.com/thinksmart-systems/m3/pull/76) `602ef11`、C3 [#88](https://github.com/thinksmart-systems/m3/pull/88) `7f341b9`）、独立首读离线评测集（C2 [#84](https://github.com/thinksmart-systems/m3/pull/84) `ecf7ee3`）、公司页人机分歧档案与反例对照面板（C4 [#96](https://github.com/thinksmart-systems/m3/pull/96) `a3f1806`）；实机交互式 macOS 窗口视觉验收另行记录。
 
 ## P6
 
