@@ -13,6 +13,8 @@ pub mod theme;
 pub mod views;
 
 #[cfg(test)]
+mod b6_native_e2e_tests;
+#[cfg(test)]
 mod backup_tests;
 #[cfg(test)]
 mod discovery_tests;
