@@ -1,8 +1,8 @@
 //! Root M3 shell: Antigravity-style unified topbar, Message Box, collapsible sidebar, shortcuts, and viewport.
 
 use crate::components::{
-    action_button, animate_shell_spring, badge_pill, cmd_kbd_bottom_corner, cmd_kbd_right_overlay,
-    icon_button, pixel_m3_mark, progress_bar,
+    action_button, animate_shell_spring, badge_pill, cmd_kbd_bottom_corner, icon_button,
+    pixel_m3_mark, progress_bar,
 };
 use crate::format::{
     TopbarMessageInputs, budget_watermark_summary_for, build_topbar_messages,
@@ -10,8 +10,7 @@ use crate::format::{
 };
 use crate::icons::{
     ICON_ALAN, ICON_ALERT, ICON_ARROW_CIRCLE_UP, ICON_ARROW_LEFT, ICON_BELL, ICON_CIRCLE_CHECK,
-    ICON_CLOSE, ICON_INBOX, ICON_JOURNAL, ICON_LAYERS, ICON_RADAR, ICON_REFRESH, ICON_SETTINGS,
-    ICON_SIDEBAR_LEFT, ICON_TARGET, icon,
+    ICON_CLOSE, ICON_REFRESH, ICON_SETTINGS, ICON_SIDEBAR_LEFT, icon,
 };
 use crate::palette::{
     build_palette_items_from_store, execute_palette_action, morphing_topbar_command_box,
@@ -639,52 +638,6 @@ fn render_main_viewport(store: AppStore) -> impl IntoElement {
 }
 
 fn render_sidebar(store: AppStore) -> impl IntoElement {
-    let nav_items = [
-        (
-            WorkspaceTab::Inbox,
-            "今天",
-            "Today",
-            "⌘1",
-            EMERALD_FG,
-            ICON_INBOX,
-        ),
-        (
-            WorkspaceTab::Baskets,
-            "公司",
-            "Company",
-            "⌘4",
-            INK_HERO,
-            ICON_TARGET,
-        ),
-        (
-            WorkspaceTab::Journal,
-            "组合与复盘",
-            "Portfolio & Review",
-            "⌘5",
-            GOLD_FG,
-            ICON_JOURNAL,
-        ),
-        (
-            WorkspaceTab::Universe,
-            "全市场",
-            "Market",
-            "⌘2",
-            SKY_FG,
-            ICON_RADAR,
-        ),
-        (
-            WorkspaceTab::Industry,
-            "行业对比",
-            "Industry",
-            "⌘3",
-            VIOLET_FG,
-            ICON_LAYERS,
-        ),
-    ];
-
-    let workspace_tabs =
-        nsh_ui_sdk::use_part::<nsh_ui_sdk::TabsParts>(crate::agent_bridge::ids::WORKSPACE_TABS);
-
     view()
         .w(px(SIDEBAR_WIDTH))
         .flex_shrink_0()
@@ -693,149 +646,10 @@ fn render_sidebar(store: AppStore) -> impl IntoElement {
         .pb(px(8.0))
         .flex()
         .flex_col()
-        // 5-Tab Workspace Navigation
-        .child({
-            let nav_group = view()
-                .px(px(10.0))
-                .py(px(8.0))
-                .border_b_1()
-                .border_color(rgb(BORDER_HAIRLINE))
-                .flex()
-                .flex_col();
-            let nav_group = if let Some(ref tabs) = workspace_tabs {
-                tabs.bind_list(nav_group)
-            } else {
-                nav_group
-            };
-            nav_group
-                .child(
-                    view().px(px(8.0)).mb(px(4.0)).child(
-                        text(move || store.lang.get().t("工作台", "WORKBENCH").to_owned())
-                            .font_family(FONT_UI)
-                            .text_size(px(TEXT_XS))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(INK_MUTED)),
-                    ),
-                )
-                .children(nav_items.into_iter().map(
-                    |(tab, zh, en, shortcut, rail_col, icon_svg)| {
-                        let is_selected = computed(move || {
-                            !store.company_open.get()
-                                && store.active_tab.get() == tab
-                                && (tab != WorkspaceTab::Baskets
-                                    || store.basket_filter.get().is_none())
-                        });
-                        let item_view = view()
-                            .relative()
-                            .px(px(8.0))
-                            .py(px(6.0))
-                            .mb(px(2.0))
-                            .rounded_md()
-                            .cursor_pointer()
-                            .bg(move || {
-                                if is_selected.get() {
-                                    rgba(RAIL_SELECTED)
-                                } else {
-                                    rgba(0x00000000)
-                                }
-                            })
-                            .hover(|s| s.bg(rgba(RAIL_HOVER)))
-                            .active(|s| s.bg(rgba(RAIL_ACTIVE)))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between();
-                        let item_view = if let Some(ref tabs) = workspace_tabs {
-                            let wire = crate::control_ipc::workspace_tab_str(tab);
-                            let bound = tabs.bind_trigger(item_view, wire, en);
-                            if tab == WorkspaceTab::Baskets {
-                                let tabs_press = tabs.clone();
-                                bound.on_press(move || {
-                                    let _ = tabs_press.select(wire);
-                                    store.focus_basket(None);
-                                })
-                            } else {
-                                bound
-                            }
-                        } else {
-                            item_view.on_press(move || {
-                                if tab == WorkspaceTab::Baskets {
-                                    store.focus_basket(None);
-                                } else {
-                                    store.open_tab(tab);
-                                }
-                            })
-                        };
-                        item_view
-                            .child(
-                                view()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(icon(icon_svg, 14.0).text_color(move || {
-                                        rgb(if is_selected.get() {
-                                            rail_col
-                                        } else {
-                                            INK_SECONDARY
-                                        })
-                                    }))
-                                    .child(
-                                        text(move || store.lang.get().t(zh, en).to_owned())
-                                            .font_family(FONT_UI)
-                                            .text_size(px(TEXT_SM))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(move || {
-                                                rgb(if is_selected.get() {
-                                                    INK_HERO
-                                                } else {
-                                                    INK_SECONDARY
-                                                })
-                                            }),
-                                    ),
-                            )
-                            .child(when(
-                                move || {
-                                    tab == WorkspaceTab::Inbox
-                                        && store.inbox_summary.with(|s| {
-                                            s.as_ref().map(|x| x.unread_signals).unwrap_or(0)
-                                        }) > 0
-                                },
-                                move || {
-                                    view()
-                                        .px(px(6.0))
-                                        .py(px(1.0))
-                                        .rounded_full()
-                                        .bg(rgba(EMERALD_BG))
-                                        .border_1()
-                                        .border_color(rgba(EMERALD_BORDER))
-                                        .opacity(move || {
-                                            if store.cmd_held.get() {
-                                                0.0_f32
-                                            } else {
-                                                1.0_f32
-                                            }
-                                        })
-                                        .child(
-                                            text(move || {
-                                                let cnt = store.inbox_summary.with(|s| {
-                                                    s.as_ref()
-                                                        .map(|x| x.unread_signals)
-                                                        .unwrap_or(0)
-                                                });
-                                                format!("{cnt}")
-                                            })
-                                            .font_family(FONT_MONO_NUM)
-                                            .text_size(px(TEXT_2XS))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(EMERALD_FG)),
-                                        )
-                                },
-                            ))
-                            .child(cmd_kbd_right_overlay(store, shortcut))
-                    },
-                ))
-        })
+        // 3 Primary Entries + Quieter Secondary Tools (preserving all 5 tabs & ⌘1-⌘5 shortcuts)
+        .child(crate::views::discovery_panel::render_sidebar_nav_section(
+            store,
+        ))
         // Circle Summary Tree (CORE / WATCH / OUT / TOO HARD)
         .child(
             scroll()

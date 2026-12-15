@@ -17,36 +17,45 @@ use m3_core::today_review::{
 };
 use nsh_core::prelude::*;
 
-/// Stacks the P4 Today review panel above the P1 discovery panel in the empty Today view.
-pub fn today_with_discovery(store: AppStore) -> View {
+/// Mounts the P4 Today review panel at the shared top of the Today view above the Briefing /
+/// Events sub-view switch so every user sees pending review decisions first regardless of sub-tab.
+pub fn today_shared_top_shell(store: AppStore, subview: View) -> View {
     view()
+        .flex_1()
+        .min_h(px(0.0))
         .flex()
         .flex_col()
-        .gap(px(16.0))
-        .child(today_review_panel(store))
-        .child(crate::views::discovery_panel::discovery_panel(store))
+        .child(
+            view()
+                .flex_shrink_0()
+                .max_h(px(320.0))
+                .border_b_1()
+                .border_color(rgb(BORDER_HAIRLINE))
+                .flex()
+                .flex_col()
+                .child(
+                    scroll().min_h(px(0.0)).child(
+                        view()
+                            .px(px(18.0))
+                            .pt(px(12.0))
+                            .pb(px(8.0))
+                            .child(today_review_panel(store)),
+                    ),
+                ),
+        )
+        .child(subview)
 }
 
-/// Stacks the P4 Today review panel above P1 discovery and the empty-inbox filter state.
+/// Stacks P1 discovery above the empty-inbox filter state (P4 review is mounted at the shared
+/// Today top shell).
 pub fn today_with_discovery_and_empty_filter(store: AppStore, empty_filter_state: View) -> View {
     view()
         .p(px(16.0))
         .flex()
         .flex_col()
         .gap(px(12.0))
-        .child(today_review_panel(store))
         .child(crate::views::discovery_panel::discovery_panel(store))
         .child(empty_filter_state)
-}
-
-/// Returns the stream list container pre-populated with the P4 Today review panel header.
-pub fn today_list_header(store: AppStore) -> View {
-    view().flex().flex_col().child(
-        view()
-            .p(px(16.0))
-            .pb(px(8.0))
-            .child(today_review_panel(store)),
-    )
 }
 
 /// Renders the P4 "Today" daily review queue card inside Today (`inbox.rs`).

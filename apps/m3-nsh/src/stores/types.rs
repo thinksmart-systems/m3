@@ -46,6 +46,20 @@ impl PrimaryNavGroup {
         [Self::Today, Self::Company, Self::PortfolioReview]
     }
 
+    /// The 3 primary top-level sidebar entries (`Today`, `Company`, `Portfolio & Review`).
+    pub const fn primary_tabs() -> [WorkspaceTab; 3] {
+        [
+            WorkspaceTab::Inbox,
+            WorkspaceTab::Baskets,
+            WorkspaceTab::Journal,
+        ]
+    }
+
+    /// Secondary analytical tools grouped quietly below the 3 primary sidebar entries.
+    pub const fn secondary_tool_tabs() -> [WorkspaceTab; 2] {
+        [WorkspaceTab::Universe, WorkspaceTab::Industry]
+    }
+
     pub const fn from_tab(tab: WorkspaceTab) -> Option<Self> {
         match tab {
             WorkspaceTab::Inbox | WorkspaceTab::Universe => Some(Self::Today),
