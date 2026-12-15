@@ -90,6 +90,7 @@ pub struct AppStore {
     pub lang: Signal<UiLang>,
     pub paths: Signal<WorkspacePaths>,
     pub m2: crate::stores::M2Store,
+    pub backup: crate::stores::BackupStore,
     pub active_tab: Signal<WorkspaceTab>,
     pub company_open: Signal<bool>,
     pub company_view_tab: Signal<CompanyViewTab>,
@@ -536,6 +537,7 @@ impl AppStore {
             lang: signal(initial_lang),
             paths: signal_with(paths, SignalEquals::Never),
             m2: crate::stores::M2Store::new(),
+            backup: crate::stores::BackupStore::new(),
             active_tab: signal(WorkspaceTab::Inbox),
             company_open: signal(false),
             company_view_tab: signal(CompanyViewTab::FinancialsMemo),
@@ -1638,12 +1640,10 @@ impl AppStore {
                 self.reload_all();
                 let p = self.paths.get_untracked();
                 self.m2.reset_for_workspace(p, String::new());
+                self.backup.reset_for_workspace();
                 self.refresh_storage_report();
-                self.set_info_notice(format!(
-                    "{}: {}",
-                    l.t("已切换工作区至", "Switched workspace to"),
-                    canonical.display()
-                ));
+                let msg = l.t("已切换工作区至", "Switched workspace to");
+                self.set_info_notice(format!("{msg}: {}", canonical.display()));
             }
             Err(err) => {
                 self.set_error_notice(format!(
@@ -1671,17 +1671,15 @@ impl AppStore {
                 self.company_open.set(false);
                 self.onboarding_dismissed.set(false);
                 self.reload_all();
-                let p = self.paths.get_untracked();
-                self.m2.reset_for_workspace(p, String::new());
+                self.m2
+                    .reset_for_workspace(self.paths.get_untracked(), String::new());
+                self.backup.reset_for_workspace();
                 self.refresh_storage_report();
-                self.set_info_notice(format!(
-                    "{}: {}",
-                    l.t(
-                        "已恢复默认空白工作区",
-                        "Reset to default standalone workspace"
-                    ),
-                    canonical.display()
-                ));
+                let reset_msg = l.t(
+                    "已恢复默认空白工作区",
+                    "Reset to default standalone workspace",
+                );
+                self.set_info_notice(format!("{reset_msg}: {}", canonical.display()));
             }
             Err(err) => {
                 self.set_error_notice(format!(
