@@ -582,6 +582,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bundled_alan_path_resolves_resources_bin_alan() {
+        let exe = Path::new("/Applications/M3.app/Contents/MacOS/m3-desktop");
+        assert_eq!(
+            bundled_alan_path_for_executable(exe),
+            Some(PathBuf::from(
+                "/Applications/M3.app/Contents/Resources/bin/alan"
+            ))
+        );
+    }
+
+    #[test]
     fn runtime_config_matches_adr_0069_contract() {
         let cfg = AlanRuntimeConfig::for_app(M3_APP_ID)
             .with_state_dir("/tmp/m3-state")
