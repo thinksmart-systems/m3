@@ -92,6 +92,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--scope-limitation",
     "--input-file",
     "--as-of",
+    "--attempt",
+    "--rule",
     "--through",
 ];
 
@@ -616,6 +618,8 @@ EXAMPLES:
 USAGE:
   m3 study list
   m3 study show <STUDY_ID>
+  m3 study inspect <STUDY_ID> [--attempt <N>] [--bucket selected|mis_selected|missed|unknown]
+    [--rule baseline|variant]
   m3 study register --id <ID> --question <TEXT> --hypothesis <TEXT>
     --baseline-rule <JSON> --variant-rule <JSON> --good-roic <PCT>
     --failure-criteria <no_fewer_errors|no_fewer_misses|no_fewer_false_positives>
@@ -624,6 +628,10 @@ USAGE:
     [--complete-delisted --delisted-evidence <JSON>] [--scope-limitation <TEXT>]
   m3 study run <STUDY_ID> --input-file <JSON_PATH> --as-of <YYYY-MM-DD>
     [--open-holdout | --inspect-holdout] [--variant-rule <JSON>]
+
+Inspect defaults to the latest attempt (numbered from 1), all buckets and the
+variant rule. Both screens are explained. Exploratory holdout events stay sealed.
+Inspection never opens a holdout or adds companies to a personal list.
 
 Rules combine min_avg_5y_roic, min_incremental_roic, min_owner_earnings_per_share
 and max_net_debt_to_ebit. Input is a JSON array (see docs/agent-interface.md).

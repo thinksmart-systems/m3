@@ -1,3 +1,4 @@
+#![deny(clippy::float_arithmetic)]
 //! Local method studies. All persistence and evaluation live in m3-core.
 use anyhow::{Context, Result, bail, ensure};
 use m3_core::{WorkspacePaths, method_study::*, model::parse_decimal_token};
@@ -16,8 +17,8 @@ pub(crate) fn cmd_study(paths: &WorkspacePaths, args: &[String]) -> Result<Value
     let mut args = args.iter().map(String::as_str);
     let action = args
         .next()
-        .context("usage: m3 study list|show|register|run")?;
-    let id = if matches!(action, "show" | "run") {
+        .context("usage: m3 study list|show|register|run|inspect")?;
+    let id = if matches!(action, "show" | "run" | "inspect") {
         args.next().context("missing study ID")?
     } else {
         ""
@@ -40,6 +41,18 @@ pub(crate) fn cmd_study(paths: &WorkspacePaths, args: &[String]) -> Result<Value
     let data = match action {
         "list" if no_options => json!({"studies": list_studies(paths)?}),
         "show" if no_options => serde_json::to_value(load_study(paths, id)?)?,
+        "inspect" => {
+            let attempt = opts
+                .remove("--attempt")
+                .map(str::parse)
+                .transpose()
+                .context("--attempt requires a positive integer")?;
+            let rule = serde_json::from_value(json!(opts.remove("--rule").unwrap_or("variant")))?;
+            let bucket = serde_json::from_value(json!(opts.remove("--bucket")))?;
+            ensure!(opts.is_empty(), "unexpected flags: {:?}", opts.keys());
+            let study = load_study(paths, id)?;
+            serde_json::to_value(study.inspect_cases(attempt, rule, bucket)?)?
+        }
         "register" => {
             let reg = MethodStudyRegistration {
                 study_id: required("--id")?.into(),
@@ -95,6 +108,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inspect_options_consume_values_before_global_format_flags() {
+        for flag in ["--attempt", "--bucket", "--rule"] {
+            let args = ["study", "inspect", "abc", flag, "--json", "--pretty"].map(String::from);
+            assert_eq!(
+                crate::extract_global_format(&args),
+                (crate::OutputFormat::Pretty, args[..5].to_vec())
+            );
+        }
+    }
+
+    #[test]
     fn cli_register_replay_tune_and_show_all_attempts() -> Result<()> {
         let root = std::env::temp_dir().join(format!("m3-cli-study-{}", m3_core::store::now_ms()));
         let p = WorkspacePaths::from_root(root);
@@ -109,6 +133,11 @@ mod tests {
             --date-window 2024-01-01..2024-12-31 --holdout-window 2024-10-01..2024-12-31
             --failure-criteria no_fewer_errors --good-roic 10 --complete-universe --complete-delisted"#;
         let registered = cli(register)?;
+        assert!(cli("study inspect abc").is_err());
+        let owner = p.workbench_dir.join("understanding");
+        std::fs::create_dir(&owner)?;
+        std::fs::write(owner.join("X.json"), "owner judgment")?;
+        std::fs::write(p.watchlist_path(), "owner list")?;
         assert_eq!(
             registered["data"]["registration"]["scope_limitations"]
                 .as_array()
@@ -143,6 +172,18 @@ mod tests {
         assert_eq!(result["data"]["delisted_included"], json!([]));
         assert_eq!(result["data"]["holdout_inspected"], false);
         assert_eq!(result["data"]["discipline"], "exploratory");
+        let sealed = cli("study inspect abc --bucket unknown")?;
+        let case = &sealed["data"]["cases"][0];
+        assert_eq!(case["bucket"], "unknown");
+        assert_eq!(case["baseline"]["passed"], true);
+        assert_eq!(case["variant"]["passed"], false);
+        assert_eq!(case["variant"]["checks"][0]["threshold"], "10");
+        assert!(case["evidence_gaps"].to_string().contains("holdout_sealed"));
+        assert!(case["subsequent_operating_outcome"].is_null());
+        assert!(case["delisted_at_date"].is_null());
+        assert_eq!(sealed["data"]["eligible_for_personal_portfolio"], false);
+        assert_eq!(sealed["data"]["never_writes_investable_list"], true);
+        assert_eq!(cli("study show abc")?["data"]["holdout_inspected"], false);
         let opened = cli(&format!("{run} --open-holdout"))?;
         assert_eq!(opened["data"]["discipline"], "independent_holdout");
         assert_eq!(
@@ -153,6 +194,46 @@ mod tests {
         cli(&format!(
             r#"{run} --inspect-holdout --variant-rule {{"min_incremental_roic":0}}"#
         ))?;
+        let latest = cli("study inspect abc")?;
+        assert_eq!(latest["data"]["attempt"], 3);
+        assert_eq!(latest["data"]["rule"], "variant");
+        assert_eq!(latest["data"]["cases"][0]["variant"]["passed"], true);
+        assert_eq!(cli("study inspect abc --attempt 1")?, sealed);
+        for result in [&sealed, &latest] {
+            assert!(!result.to_string().contains("2024-11-05"));
+            assert!(!result.to_string().contains("2024-12-31"));
+        }
+        let opened = cli("study inspect abc --attempt 2 --rule baseline")?;
+        let case = &opened["data"]["cases"][0];
+        assert_eq!(case["bucket"], "unknown");
+        assert!(
+            case["evidence_gaps"]
+                .to_string()
+                .contains("missing_filing_provenance")
+        );
+        assert_eq!(case["subsequent_operating_outcome"]["roic"], "2");
+        assert_eq!(case["delisted_at_date"], "2024-12-31");
+        assert_eq!(
+            cli("study inspect abc --bucket mis_selected")?["data"]["cases"],
+            json!([])
+        );
+        for flag in [
+            "--attempt 0",
+            "--attempt 4",
+            "--attempt x",
+            "--rule both",
+            "--bucket bad",
+            "--open-holdout",
+        ] {
+            assert!(cli(&format!("study inspect abc {flag}")).is_err());
+        }
+        assert_eq!(std::fs::read_to_string(p.watchlist_path())?, "owner list");
+        assert_eq!(
+            std::fs::read_to_string(owner.join("X.json"))?,
+            "owner judgment"
+        );
+        assert_eq!(std::fs::read_dir(owner)?.count(), 1);
+        assert!(!p.workbench_dir.join("understandings").exists());
         assert!(cli(register).is_err());
         assert!(cli(&format!("{run} --reset")).is_err());
         let study = cli("study show abc")?;

@@ -1,6 +1,7 @@
 #![deny(clippy::float_arithmetic)]
 //! Point-in-time research only. Neither screen reads owner state or uses outcome labels.
 
+pub use crate::method_study_cases::*;
 use crate::{
     Cik, Ticker, WorkspacePaths, calculator, edgar, evidence_snapshot,
     model::{
@@ -38,7 +39,7 @@ pub struct DateWindow {
 }
 
 impl DateWindow {
-    fn contains(&self, day: &str) -> bool {
+    pub(crate) fn contains(&self, day: &str) -> bool {
         self.start_date.as_str() <= day && day <= self.end_date.as_str()
     }
 }
@@ -67,26 +68,6 @@ impl ScreenerRule {
             "empty screen"
         );
         Ok(())
-    }
-
-    fn matches(&self, row: &PointInTimeObservation) -> Option<bool> {
-        let mut pass = true;
-        for (min, actual) in [
-            (self.min_avg_5y_roic, row.avg_5y_roic),
-            (self.min_incremental_roic, row.incremental_roic),
-            (
-                self.min_owner_earnings_per_share,
-                row.owner_earnings_per_share,
-            ),
-        ] {
-            if let Some(min) = min {
-                pass &= actual? >= min;
-            }
-        }
-        if let Some(max) = self.max_net_debt_to_ebit {
-            pass &= row.net_debt_to_ebit? <= max;
-        }
-        Some(pass)
     }
 }
 
@@ -840,7 +821,7 @@ pub fn run_study(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use ExperimentOutcome::*;
 
@@ -851,9 +832,9 @@ mod tests {
        "avg_5y_roic":15.000000000000000001,"incremental_roic":2,"delisted_at_date":"2024-11-01",
        "subsequent_operating_outcome":{"observed_at_date":"2024-09-01","roic":16}}
     ]"#;
-    const MARCH: &str = "2024-03-31";
+    pub(crate) const MARCH: &str = "2024-03-31";
 
-    fn fixture(name: &str, complete: bool) -> Result<WorkspacePaths> {
+    pub(crate) fn fixture(name: &str, complete: bool) -> Result<WorkspacePaths> {
         let root = std::env::temp_dir().join(format!(
             "m3-study-{name}-{}-{}",
             std::process::id(),
@@ -925,7 +906,9 @@ mod tests {
     // protected snapshot store as a local SEC-backed report.
     fn snapshot(
         p: &WorkspacePaths,
+        ticker: &str,
         year: i32,
+        initial_ebit: i32,
         ebit: i32,
     ) -> Result<evidence_snapshot::EvidenceSnapshot> {
         use serde_json::json;
@@ -957,7 +940,7 @@ mod tests {
                 };
                 let val = match tag {
                     "StockholdersEquity" => value + y - 2019,
-                    "OperatingIncomeLoss" if y < 2024 => 30,
+                    "OperatingIncomeLoss" if y < 2024 => initial_ebit,
                     _ => value,
                 };
                 let mut item = json!({"end":format!("{y}-06-30"),"val":val,"form":"10-K","fp":"FY","filed":filed});
@@ -969,10 +952,10 @@ mod tests {
             tags[tag] = json!({"units":{(unit):rows}});
         }
         let raw = serde_json::to_vec(&json!({"cik":99,"facts":{"us-gaap":tags}}))?;
-        let facts = edgar::parse_companyfacts_bytes(&raw, "OUT", "99", "", 0)?;
+        let facts = edgar::parse_companyfacts_bytes(&raw, ticker, "99", "", 0)?;
         store::write_atomic(&p.sec_raw_path(&facts.cik), &raw)?;
         let company = CompanyEntry {
-            ticker: "OUT".into(),
+            ticker: ticker.into(),
             name: "Example".into(),
             cik: Some(facts.cik.clone()),
             source: DataSource::SecEdgar,
@@ -990,18 +973,29 @@ mod tests {
     }
 
     fn provenanced(p: &WorkspacePaths, later_ebit: i32) -> Result<serde_json::Value> {
-        let initial = snapshot(p, 2023, 30)?;
-        let later = snapshot(p, 2024, later_ebit)?;
-        Ok(serde_json::json!([{
-            "ticker":"OUT", "fiscal_period":"FY2023", "disclosed_at_date":"2024-02-01", "revision":1,
-            "evidence_snapshot_id":initial.snapshot_id, "delisted_at_date":"2024-11-01",
+        let mut row = sample(p, "OUT", 30, later_ebit)?;
+        row["delisted_at_date"] = "2024-11-01".into();
+        Ok(serde_json::json!([row]))
+    }
+
+    pub(crate) fn sample(
+        p: &WorkspacePaths,
+        ticker: &str,
+        initial_ebit: i32,
+        later_ebit: i32,
+    ) -> Result<serde_json::Value> {
+        let initial = snapshot(p, ticker, 2023, initial_ebit, initial_ebit)?;
+        let later = snapshot(p, ticker, 2024, initial_ebit, later_ebit)?;
+        Ok(serde_json::json!({
+            "ticker":ticker, "fiscal_period":"FY2023", "disclosed_at_date":"2024-02-01", "revision":1,
+            "evidence_snapshot_id":initial.snapshot_id,
             "avg_5y_roic": initial.report_summary.roic_5y_avg_pct.context("missing average")?,
             "incremental_roic":0, "net_debt_to_ebit":0,
             "owner_earnings_per_share":initial.report_summary.fy_valuation.and_then(|v| v.owner_earnings_per_share).context("missing OE")?,
             "subsequent_operating_outcome":{"observed_at_date":"2024-09-01",
                 "evidence_snapshot_id":later.snapshot_id,
                 "roic":later.report_summary.fiscal_periods.last().and_then(|r| r.roic_pct).context("missing ROIC")?}
-        }]))
+        }))
     }
 
     #[test]

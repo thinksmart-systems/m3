@@ -38,6 +38,7 @@ pub mod latent;
 pub mod m3_fs;
 pub mod market;
 pub mod method_study;
+pub mod method_study_cases;
 pub mod model;
 pub mod operating_monitor;
 pub mod proactive;
