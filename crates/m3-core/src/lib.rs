@@ -37,6 +37,7 @@ pub mod m3_fs;
 pub mod market;
 pub mod method_study;
 pub mod model;
+pub mod operating_monitor;
 pub mod proactive;
 pub mod research;
 pub mod starter;

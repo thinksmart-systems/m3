@@ -1,0 +1,230 @@
+#![deny(clippy::float_arithmetic)]
+//! Local operating-condition definitions and disclosure checks.
+use anyhow::{Context, Result, bail, ensure};
+use m3_core::{Ticker, WorkspacePaths, model::parse_decimal_token, operating_monitor::*, store};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+fn metric(raw: &str) -> Result<OperatingMetricKind> {
+    if let Some(name) = raw.strip_prefix("custom:") {
+        return Ok(OperatingMetricKind::CustomDisclosedMetric { name: name.into() });
+    }
+    serde_json::from_value(json!(raw.replace('-', "_"))).context("invalid --metric")
+}
+
+fn comparison(raw: &str) -> Result<ComparisonOp> {
+    use ComparisonOp::*;
+    match raw {
+        "lt" => Ok(LessThan),
+        "lte" | "le" => Ok(LessThanOrEqual),
+        "gt" => Ok(GreaterThan),
+        "gte" | "ge" => Ok(GreaterThanOrEqual),
+        _ => match raw.split_once(':') {
+            Some(("drops" | "drops_consecutive_periods", n)) => Ok(DropsConsecutivePeriods {
+                periods: n.parse().context("expected drops:<N>")?,
+            }),
+            _ => serde_json::from_value(json!(raw)).context("invalid --op"),
+        },
+    }
+}
+
+pub(crate) fn cmd_monitor(paths: &WorkspacePaths, args: &[String]) -> Result<Value> {
+    let mut args = args.iter().map(String::as_str);
+    let action = args
+        .next()
+        .context("usage: m3 monitor define|list|check <TICKER>")?;
+    let ticker = Ticker::parse(
+        args.next()
+            .filter(|s| !s.starts_with('-'))
+            .context("missing ticker")?,
+    )?
+    .into_inner();
+    let mut opts = BTreeMap::new();
+    while let Some(key) = args.next() {
+        let value = if key == "--no-pause-plan" {
+            ""
+        } else {
+            args.next()
+                .with_context(|| format!("missing value for {key}"))?
+        };
+        ensure!(opts.insert(key, value).is_none(), "duplicate {key}");
+    }
+    let no_options = opts.is_empty();
+    let mut required = |key: &str| opts.remove(key).with_context(|| format!("missing {key}"));
+    let data = match action {
+        "define" => {
+            let condition = OperatingCondition {
+                condition_id: required("--id")?.into(),
+                description: required("--description")?.into(),
+                metric: metric(required("--metric")?)?,
+                op: comparison(required("--op")?)?,
+                threshold: opts
+                    .remove("--threshold")
+                    .map(parse_decimal_token)
+                    .transpose()
+                    .map_err(anyhow::Error::msg)?,
+                linked_judgment_version: opts
+                    .remove("--linked-judgment-version")
+                    .map(str::parse)
+                    .transpose()
+                    .context("invalid --linked-judgment-version")?,
+                disclosed_required: true,
+                created_at_ms: 0,
+                ticker,
+            };
+            ensure!(opts.is_empty(), "unexpected flags: {:?}", opts.keys());
+            serde_json::to_value(define_operating_condition(paths, condition)?)?
+        }
+        "list" if no_options => {
+            json!({"ticker":ticker, "conditions":list_operating_conditions(paths, &ticker)?})
+        }
+        "check" => {
+            let path = required("--input-file")?;
+            let pause = opts.remove("--no-pause-plan").is_none();
+            ensure!(opts.is_empty(), "unexpected flags: {:?}", opts.keys());
+            let rows: Vec<MetricObservation> = store::read_json(path.as_ref())?;
+            serde_json::to_value(evaluate_operating_conditions_with_options(
+                paths,
+                &ticker,
+                &rows,
+                store::now_ms(),
+                pause,
+            )?)?
+        }
+        _ => bail!("invalid monitor command, see m3 help monitor"),
+    };
+    Ok(json!({"schema_version": 1, "ok": true, "data": data}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn workspace() -> Result<WorkspacePaths> {
+        let root = store::atomic_temp_path(&std::env::temp_dir().join("m3-cli-monitor"));
+        fs::create_dir(&root)?;
+        Ok(WorkspacePaths::from_root(root))
+    }
+
+    fn run(p: &WorkspacePaths, command: &str) -> Result<Value> {
+        let args: Vec<_> = command.split_whitespace().map(String::from).collect();
+        Ok(crate::run(p, &args)?["data"].take())
+    }
+
+    #[test]
+    fn cli_lists_disclosures_and_can_preview_a_challenge_before_pausing() -> Result<()> {
+        let p = workspace()?;
+        run(
+            &p,
+            "valuation save QHMS --expected-version 0 --scenario conservative:3:15 --willing-price 39",
+        )?;
+        let define = "monitor define qhms --id renewal --metric custom:member_renewal_rate --description Stable --op drops:2 --linked-judgment-version 7";
+        let condition = run(&p, define)?;
+        assert_eq!(condition["linked_judgment_version"], 7);
+        assert!(run(&p, define).is_err());
+        assert_eq!(
+            run(&p, "monitor list QHMS")?["conditions"],
+            json!([condition])
+        );
+        let file = p.repo_root.join("observations.json");
+        let check = format!("monitor check QHMS --input-file {}", file.display());
+        fs::write(&file, "[]")?;
+        assert_eq!(
+            run(&p, &check)?["results"][0]["verdict"]["status"],
+            "needs_manual_verification"
+        );
+        let rows = ["0.92", "0.91", "0.90"]
+            .iter()
+            .enumerate()
+            .map(|(i, value)| {
+                json!({
+                    "ticker":"QHMS", "metric":condition["metric"], "value":value,
+                    "fiscal_period":format!("FY{}", 2020 + i), "disclosed_at_date":"2023-03-01",
+                    "source_sha256":"ab".repeat(32), "source_ref":"Annual report"
+                })
+            })
+            .collect::<Vec<_>>();
+        store::write_json_atomic(&file, &rows)?;
+        let preview = run(&p, &format!("{check} --no-pause-plan"))?;
+        assert_eq!(
+            preview["results"][0]["verdict"]["status"],
+            "premise_challenged"
+        );
+        assert_eq!(
+            run(&p, "valuation show QHMS")?["current"]["waiting_plan"]["needs_review"],
+            false
+        );
+        assert_eq!(run(&p, &check)?["paused_plan_version"], 2);
+        assert_eq!(
+            run(&p, "valuation show QHMS")?["current"]["waiting_plan"]["needs_review"],
+            true
+        );
+        fs::remove_dir_all(p.repo_root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn exact_json_decimal_and_inclusive_thresholds_without_a_plan() -> Result<()> {
+        let p = workspace()?;
+        let define = "monitor define ABC --description stable --metric capex_to_ocf";
+        for invalid in [
+            "--op gt",
+            "--op drops:0",
+            "--op drops:2 --threshold 1",
+            "--op gte --threshold 1 --unknown x",
+        ] {
+            assert!(run(&p, &format!("{define} --id bad {invalid}")).is_err());
+        }
+        for op in ["lt", "lte", "gt", "gte"] {
+            run(
+                &p,
+                &format!("{define} --id {op} --op {op} --threshold 0.50000000000000000001"),
+            )?;
+        }
+        let file = p.repo_root.join("rows.json");
+        fs::write(
+            &file,
+            r#"[{"ticker":"ABC","metric":"capex_to_ocf","fiscal_period":"FY2023",
+            "disclosed_at_date":"2024-02-29","source_ref":"report","value":0.50000000000000000001,
+            "source_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]"#,
+        )?;
+        let report = run(
+            &p,
+            &format!("monitor check ABC --input-file {}", file.display()),
+        )?;
+        let results = report["results"].as_array().context("missing results")?;
+        let statuses: Vec<_> = results.iter().map(|r| &r["verdict"]["status"]).collect();
+        let challenged = "premise_challenged";
+        assert_eq!(statuses, ["intact", challenged, "intact", challenged]);
+        let verdict = &results[0]["verdict"];
+        assert_eq!(verdict["observed_value"], "0.50000000000000000001");
+        assert!(report["paused_plan_version"].is_null());
+        fs::remove_dir_all(p.repo_root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn monitor_help_and_literal_global_flag_values() {
+        assert!(crate::help::render_root_help().contains("monitor"));
+        assert!(
+            crate::help::render_command_help("monitor")
+                .is_some_and(|s| s.contains("--no-pause-plan"))
+        );
+        for flag in [
+            "--id",
+            "--description",
+            "--metric",
+            "--op",
+            "--threshold",
+            "--linked-judgment-version",
+            "--input-file",
+        ] {
+            let args = ["monitor", "define", "ABC", flag, "--json"].map(String::from);
+            assert_eq!(
+                crate::extract_global_format(&args),
+                (crate::OutputFormat::Auto, args.to_vec())
+            );
+        }
+    }
+}
