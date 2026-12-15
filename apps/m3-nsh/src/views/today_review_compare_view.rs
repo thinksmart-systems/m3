@@ -483,42 +483,51 @@ fn render_guarded_actions(
     let cmp_m = comparison.clone();
     let cmp_r = comparison.clone();
     let cmp_x = comparison.clone();
-    let cmp_w = comparison.clone();
-    let wait_reason = l
-        .t(
-            "核对依据后等待下一份财报或补充披露",
-            "Wait for next filing after comparing evidence",
-        )
-        .to_owned();
+    let key_w = comparison.item_key.clone();
+    let is_data_gap =
+        crate::views::today_review_panel::shows_recheck_action(comparison.new_facts.category);
+    let allow_reject =
+        crate::views::today_review_panel::allows_investment_reject(comparison.new_facts.category);
 
-    view()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .child(
-            text(l.t("核对后决定：", "Decide after compare:"))
-                .font_family(FONT_UI)
-                .text_size(px(TEXT_XS))
-                .text_color(rgb(INK_MUTED)),
-        )
-        .child(action_button(l.t("维持", "Maintain"), false, move || {
+    let mut bar = view().flex().flex_row().items_center().gap(px(6.0)).child(
+        text(l.t("核对后决定：", "Decide after compare:"))
+            .font_family(FONT_UI)
+            .text_size(px(TEXT_XS))
+            .text_color(rgb(INK_MUTED)),
+    );
+
+    if is_data_gap {
+        bar = bar.child(action_button(l.t("补查", "Recheck"), false, move || {
             let paths = store.paths.get_untracked();
-            let _ = store.m2.resolve_from_today_comparison(
+            store.m2.close_today_comparison();
+            store.m2.refresh_today_review_guarded(
                 paths,
-                cmp_m.clone(),
-                ReviewResolution::Maintain,
-                String::new(),
-                store.universe_syncing,
-                store.inbox_catching_up,
+                store.universe_syncing.get_untracked(),
+                store.inbox_catching_up.get_untracked(),
             );
-        }))
-        .child(action_button(l.t("修订", "Revise"), false, move || {
-            if let Ok(ticker) = store.m2.start_revision_from_today_comparison(&cmp_r) {
-                store.open_company(&ticker, CompanyViewTab::FinancialsMemo);
-            }
-        }))
-        .child(action_button(l.t("否决", "Reject"), false, move || {
+        }));
+    } else {
+        bar = bar
+            .child(action_button(l.t("维持", "Maintain"), false, move || {
+                let paths = store.paths.get_untracked();
+                let _ = store.m2.resolve_from_today_comparison(
+                    paths,
+                    cmp_m.clone(),
+                    ReviewResolution::Maintain,
+                    String::new(),
+                    store.universe_syncing,
+                    store.inbox_catching_up,
+                );
+            }))
+            .child(action_button(l.t("修订", "Revise"), false, move || {
+                if let Ok(ticker) = store.m2.start_revision_from_today_comparison(&cmp_r) {
+                    store.open_company(&ticker, CompanyViewTab::FinancialsMemo);
+                }
+            }));
+    }
+
+    if allow_reject {
+        bar = bar.child(action_button(l.t("否决", "Reject"), false, move || {
             let paths = store.paths.get_untracked();
             let _ = store.m2.resolve_from_today_comparison(
                 paths,
@@ -528,22 +537,18 @@ fn render_guarded_actions(
                 store.universe_syncing,
                 store.inbox_catching_up,
             );
-        }))
-        .child(action_button(
-            l.t("等下次披露", "Wait Next Filing"),
-            false,
-            move || {
-                let paths = store.paths.get_untracked();
-                let _ = store.m2.resolve_from_today_comparison(
-                    paths,
-                    cmp_w.clone(),
-                    ReviewResolution::WaitNextFiling {
-                        reason: wait_reason.clone(),
-                    },
-                    wait_reason.clone(),
-                    store.universe_syncing,
-                    store.inbox_catching_up,
-                );
-            },
-        ))
+        }));
+    }
+
+    bar.child(action_button(
+        l.t("等待条件…", "Wait…"),
+        false,
+        move || {
+            let default_date = m3_core::today_review::coverage_date_for_ms(
+                m3_core::store::now_ms().saturating_add(30 * 86_400_000),
+            );
+            store.m2.close_today_comparison();
+            store.m2.open_today_wait_picker(key_w.clone(), default_date);
+        },
+    ))
 }

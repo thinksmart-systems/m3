@@ -93,6 +93,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--input-file",
     "--as-of",
     "--through",
+    "--wait-filing",
+    "--wait-until",
 ];
 
 /// Returns true when the CLI flag at `flag_idx` consumes the immediately following token as a value.
@@ -744,13 +746,15 @@ USAGE:
 
 USAGE:
   m3 today [status]
-  m3 today resolve <ITEM_KEY> --action maintain|revise|reject|wait [--ticker <TICKER>] [--note <TEXT>]
+  m3 today resolve <ITEM_KEY> --action maintain|revise|reject|wait [--ticker <TICKER>] [--note <TEXT>] [--wait-filing <FORM> | --wait-until <YYYY-MM-DD>]
   m3 today record-coverage <TICKER> --source sec_filing_events|daily_price --through <YYYY-MM-DD> [--status complete|failed] [--reason <TEXT>]
 
 OPTIONS (resolve):
-  --action <ACTION>     Owner decision: maintain, revise, reject, or wait
-  --ticker <TICKER>     Explicit ticker (optional if inferable from <ITEM_KEY>)
-  --note <TEXT>         Resolution note (required when --action wait)
+  --action <ACTION>       Owner decision: maintain, revise, reject, or wait
+  --ticker <TICKER>       Explicit ticker (optional if inferable from <ITEM_KEY>)
+  --note <TEXT>           Resolution note (required when --action wait or revise)
+  --wait-filing <FORM>    Explicit filing trigger for --action wait (10-Q, 10-K, 8-K, 20-F, 6-K, DEF 14A, AnyFiling)
+  --wait-until <DATE>     Explicit UTC date trigger YYYY-MM-DD for --action wait
 
 OPTIONS (record-coverage):
   --source <SOURCE>     Coverage source: sec_filing_events or daily_price
