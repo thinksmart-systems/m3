@@ -243,13 +243,11 @@ impl DiscoveryStore {
         let epoch = self.workspace_epoch.get_untracked();
         let expected_ticker = ticker.clone();
         let expected_draft = question;
-        let mutation_gen = if demo_mode {
-            None
-        } else {
-            let g = self.notes_gen.get_untracked().wrapping_add(1);
-            self.notes_gen.set(g);
-            Some(g)
-        };
+        let paths_for_reload = paths.clone();
+        if !demo_mode {
+            self.notes_gen
+                .set(self.notes_gen.get_untracked().wrapping_add(1));
+        }
         self.question_saving.set(true);
         self.action_error.set(None);
         self.action_notice.set(None);
@@ -261,7 +259,7 @@ impl DiscoveryStore {
 
         run_blocking_result(
             move || {
-                let saved = discovery_excerpts::save_discovery_open_question(
+                discovery_excerpts::save_discovery_open_question(
                     &paths,
                     &ticker,
                     &trimmed,
@@ -269,18 +267,7 @@ impl DiscoveryStore {
                     filing_period,
                     mode,
                 )
-                .map_err(|e| format!("{e:#}"))?;
-                let persisted = if mode == DiscoveryMode::Workspace {
-                    Some(
-                        discovery_excerpts::load_discovery_notes(&paths, mode)
-                            .map_err(|e| format!("{e:#}"))?,
-                    )
-                } else {
-                    None
-                };
-                Ok::<(DiscoveryOpenQuestion, Option<DiscoveryNotesStore>), String>((
-                    saved, persisted,
-                ))
+                .map_err(|e| format!("{e:#}"))
             },
             move |res| {
                 if self.workspace_epoch.get_untracked() != epoch {
@@ -288,7 +275,7 @@ impl DiscoveryStore {
                 }
                 self.question_saving.set(false);
                 match res {
-                    Ok((saved, persisted)) => {
+                    Ok(saved) => {
                         if self.selected_ticker.get_untracked().as_deref()
                             == Some(expected_ticker.as_str())
                             && self.selected_demo_mode.get_untracked() == demo_mode
@@ -296,21 +283,22 @@ impl DiscoveryStore {
                         {
                             self.question_draft.set(String::new());
                         }
-                        if demo_mode {
-                            let mut updated = self.demo_notes.get_untracked();
-                            let list = updated
-                                .open_questions
-                                .entry(saved.ticker.clone())
-                                .or_default();
-                            if !list.iter().any(|q| q.question == saved.question) {
-                                list.push(saved.clone());
-                            }
-                            self.demo_notes.set(updated);
-                        } else if mutation_gen == Some(self.notes_gen.get_untracked())
-                            && let Some(fresh) = persisted
-                        {
-                            self.workspace_notes.set(fresh);
-                            self.workspace_notes_loaded.set(true);
+                        let target_signal = if demo_mode {
+                            self.demo_notes
+                        } else {
+                            self.workspace_notes
+                        };
+                        let mut updated = target_signal.get_untracked();
+                        let list = updated
+                            .open_questions
+                            .entry(saved.ticker.clone())
+                            .or_default();
+                        if !list.iter().any(|q| q.question == saved.question) {
+                            list.push(saved.clone());
+                        }
+                        target_signal.set(updated);
+                        if !demo_mode {
+                            self.load_workspace_notes(paths_for_reload);
                         }
                         self.action_notice
                             .set(Some(format!("Saved open question for {}", saved.ticker)));
@@ -335,13 +323,11 @@ impl DiscoveryStore {
         let epoch = self.workspace_epoch.get_untracked();
         let expected_ticker = ticker.clone();
         let expected_reason = reason.clone();
-        let mutation_gen = if demo_mode {
-            None
-        } else {
-            let g = self.notes_gen.get_untracked().wrapping_add(1);
-            self.notes_gen.set(g);
-            Some(g)
-        };
+        let paths_for_reload = paths.clone();
+        if !demo_mode {
+            self.notes_gen
+                .set(self.notes_gen.get_untracked().wrapping_add(1));
+        }
         self.defer_saving.set(true);
         self.action_error.set(None);
         self.action_notice.set(None);
@@ -353,18 +339,8 @@ impl DiscoveryStore {
 
         run_blocking_result(
             move || {
-                let rec =
-                    discovery_excerpts::defer_discovery_candidate(&paths, &ticker, &reason, mode)
-                        .map_err(|e| format!("{e:#}"))?;
-                let persisted = if mode == DiscoveryMode::Workspace {
-                    Some(
-                        discovery_excerpts::load_discovery_notes(&paths, mode)
-                            .map_err(|e| format!("{e:#}"))?,
-                    )
-                } else {
-                    None
-                };
-                Ok::<(DeferralRecord, Option<DiscoveryNotesStore>), String>((rec, persisted))
+                discovery_excerpts::defer_discovery_candidate(&paths, &ticker, &reason, mode)
+                    .map_err(|e| format!("{e:#}"))
             },
             move |res| {
                 if self.workspace_epoch.get_untracked() != epoch {
@@ -372,7 +348,7 @@ impl DiscoveryStore {
                 }
                 self.defer_saving.set(false);
                 match res {
-                    Ok((rec, persisted)) => {
+                    Ok(rec) => {
                         if self.defer_target_ticker.get_untracked().as_deref()
                             == Some(expected_ticker.as_str())
                             && self.defer_reason_draft.get_untracked() == expected_reason
@@ -380,15 +356,16 @@ impl DiscoveryStore {
                             self.defer_target_ticker.set(None);
                             self.defer_reason_draft.set(String::new());
                         }
-                        if demo_mode {
-                            let mut updated = self.demo_notes.get_untracked();
-                            updated.deferrals.insert(rec.ticker.clone(), rec.clone());
-                            self.demo_notes.set(updated);
-                        } else if mutation_gen == Some(self.notes_gen.get_untracked())
-                            && let Some(fresh) = persisted
-                        {
-                            self.workspace_notes.set(fresh);
-                            self.workspace_notes_loaded.set(true);
+                        let target_signal = if demo_mode {
+                            self.demo_notes
+                        } else {
+                            self.workspace_notes
+                        };
+                        let mut updated = target_signal.get_untracked();
+                        updated.deferrals.insert(rec.ticker.clone(), rec.clone());
+                        target_signal.set(updated);
+                        if !demo_mode {
+                            self.load_workspace_notes(paths_for_reload);
                         }
                         self.action_notice
                             .set(Some(format!("Deferred {} (not rejected)", rec.ticker)));
@@ -404,13 +381,11 @@ impl DiscoveryStore {
     /// Clears a deferral so the candidate returns to normal discovery view.
     pub fn clear_deferral(self, paths: WorkspacePaths, ticker: String, demo_mode: bool) {
         let epoch = self.workspace_epoch.get_untracked();
-        let mutation_gen = if demo_mode {
-            None
-        } else {
-            let g = self.notes_gen.get_untracked().wrapping_add(1);
-            self.notes_gen.set(g);
-            Some(g)
-        };
+        let paths_for_reload = paths.clone();
+        if !demo_mode {
+            self.notes_gen
+                .set(self.notes_gen.get_untracked().wrapping_add(1));
+        }
         let mode = if demo_mode {
             DiscoveryMode::Demo
         } else {
@@ -420,33 +395,25 @@ impl DiscoveryStore {
 
         run_blocking_result(
             move || {
-                let _ = discovery_excerpts::clear_discovery_deferral(&paths, &ticker, mode)
-                    .map_err(|e| format!("{e:#}"))?;
-                let persisted = if mode == DiscoveryMode::Workspace {
-                    Some(
-                        discovery_excerpts::load_discovery_notes(&paths, mode)
-                            .map_err(|e| format!("{e:#}"))?,
-                    )
-                } else {
-                    None
-                };
-                Ok::<Option<DiscoveryNotesStore>, String>(persisted)
+                discovery_excerpts::clear_discovery_deferral(&paths, &ticker, mode)
+                    .map_err(|e| format!("{e:#}"))
             },
             move |res| {
                 if self.workspace_epoch.get_untracked() != epoch {
                     return;
                 }
                 match res {
-                    Ok(persisted) => {
-                        if demo_mode {
-                            let mut updated = self.demo_notes.get_untracked();
-                            updated.deferrals.remove(&ticker_for_cb);
-                            self.demo_notes.set(updated);
-                        } else if mutation_gen == Some(self.notes_gen.get_untracked())
-                            && let Some(fresh) = persisted
-                        {
-                            self.workspace_notes.set(fresh);
-                            self.workspace_notes_loaded.set(true);
+                    Ok(_) => {
+                        let target_signal = if demo_mode {
+                            self.demo_notes
+                        } else {
+                            self.workspace_notes
+                        };
+                        let mut updated = target_signal.get_untracked();
+                        updated.deferrals.remove(&ticker_for_cb);
+                        target_signal.set(updated);
+                        if !demo_mode {
+                            self.load_workspace_notes(paths_for_reload);
                         }
                     }
                     Err(err) => {
