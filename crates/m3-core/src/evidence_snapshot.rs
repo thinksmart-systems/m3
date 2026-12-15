@@ -72,6 +72,8 @@ pub struct EvidenceReportSummary {
     pub fiscal_periods: Vec<EvidenceFiscalPeriod>,
     #[serde(default)]
     pub provenance_summary: Vec<FieldProvenance>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub share_basis_mismatched: bool,
 }
 
 /// Reference to a protected raw SEC provenance file under `data/munger/lake/raw/sec/preserved/`.
@@ -373,6 +375,23 @@ pub(crate) fn summarize_report(report: &MungerReport) -> EvidenceReportSummary {
             diluted_shares: Some(row.diluted_shares),
         })
         .collect();
+    let share_basis_mismatched =
+        crate::calculator::is_share_basis_mismatched(&report.ticker, false)
+            || report
+                .warnings
+                .iter()
+                .any(|w| w.code == "SHARE_BASIS_MISMATCH")
+            || !crate::calculator::guards_from_provenance(
+                &report.ticker,
+                &report.provenance_summary,
+                report
+                    .annual_rows
+                    .last()
+                    .map(|r| r.diluted_shares)
+                    .unwrap_or(Decimal::ZERO),
+                None,
+            )
+            .share_basis_valid;
     EvidenceReportSummary {
         currency: report.currency.clone(),
         latest_filing_end: report.latest_filing_end.clone(),
@@ -390,6 +409,7 @@ pub(crate) fn summarize_report(report: &MungerReport) -> EvidenceReportSummary {
         ttm_valuation: report.ttm_valuation.clone(),
         fiscal_periods,
         provenance_summary: report.provenance_summary.clone(),
+        share_basis_mismatched,
     }
 }
 

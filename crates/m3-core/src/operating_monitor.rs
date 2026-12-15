@@ -223,7 +223,7 @@ pub struct OperatingMonitorReport {
     pub challenged_history: Vec<ChallengedVerdictRecord>,
 }
 
-fn guarded(path: &Path, directory: bool) -> Result<bool> {
+pub(crate) fn guarded(path: &Path, directory: bool) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             ensure!(
@@ -242,7 +242,7 @@ fn guarded(path: &Path, directory: bool) -> Result<bool> {
     }
 }
 
-fn directory(paths: &WorkspacePaths) -> Result<PathBuf> {
+pub(crate) fn directory(paths: &WorkspacePaths) -> Result<PathBuf> {
     guarded(&paths.workbench_dir, true)?;
     let dir = paths.workbench_dir.join("operating_conditions");
     guarded(&dir, true)?;
@@ -466,13 +466,13 @@ pub fn define_operating_condition(
 
 // A fiscal index keeps quarter boundaries consecutive without conflating annual and quarterly data.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Period {
+pub(crate) enum Period {
     Annual(u32),
     Quarterly(u32),
 }
 
 impl Period {
-    fn parse(raw: &str) -> Result<Self> {
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
         let label = raw.strip_prefix("FY").unwrap_or(raw);
         let (year, quarter) = match label.split_once('Q') {
             Some((year, q)) => (year.strip_suffix('-').unwrap_or(year), Some(q)),
