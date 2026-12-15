@@ -426,6 +426,8 @@ fn m2_today_review_loads_honest_coverage_and_persists_owner_resolution() {
         let key = open_q.item_key.clone();
         *key_out.borrow_mut() = Some(key.clone());
 
+        let idle_a = nsh_core::prelude::signal(false);
+        let idle_b = nsh_core::prelude::signal(false);
         m2.resolve_today_item(
             p2,
             key,
@@ -434,8 +436,8 @@ fn m2_today_review_loads_honest_coverage_and_persists_owner_resolution() {
                 reason: "Wait for Q2 10-Q renewal disclosure".to_owned(),
             },
             "Checked Q1 summary".to_owned(),
-            false,
-            false,
+            idle_a,
+            idle_b,
         );
     });
 
@@ -476,14 +478,16 @@ fn m2_today_review_loads_honest_coverage_and_persists_owner_resolution() {
     let p_ov2 = paths.clone();
     run_in_core(&mut core, 24, move || {
         let m2 = m2_overlap.borrow().unwrap();
+        let idle_a = nsh_core::prelude::signal(false);
+        let idle_b = nsh_core::prelude::signal(false);
         m2.resolve_today_item(
             p_ov1,
             "operating_change:QHMS:10-K-A:rev1:jv0:pv0".to_owned(),
             "QHMS".to_owned(),
             ReviewResolution::Maintain,
             "overlap-1".to_owned(),
-            false,
-            false,
+            idle_a,
+            idle_b,
         );
         m2.resolve_today_item(
             p_ov2,
@@ -491,8 +495,8 @@ fn m2_today_review_loads_honest_coverage_and_persists_owner_resolution() {
             "QHMS".to_owned(),
             ReviewResolution::Revise,
             "overlap-2".to_owned(),
-            false,
-            false,
+            idle_a,
+            idle_b,
         );
     });
     let p_poll = paths.clone();

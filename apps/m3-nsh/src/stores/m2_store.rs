@@ -363,7 +363,8 @@ impl M2Store {
     /// Today review item off-thread and refreshes the queue on success.
     ///
     /// Guarded by `workspace_epoch` (not `today_review_gen`) so overlapping resolutions or
-    /// refreshes within the same workspace never drop a write completion or error.
+    /// refreshes within the same workspace never drop a write completion or error. Reads live
+    /// `universe_syncing` / `inbox_catching_up` signals inside the completion callback.
     #[allow(clippy::too_many_arguments)]
     pub fn resolve_today_item(
         self,
@@ -372,8 +373,8 @@ impl M2Store {
         ticker: String,
         resolution: ReviewResolution,
         note: String,
-        universe_syncing: bool,
-        inbox_catching_up: bool,
+        universe_syncing: Signal<bool>,
+        inbox_catching_up: Signal<bool>,
     ) {
         let expected_epoch = self.workspace_epoch.get_untracked();
         let refresh_paths = paths.clone();
@@ -393,8 +394,8 @@ impl M2Store {
                         self.today_review_error.set(None);
                         self.refresh_today_review_guarded(
                             refresh_paths,
-                            universe_syncing,
-                            inbox_catching_up,
+                            universe_syncing.get_untracked(),
+                            inbox_catching_up.get_untracked(),
                         );
                     }
                     Err(err) => {

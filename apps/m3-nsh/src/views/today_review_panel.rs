@@ -457,15 +457,13 @@ fn dispatch_resolution(
     note: &str,
 ) {
     let paths = store.paths.get_untracked();
-    let u_sync = store.universe_syncing.get_untracked();
-    let l1_sync = store.inbox_catching_up.get_untracked();
     store.m2.resolve_today_item(
         paths,
         item_key.to_owned(),
         ticker.to_owned(),
         resolution,
         note.to_owned(),
-        u_sync,
-        l1_sync,
+        store.universe_syncing,
+        store.inbox_catching_up,
     );
 }
