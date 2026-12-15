@@ -774,15 +774,28 @@ pub fn run_study(
     );
     let variant_rule = variant.unwrap_or_else(|| reg.variant_rule.clone());
     variant_rule.validate()?;
-    let observations = holdout::visible_rows(input, as_of, &reg.holdout_window, open_holdout)?;
+    ensure!(
+        open_holdout || !reg.holdout_window.contains(as_of),
+        "sealed as-of date requires --open-holdout"
+    );
+    let rows: Vec<PointInTimeObservation<&serde_json::value::RawValue>> =
+        serde_json::from_slice(input)?;
+    let selected = select(&rows, as_of)?;
+    let recorded_at_ms = store::now_ms();
     let discipline = if open_holdout && !study.holdout_inspected {
+        // The selected outcomes are still opaque. Fail closed if either write fails.
+        ledger.reserve(reg, &selected, recorded_at_ms)?;
+        study.holdout_inspected = true;
+        study.holdout_inspected_at_ms = Some(recorded_at_ms);
+        store::write_json_atomic(&path, &study)?;
         RunDiscipline::IndependentHoldout
     } else {
         RunDiscipline::Exploratory
     };
+    let observations = holdout::visible_rows(selected, &reg.holdout_window, open_holdout)?;
     let mut run = MethodStudyRun {
         discipline,
-        recorded_at_ms: store::now_ms(),
+        recorded_at_ms,
         code_version: update::current_long_version().into(),
         input_sha256: if open_holdout {
             format!("{:x}", Sha256::digest(input))
@@ -796,16 +809,11 @@ pub fn run_study(
         // Recheck legacy registrations without rewriting their original declarations.
         scope_limitations: reg.coverage_limits(),
         inspected_holdout_this_run: open_holdout,
-        holdout_inspected: study.holdout_inspected || open_holdout,
+        holdout_inspected: study.holdout_inspected,
         ..Default::default()
     };
     if open_holdout {
-        // Reserve access before verification can disclose information, even on error.
         ledger.record(reg, &run)?;
-        study
-            .holdout_inspected_at_ms
-            .get_or_insert(run.recorded_at_ms);
-        study.holdout_inspected = true;
     }
     for row in &run.observations {
         verify_observation(
@@ -1205,6 +1213,44 @@ mod tests {
         );
         assert!(register("_HOLDOUT_LEDGER").is_err());
         assert_eq!(list_studies(&p)?, ["early", "late", "test"]);
+        fs::remove_dir_all(p.repo_root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_holdout_decode_consumes_first_look_before_corrected_retry() -> Result<()> {
+        let p = fixture("failed-decode", true)?;
+        let hidden = "0.12345678901234567890123456789";
+        let mut input = serde_json::json!([{
+            "ticker":"OUT","fiscal_period":"FY23","disclosed_at_date":"2024-02-01","revision":1,
+            "subsequent_operating_outcome":{"observed_at_date":"2025-01-01","roic":hidden}
+        }]);
+        let open = |rows: &serde_json::Value| {
+            run_study(&p, "test", &serde_json::to_vec(rows)?, MARCH, true, None)
+        };
+        let error = open(&input).err().context("expected precision error")?;
+        // Read both files directly so load_study cannot mask a missing study write.
+        let stored: MethodStudy = store::read_json(&study_path(&p, "test")?)?;
+        assert!(stored.holdout_inspected && stored.runs.is_empty());
+        let first = stored
+            .holdout_inspected_at_ms
+            .context("missing first access")?;
+        let ledger: serde_json::Value =
+            store::read_json(&directory(&p)?.join("_holdout_ledger.json"))?;
+        assert!(
+            ledger
+                .as_object()
+                .context("ledger")?
+                .values()
+                .any(|entry| entry["first_access_ms"] == first)
+        );
+        assert!(!format!("{error:#}").contains(hidden));
+        let mut reg = stored.registration;
+        reg.study_id = "renamed".into();
+        assert!(register_study(&p, reg, true, true)?.holdout_inspected);
+        input[0]["subsequent_operating_outcome"]["roic"] = "0.12".into();
+        assert_eq!(open(&input)?.discipline, RunDiscipline::Exploratory);
+        assert_eq!(load_study(&p, "test")?.holdout_inspected_at_ms, Some(first));
         fs::remove_dir_all(p.repo_root)?;
         Ok(())
     }

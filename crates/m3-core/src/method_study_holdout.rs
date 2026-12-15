@@ -4,8 +4,7 @@ use super::*;
 use serde_json::value::RawValue;
 
 pub(super) fn visible_rows(
-    input: &[u8],
-    as_of: &str,
+    selected: Vec<&PointInTimeObservation<&RawValue>>,
     window: &DateWindow,
     open: bool,
 ) -> Result<Vec<PointInTimeObservation>> {
@@ -14,24 +13,31 @@ pub(super) fn visible_rows(
         observed_at_date: String,
     }
 
-    ensure!(
-        open || !window.contains(as_of),
-        "sealed as-of date requires --open-holdout"
-    );
-    let rows: Vec<PointInTimeObservation<&RawValue>> = serde_json::from_slice(input)?;
     let visible = |day: &str| -> Result<bool> {
         date(day)?;
         Ok(open || !window.contains(day))
     };
     let mut result = Vec::new();
-    for row in select(&rows, as_of)? {
+    for row in selected {
         let outcome = match row.subsequent_operating_outcome {
-            Some(raw)
-                if visible(&serde_json::from_str::<OutcomeDate>(raw.get())?.observed_at_date)? =>
-            {
-                Some(serde_json::from_str(raw.get())?)
+            Some(raw) => {
+                let day = serde_json::from_str::<OutcomeDate>(raw.get())?.observed_at_date;
+                if !visible(&day)? {
+                    None
+                } else if window.contains(&day) {
+                    // Decimal parse errors can include the entire input token.
+                    Some(serde_json::from_str(raw.get()).map_err(|_| {
+                        anyhow::anyhow!(
+                            "invalid holdout outcome for {}/{}; check ROIC precision and fields",
+                            row.ticker,
+                            row.fiscal_period
+                        )
+                    })?)
+                } else {
+                    Some(serde_json::from_str(raw.get())?)
+                }
             }
-            _ => None,
+            None => None,
         };
         let delisted = match &row.delisted_at_date {
             Some(day) if visible(day)? => Some(day.clone()),
@@ -75,7 +81,7 @@ fn scope(reg: &MethodStudyRegistration) -> Result<String> {
     ))
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Access {
     scope_sha256: String,
     observations_sha256: String,
@@ -133,6 +139,24 @@ impl Ledger {
             .filter(|v| v.scope_sha256 == key)
             .map(|v| v.first_access_ms)
             .min())
+    }
+
+    // Persist a provisional fingerprint while outcomes are opaque. A successful
+    // decode replaces it with the canonical event fingerprint via record().
+    pub(super) fn reserve(
+        &self,
+        reg: &MethodStudyRegistration,
+        selected: &[&PointInTimeObservation<&RawValue>],
+        first_access_ms: u64,
+    ) -> Result<()> {
+        let access = Access {
+            scope_sha256: scope(reg)?,
+            observations_sha256: digest(&selected)?,
+            first_access_ms,
+        };
+        let mut reserved = self.entries.clone();
+        reserved.insert(access.key()?, access);
+        store::write_json_atomic(&self.path, &reserved)
     }
 
     fn insert(&mut self, reg: &MethodStudyRegistration, run: &MethodStudyRun) -> Result<()> {
