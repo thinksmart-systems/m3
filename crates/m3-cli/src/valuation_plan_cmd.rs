@@ -4,7 +4,9 @@ use anyhow::{Context, Result, bail};
 use m3_core::{
     model::parse_decimal_token,
     store::{self, WorkspacePaths},
-    valuation_plan::{self, OwnerWaitingPlan, SaveValuationPlanRequest, ValuationScenarioInput},
+    valuation_plan::{
+        self, OwnerWaitingPlan, PlanQuote, SaveValuationPlanRequest, ValuationScenarioInput,
+    },
 };
 use rust_decimal::Decimal;
 use serde_json::json;
@@ -55,24 +57,21 @@ fn cmd_valuation_show(paths: &WorkspacePaths, args: &[String]) -> Result<serde_j
                 "current_version": 0,
                 "current": null,
                 "trigger": null,
+                "investment_eligible": false,
             }
         }));
     };
 
-    let current = history.versions.last();
-    let recomputed = current
-        .map(valuation_plan::recompute_version_scenarios)
-        .transpose()?;
-    let trigger = match (current, price) {
-        (Some(ver), Some(p)) => Some(valuation_plan::evaluate_plan_trigger_checked(
-            paths,
-            &history.ticker,
-            ver,
-            p,
-            store::now_ms(),
-        )?),
-        _ => None,
-    };
+    let current = history.versions.last().context("empty valuation history")?;
+    let recomputed = valuation_plan::recompute_version_scenarios(current)?;
+    let record = m3_core::understanding::load_understanding(paths, &history.ticker)?;
+    let quote = price.map_or_else(
+        || PlanQuote::load(paths, &history.ticker),
+        PlanQuote::Current,
+    );
+    let status =
+        valuation_plan::evaluate_plan_status(current, record.as_ref(), &quote, store::now_ms())?;
+    let evaluated_price = status.evaluated_price();
 
     Ok(json!({
         "schema_version": 1,
@@ -84,8 +83,16 @@ fn cmd_valuation_show(paths: &WorkspacePaths, args: &[String]) -> Result<serde_j
             "version_count": history.versions.len(),
             "current": current,
             "recomputed_scenarios": recomputed,
-            "evaluated_price": price.map(|p| p.normalize().to_string()),
-            "trigger": trigger,
+            "evaluated_price": evaluated_price.map(|p| p.normalize().to_string()),
+            "trigger": status.trigger,
+            "plan_version": status.plan_version,
+            "linked_judgment_version": status.linked_judgment_version,
+            "investment_eligible": status.investment_eligible,
+            "quote_price": status.quote_price.map(|p| p.normalize().to_string()),
+            "quote_timestamp_ms": status.quote_timestamp_ms,
+            "quote_fresh": status.quote_fresh,
+            "validity_reason": status.validity_reason,
+            "explanation": status.validity_reason.message(m3_core::i18n::UiLang::Zh),
         }
     }))
 }
@@ -317,6 +324,120 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn valuation_plan_cmd_and_today_share_cached_session_replacements_and_revocation() -> Result<()>
+    {
+        use m3_core::{today_review::*, understanding::*, valuation_plan::EvaluatedPlanStatus};
+        let now = store::now_ms();
+        let root =
+            std::env::temp_dir().join(format!("m3-plan-status-{}-{now}", std::process::id()));
+        let paths = WorkspacePaths::from_root(root.clone());
+        fs::create_dir_all(&paths.workbench_dir)?;
+        let cmd = |args: &str| {
+            run(
+                &paths,
+                &args
+                    .split_whitespace()
+                    .map(String::from)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let quote = |price: &str, ts: u64| {
+            store::write_json_atomic(
+                &paths.price_path("QHMS"),
+                &serde_json::json!({
+                    "schema_version":1, "symbol":"QHMS", "price":price, "currency":"USD",
+                    "exchange":"NASDAQ", "market_time_ms":ts, "fetched_at_ms":now, "source_url":"test"
+                }),
+            )
+        };
+        let check = |state: &str, version: u64, eligible: bool| -> Result<TodayReviewQueue> {
+            let data = &cmd("valuation show QHMS")?["data"];
+            assert_eq!(data["trigger"]["state"], state);
+            assert_eq!(data["plan_version"], version);
+            assert_eq!(data["investment_eligible"], eligible);
+            let queue = build_today_review_queue(
+                &paths,
+                &TodayReviewInput {
+                    now_ms: now,
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(
+                serde_json::from_value::<EvaluatedPlanStatus>(data.clone())?,
+                queue.plan_statuses["QHMS"]
+            );
+            Ok(queue)
+        };
+
+        confirm_understanding(
+            &paths,
+            &ConfirmUnderstandingRequest {
+                ticker: "QHMS".into(),
+                expected_version: 0,
+                origin: JudgmentOrigin::HumanDirect,
+                understanding: UnderstandingLevel::Understood,
+                willing_to_own: OwnershipWillingness::Yes,
+                notes: SixQuestionNotes::default(),
+                change_summary: "confirmed".into(),
+                evidence_snapshot_id: None,
+            },
+        )?;
+        cmd("valuation save QHMS --expected-version 0 --alert-price 42 --judgment-version 1")?;
+        let missing = check("missing_quote", 1, false)?;
+        assert!(missing.plan_statuses["QHMS"].quote_fresh.is_none());
+        let stale = now - 11 * 86_400_000;
+        quote("39", stale)?;
+        let gap = check("missing_quote", 1, false)?;
+        assert_eq!(gap.plan_statuses["QHMS"].quote_fresh, Some(false));
+        assert_eq!(gap.plan_statuses["QHMS"].quote_timestamp_ms, Some(stale));
+        assert!(
+            gap.pending_items
+                .iter()
+                .any(|i| i.category == ReviewCategory::DataGapOrStale)
+        );
+        for price in ["41", "39"] {
+            quote(price, now)?;
+            let alerts = check("alert_reached", 1, false)?;
+            assert_eq!(alerts.plan_statuses["QHMS"].quote_fresh, Some(true));
+            assert_eq!(alerts.pending_items.len(), 1);
+            let item = &alerts.pending_items[0];
+            assert_eq!(item.source_id, "alert_price");
+            assert_eq!(item.source_revision, "ep1");
+            assert!(item.price_vs_willing.is_none());
+            assert!(item.headline.contains("No willing price"));
+            if price == "39" {
+                let ack = resolve_today_review_item_in_queue(
+                    &paths,
+                    &alerts,
+                    &item.item_key,
+                    "QHMS",
+                    ReviewResolution::Maintain,
+                    "noted",
+                )?;
+                assert_eq!(ack.observed_price, Some(rust_decimal::Decimal::from(39)));
+            }
+        }
+        assert_eq!(
+            cmd("valuation show QHMS")?["data"]["explanation"],
+            "提醒已到，尚未设定愿付价，不具备模拟投入资格"
+        );
+        cmd(
+            "valuation save QHMS --expected-version 1 --willing-price 40 --alert-price 42 --judgment-version 1",
+        )?;
+        let hit = check("triggered", 2, true)?;
+        assert_eq!(hit.pending_items[0].source_id, "willing_price");
+        revoke_understanding(&paths, "QHMS", 1, JudgmentOrigin::HumanDirect, "review")?;
+        let paused = check("paused_needs_review", 3, false)?;
+        assert!(paused.pending_items[0].plan_paused_for_review);
+        fs::remove_file(paths.price_path("QHMS"))?;
+        check("paused_needs_review", 3, false)?;
+        cmd("valuation save QHMS --expected-version 3 --alert-price 42 --expires-at-ms 1")?;
+        check("expired", 4, false)?;
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn cli_valuation_save_show_and_history_preserve_versions_and_triggers() -> Result<()> {
         let root = std::env::temp_dir().join(format!(
             "m3-cli-valuation-{}-{}",
@@ -407,6 +528,8 @@ mod tests {
             ],
         )?;
         assert_eq!(show_v2["data"]["trigger"]["state"], "triggered");
+        assert_eq!(show_v2["data"]["investment_eligible"], false); // No linked confirmation.
+        assert!(show_v2["data"]["quote_timestamp_ms"].is_null());
 
         // Save v3: revise conservative to 2*15=30 and mark --needs-review; include missing-input scenario.
         let v3 = run(

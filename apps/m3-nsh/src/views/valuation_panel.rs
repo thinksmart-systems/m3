@@ -6,16 +6,16 @@
 //! from calculated scenario outputs.
 
 use crate::components::{action_button, badge_pill, obsidian_card, styled_input};
-use crate::stores::AppStore;
 use crate::stores::async_bridge::run_blocking_result;
+use crate::stores::{AppStore, M2Store};
 use crate::theme::*;
 use m3_core::i18n::UiLang;
 use m3_core::model::parse_decimal_token;
 use m3_core::store::now_ms;
 use m3_core::understanding::{self, CompanyUnderstandingRecord};
 use m3_core::valuation_plan::{
-    self, CompanyValuationHistory, OwnerWaitingPlan, SaveValuationPlanRequest, ScenarioCalculation,
-    ValuationScenarioInput, ValuationScenarioResult, WaitingTrigger,
+    self, CompanyValuationHistory, EvaluatedPlanStatus, OwnerWaitingPlan, SaveValuationPlanRequest,
+    ScenarioCalculation, ValuationScenarioInput, ValuationScenarioResult, WaitingTrigger,
 };
 use nsh_core::prelude::*;
 use rust_decimal::Decimal;
@@ -438,7 +438,14 @@ fn submit_valuation_plan(store: AppStore, editor: ValuationEditorState) {
                             .trim()
                             .eq_ignore_ascii_case(&ticker_reload)
                     {
-                        store.m2.load_company_m2_state(paths_reload, &ticker_reload);
+                        store
+                            .m2
+                            .load_company_m2_state(paths_reload.clone(), &ticker_reload);
+                        store.m2.refresh_today_review_guarded(
+                            paths_reload,
+                            store.universe_syncing.get_untracked(),
+                            store.inbox_catching_up.get_untracked(),
+                        );
                     }
                     store.set_info_notice(match l {
                         UiLang::Zh => format!(
@@ -463,7 +470,8 @@ fn submit_valuation_plan(store: AppStore, editor: ValuationEditorState) {
 }
 
 /// Renders the P3 Valuation Scenarios & Owner Waiting Plan card for the active company.
-pub fn valuation_panel(store: AppStore, current_price: Option<Decimal>) -> View {
+// The report's bare price lacks session provenance. Use the ticker-bound M2 quote instead.
+pub fn valuation_panel(store: AppStore, _current_price: Option<Decimal>) -> View {
     let initial_ticker = store
         .selected_ticker
         .get_untracked()
@@ -482,7 +490,7 @@ pub fn valuation_panel(store: AppStore, current_price: Option<Decimal>) -> View 
         .flex_col()
         .gap(px(10.0))
         .child(dynamic(move || {
-            render_valuation_summary(store, editor, current_price).into_element()
+            render_valuation_summary(store, editor).into_element()
         }))
         .child(dynamic(move || {
             if editor.open.get() {
@@ -493,11 +501,25 @@ pub fn valuation_panel(store: AppStore, current_price: Option<Decimal>) -> View 
         }))
 }
 
-fn render_valuation_summary(
-    store: AppStore,
-    editor: ValuationEditorState,
-    current_price: Option<Decimal>,
-) -> View {
+fn company_plan_status(
+    m2: M2Store,
+    history: &CompanyValuationHistory,
+) -> Result<EvaluatedPlanStatus, String> {
+    let latest = history.versions.last().ok_or("Empty valuation history")?;
+    let record = m2.understanding_record.get();
+    let quote = m2.valuation_quote.get();
+    valuation_plan::evaluate_plan_status(
+        latest,
+        record
+            .as_ref()
+            .filter(|r| r.ticker.eq_ignore_ascii_case(&history.ticker)),
+        &quote,
+        now_ms(),
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn render_valuation_summary(store: AppStore, editor: ValuationEditorState) -> View {
     let l = store.lang.get();
     let ticker = store.selected_ticker.get().trim().to_ascii_uppercase();
     let loaded_ticker = store.m2.valuation_ticker.get();
@@ -506,65 +528,71 @@ fn render_valuation_summary(
     } else {
         None
     };
-    let loading = store.m2.valuation_loading.get();
-    let err = store.m2.valuation_error.get();
+    let loading = store.m2.valuation_loading.get() || store.m2.understanding_loading.get();
+    let mut err = store.m2.valuation_error.get();
     let is_open = editor.open.get();
-
     let mut box_view = view().flex().flex_col().gap(px(10.0));
-
+    let status = match history
+        .as_ref()
+        .filter(|_| !loading)
+        .map(|history| company_plan_status(store.m2, history))
+        .transpose()
+    {
+        Ok(status) => status,
+        Err(e) => {
+            err = Some(e);
+            None
+        }
+    };
     let trigger_badge = if loading {
         badge_pill(l.t("加载中…", "Loading…"), SKY_FG, SKY_BG, SKY_BORDER)
-    } else if let Some(latest) = history.as_ref().and_then(|h| h.versions.last()) {
-        let now = now_ms();
-        // Evaluate quote-independent plan states first so paused/expired/no-willing-price
-        // plans are always surfaced accurately even when market quotes are unavailable.
-        if latest.waiting_plan.willing_price.is_none() {
-            badge_pill(
-                l.t("只研究·未设愿付价", "Research Only · No Willing Price"),
+    } else if let Some(status) = &status {
+        let (label, fg, bg, border) = match status.trigger {
+            WaitingTrigger::NoWillingPrice => (
+                l.t("只研究·未设愿付价", "Research Only"),
                 INK_SECONDARY,
                 BG_WELL,
                 BORDER_SUBTLE,
-            )
-        } else if latest.waiting_plan.needs_review {
-            badge_pill(
+            ),
+            WaitingTrigger::MissingQuote => (
+                l.t("等待有效报价", "Awaiting Quote"),
+                SKY_FG,
+                SKY_BG,
+                SKY_BORDER,
+            ),
+            WaitingTrigger::PausedNeedsReview { .. } => (
                 l.t("待复查·已暂停", "Paused · Needs Review"),
                 CORAL_FG,
                 CORAL_BG,
                 CORAL_BORDER,
-            )
-        } else if latest
-            .waiting_plan
-            .expires_at_ms
-            .is_some_and(|exp| now >= exp)
-        {
-            badge_pill(l.t("计划已过期", "Expired"), GOLD_FG, GOLD_BG, GOLD_BORDER)
-        } else {
-            match current_price
-                .and_then(|p| valuation_plan::evaluate_plan_trigger(latest, p, now).ok())
-            {
-                Some(WaitingTrigger::Triggered { .. }) => badge_pill(
-                    l.t("触及愿付价", "Willing Price Reached"),
-                    EMERALD_FG,
-                    EMERALD_BG,
-                    EMERALD_BORDER,
-                ),
-                Some(WaitingTrigger::AlertReached { .. }) => badge_pill(
-                    l.t("触及提前提醒价", "Alert Price Reached"),
-                    GOLD_FG,
-                    GOLD_BG,
-                    GOLD_BORDER,
-                ),
-                Some(WaitingTrigger::Waiting { .. }) => {
-                    badge_pill(l.t("耐心等待中", "Waiting"), SKY_FG, SKY_BG, SKY_BORDER)
-                }
-                _ => badge_pill(
-                    l.t("已设愿付价·待行情", "Willing Price Set · Awaiting Quote"),
-                    SKY_FG,
-                    SKY_BG,
-                    SKY_BORDER,
-                ),
+            ),
+            WaitingTrigger::Expired { .. } => {
+                (l.t("计划已过期", "Expired"), GOLD_FG, GOLD_BG, GOLD_BORDER)
             }
-        }
+            WaitingTrigger::Triggered { .. } => (
+                l.t("触及愿付价", "Willing Price Reached"),
+                EMERALD_FG,
+                EMERALD_BG,
+                EMERALD_BORDER,
+            ),
+            WaitingTrigger::AlertReached { .. } => (
+                l.t("提醒已到", "Alert Price Reached"),
+                GOLD_FG,
+                GOLD_BG,
+                GOLD_BORDER,
+            ),
+            WaitingTrigger::Waiting { .. } => {
+                (l.t("耐心等待中", "Waiting"), SKY_FG, SKY_BG, SKY_BORDER)
+            }
+        };
+        badge_pill(label, fg, bg, border)
+    } else if err.is_some() {
+        badge_pill(
+            l.t("无法核验", "Unavailable"),
+            CORAL_FG,
+            CORAL_BG,
+            CORAL_BORDER,
+        )
     } else {
         badge_pill(
             l.t("暂未估价", "No Plan Yet"),
@@ -620,6 +648,9 @@ fn render_valuation_summary(
             )),
     );
 
+    if let Some(status) = status {
+        box_view = box_view.child(render_plan_status(&status, l));
+    }
     if let Some(error_msg) = err {
         box_view = box_view.child(
             text(error_msg)
@@ -643,6 +674,62 @@ fn render_valuation_summary(
     };
 
     render_valuation_body(box_view, &hist, l)
+}
+
+fn render_plan_status(status: &EvaluatedPlanStatus, l: UiLang) -> View {
+    let eligibility = if status.investment_eligible {
+        badge_pill(
+            l.t("具备模拟投入资格", "Paper eligible"),
+            EMERALD_FG,
+            EMERALD_BG,
+            EMERALD_BORDER,
+        )
+    } else {
+        badge_pill(
+            l.t("无模拟投入资格", "Paper ineligible"),
+            INK_SECONDARY,
+            BG_WELL,
+            BORDER_SUBTLE,
+        )
+    };
+    let freshness = match status.quote_fresh {
+        Some(true) => l.t("报价有效", "Fresh quote"),
+        Some(false) => l.t("报价过期或无效", "Stale or invalid quote"),
+        None => l.t("无报价", "No quote"),
+    };
+    let price = status
+        .quote_price
+        .map_or_else(|| "—".to_owned(), |p| format!("${}", p.normalize()));
+    let timestamp = crate::format::fmt_time_cn_for(status.quote_timestamp_ms, l);
+    let linked = status
+        .linked_judgment_version
+        .map_or_else(|| "—".to_owned(), |v| format!("v{v}"));
+    view()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            view()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(eligibility)
+                .child(
+                    text(status.validity_reason.message(l))
+                        .text_size(px(TEXT_XS))
+                        .text_color(rgb(INK_PRIMARY)),
+                ),
+        )
+        .child(
+            text(format!(
+                "{freshness} · {price} · {timestamp} (UTC+8) · {} {linked}",
+                l.t("关联判断", "Linked judgment")
+            ))
+            .font_family(FONT_MONO_NUM)
+            .text_size(px(TEXT_XS))
+            .text_color(rgb(INK_SECONDARY)),
+        )
 }
 
 fn render_scenario_editor_row(
@@ -1005,9 +1092,7 @@ fn render_valuation_body(mut card: View, hist: &CompanyValuationHistory, l: UiLa
 
     let willing_copy = match latest.waiting_plan.willing_price {
         Some(p) => format!("${}", p.normalize()),
-        None => l
-            .t("未填写（不触发计划）", "Not set (never auto-filled)")
-            .to_owned(),
+        None => l.t("未填写", "Not set (never auto-filled)").to_owned(),
     };
     let alert_copy = match latest.waiting_plan.alert_price {
         Some(p) => format!("${}", p.normalize()),
@@ -1358,6 +1443,53 @@ mod tests {
         )
         .expect("confirm yes");
         assert_eq!(eligible_linked_judgment_version(Some(&rec_yes)), Some(2));
+
+        run_in_core(move || {
+            let m2 = M2Store::new();
+            m2.understanding_record.set(Some(rec_yes));
+            let editor = ValuationEditorState::new("COST");
+            editor.alert_price.set("42".into());
+            let save = || {
+                let req = editor.build_save_request("COST", Some(2)).expect("request");
+                valuation_plan::save_valuation_plan(&paths, &req).expect("save");
+                valuation_plan::load_valuation_history(&paths, "COST")
+                    .expect("load")
+                    .expect("history")
+            };
+            let v1 = save();
+            let missing = company_plan_status(m2, &v1).expect("missing");
+            assert_eq!(missing.trigger, WaitingTrigger::MissingQuote);
+            m2.valuation_quote
+                .set(valuation_plan::PlanQuote::Current(Decimal::from(39)));
+            let reminder = company_plan_status(m2, &v1).expect("reminder");
+            assert!(matches!(
+                reminder.trigger,
+                WaitingTrigger::AlertReached { .. }
+            ));
+            assert!(!reminder.investment_eligible);
+            editor.seed_from_history("COST", Some(&v1));
+            editor.willing_price.set("40".into());
+            let v2 = save();
+            let hit = company_plan_status(m2, &v2).expect("hit");
+            assert_eq!(hit.plan_version, 2);
+            assert!(hit.investment_eligible);
+            let revoked = understanding::revoke_understanding(
+                &paths,
+                "COST",
+                2,
+                JudgmentOrigin::HumanDirect,
+                "review",
+            )
+            .expect("revoke");
+            m2.understanding_record.set(Some(revoked));
+            // Even a still-loaded v2 must stop qualifying before the pause version reloads.
+            let paused = company_plan_status(m2, &v2).expect("paused");
+            assert!(matches!(
+                paused.trigger,
+                WaitingTrigger::PausedNeedsReview { .. }
+            ));
+            assert!(!paused.investment_eligible);
+        });
 
         let _ = std::fs::remove_dir_all(&root);
     }

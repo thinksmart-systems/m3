@@ -674,6 +674,28 @@ pub fn prompt_choose_workspace(store: AppStore) {
     });
 }
 
+/// Prompts the user to pick a directory using the native OS folder dialog and delivers
+/// the chosen path to `on_picked`.
+pub fn prompt_pick_folder(
+    title: impl Into<String>,
+    button: impl Into<String>,
+    on_picked: impl FnOnce(std::path::PathBuf) + 'static,
+) {
+    if !os().is_desktop() {
+        return;
+    }
+    let title = title.into();
+    let button = button.into();
+    crate::stores::async_bridge::spawn_detached(async move {
+        if let Ok(Some(paths)) =
+            pick_paths(OpenDialog::folders().title(title).button_label(button)).await
+            && let Some(dir) = paths.into_iter().next()
+        {
+            on_picked(dir);
+        }
+    });
+}
+
 /// Reveals a local path in Finder (desktop only).
 pub fn reveal_workspace_dir(path: &Path) {
     if os().is_desktop() {

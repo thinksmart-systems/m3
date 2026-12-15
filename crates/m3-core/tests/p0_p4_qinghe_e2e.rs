@@ -376,7 +376,7 @@ fn qinghe_membership_store_full_p0_through_p4_acceptance_flow() -> Result<()> {
             alert_price,
             current_price,
             ..
-        } if willing_price == Decimal::from(40)
+        } if willing_price == Some(Decimal::from(40))
             && alert_price == Decimal::from(42)
             && current_price == Decimal::from(41)
     ));

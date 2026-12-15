@@ -2,14 +2,14 @@
 # A file may only stay equal to this maximum or shrink with this entry tightened.
 apps/m3-nsh/src/app.rs 2173
 apps/m3-nsh/src/format.rs 1617
-apps/m3-nsh/src/stores/app_store.rs 6799
+apps/m3-nsh/src/stores/app_store.rs 6794
 apps/m3-nsh/src/tests.rs 4873
 apps/m3-nsh/src/views/agent.rs 4149
 apps/m3-nsh/src/views/baskets.rs 1709
 apps/m3-nsh/src/views/company.rs 3605
 apps/m3-nsh/src/views/inbox.rs 3138
 apps/m3-nsh/src/views/industry.rs 3044
-apps/m3-nsh/src/views/settings.rs 2565
+apps/m3-nsh/src/views/settings.rs 2563
 apps/m3-nsh/src/views/universe.rs 3908
 crates/m3-cli/src/lib.rs 5539
 crates/m3-cli/src/mcp.rs 3613

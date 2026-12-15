@@ -296,41 +296,17 @@ fn enforces_immutable_resolutions_missing_quote_gap_and_per_ticker_sync_coverage
         .context("expected QINGHE price gap item")?
         .item_key
         .clone();
-    assert!(
-        resolve_today_review_item_in_queue(
-            &paths,
-            &no_quote,
-            &key,
-            "QINGHE",
-            ReviewResolution::Reject,
-            "gap",
-        )
-        .is_err()
-    );
-    let first = resolve_today_review_item_in_queue(
-        &paths,
-        &no_quote,
-        &key,
-        "QINGHE",
-        ReviewResolution::Maintain,
-        "Acknowledged",
-    )?;
-    let retry = resolve_today_review_item_in_queue(
-        &paths,
-        &no_quote,
-        &key,
-        "QINGHE",
-        ReviewResolution::Maintain,
-        "Acknowledged",
-    )?;
+    let resolve = |res, note| {
+        resolve_today_review_item_in_queue(&paths, &no_quote, &key, "QINGHE", res, note)
+    };
+    assert!(resolve(ReviewResolution::Reject, "gap").is_err());
+    let first = resolve(ReviewResolution::Maintain, "Acknowledged")?;
+    let retry = resolve(ReviewResolution::Maintain, "Acknowledged")?;
     assert_eq!(first.resolved_at_ms, retry.resolved_at_ms);
     let wait_res = ReviewResolution::WaitNextFiling {
         reason: "Changed".to_owned(),
     };
-    assert!(
-        resolve_today_review_item_in_queue(&paths, &no_quote, &key, "QINGHE", wait_res, "Changed")
-            .is_err()
-    );
+    assert!(resolve(wait_res, "Changed").is_err());
     let ledger = load_today_review_ledger(&paths)?;
     assert_eq!(ledger.resolution_history.len(), 1);
     assert_eq!(
@@ -726,6 +702,8 @@ fn audit_04_price_reentry_draft_isolation_and_independent_alert_price() -> Resul
     // 1. Bug C: price 41 (between willing 40 and alert 42) surfaces an independent `alert_price`
     //    item without conflating it with `willing_price`.
     let q_alert = queue_at_price(41, now, Vec::new())?;
+    assert!(!q_alert.plan_statuses["QHMS"].investment_eligible);
+    assert_eq!(q_alert.pending_items.len(), 1);
     let alert_item = q_alert
         .pending_items
         .iter()
@@ -754,6 +732,8 @@ fn audit_04_price_reentry_draft_isolation_and_independent_alert_price() -> Resul
     // 2. Bug A: first drop to 39 opens willing_price episode 1; resolving Maintain preserves
     //    observed_price = 39 in audit history.
     let q_39 = queue_at_price(39, now + 1_000, Vec::new())?;
+    assert!(q_39.plan_statuses["QHMS"].investment_eligible);
+    assert_eq!(q_39.pending_items.len(), 1);
     let item_39 = q_39
         .pending_items
         .iter()
@@ -792,6 +772,10 @@ fn audit_04_price_reentry_draft_isolation_and_independent_alert_price() -> Resul
 
     // Price rises to 45 (above willing 40 and alert 42) -> closes active episodes.
     let q_45 = queue_at_price(45, now + 3_000, Vec::new())?;
+    assert!(matches!(
+        q_45.plan_statuses["QHMS"].trigger,
+        WaitingTrigger::Waiting { .. }
+    ));
     assert!(
         q_45.pending_items
             .iter()
@@ -809,6 +793,7 @@ fn audit_04_price_reentry_draft_isolation_and_independent_alert_price() -> Resul
     // Price drops again to 38 -> opens NEW episode 2 (`ep2`) with observed price 38,
     // NEVER silently reusing the resolved 39 decision!
     let q_38 = queue_at_price(38, now + 4_000, Vec::new())?;
+    assert!(q_38.plan_statuses["QHMS"].investment_eligible);
     let item_38 = q_38
         .pending_items
         .iter()
@@ -856,6 +841,7 @@ fn audit_04_price_reentry_draft_isolation_and_independent_alert_price() -> Resul
         published_at_ms: now + 4_500,
     }];
     let q_op = queue_at_price(38, now + 5_000, op_filing.clone())?;
+    assert!(!q_op.plan_statuses["QHMS"].investment_eligible);
     let op_item = q_op
         .pending_items
         .iter()

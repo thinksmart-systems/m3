@@ -16,7 +16,7 @@ use nsh_core::element::{RustCall, RustOp, ToJs, create_root};
 use nsh_core::prelude::{px, size};
 use nsh_core::{ApproxTextEngine, Core, Op};
 use rust_decimal::Decimal;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,18 +35,27 @@ fn temp_empty_workspace(label: &str) -> WorkspacePaths {
     WorkspacePaths::from_root(root)
 }
 
-fn run_in_core(core: &mut Core<ApproxTextEngine>, call: u32, f: impl FnOnce() + 'static) {
+// NSH catches panics inside RustCall. Require a completed callback and return its value
+// so tests can assert on reactive snapshots outside that boundary.
+fn run_in_core<T: 'static>(
+    core: &mut Core<ApproxTextEngine>,
+    call: u32,
+    f: impl FnOnce() -> T + 'static,
+) -> T {
+    let result = Rc::new(Cell::new(None));
+    let out = result.clone();
     let slot = RefCell::new(Some(f));
     core.apply(Op::Rust(RustOp {
         call,
         run: RustCall::Op(Box::new(move |_| {
             if let Some(cb) = slot.borrow_mut().take() {
-                cb();
+                out.set(Some(cb()));
             }
             Ok(Box::new(()) as Box<dyn ToJs>)
         })),
     }))
     .unwrap();
+    result.take().expect("NSH callback did not complete")
 }
 
 fn pump_until(
@@ -154,13 +163,10 @@ fn m2_empty_workspace_discovery_loads_off_thread_without_mutating_watchlist() {
     let _ = fs::remove_dir_all(&paths.repo_root);
 }
 
-#[test]
-fn m2_switching_companies_loads_exact_p2_and_p3_records_without_cross_company_bleed() {
-    let paths = temp_empty_workspace("company_isolation");
-
+fn seed_cost_plan(paths: &WorkspacePaths) {
     // Seed COST with P2 confirmed + P3 waiting plan ($40 willing price).
     understanding::confirm_understanding(
-        &paths,
+        paths,
         &ConfirmUnderstandingRequest {
             ticker: "COST".to_owned(),
             expected_version: 0,
@@ -178,7 +184,7 @@ fn m2_switching_companies_loads_exact_p2_and_p3_records_without_cross_company_bl
     )
     .unwrap();
     valuation_plan::save_valuation_plan(
-        &paths,
+        paths,
         &SaveValuationPlanRequest {
             ticker: "COST".to_owned(),
             expected_version: 0,
@@ -202,6 +208,101 @@ fn m2_switching_companies_loads_exact_p2_and_p3_records_without_cross_company_bl
         },
     )
     .unwrap();
+}
+
+fn load_cost_company(core: &mut Core<ApproxTextEngine>, paths: WorkspacePaths) -> M2Store {
+    let m2 = run_in_core(core, 10, move || {
+        let (_owner, m2) = create_root(M2Store::new);
+        m2.load_company_m2_state(paths, "COST");
+        m2
+    });
+    pump_until(core, move |c| {
+        run_in_core(c, 11, move || {
+            !m2.understanding_loading.get_untracked() && !m2.valuation_loading.get_untracked()
+        })
+    });
+    m2
+}
+
+#[test]
+fn guarded_discovery_refresh_updates_company_quote_without_reloading_the_plan() {
+    use m3_core::{store, valuation_plan::EvaluatedPlanStatus};
+    use nsh_core::prelude::effect;
+
+    let paths = temp_empty_workspace("same_plan_quote");
+    seed_cost_plan(&paths);
+    let now = store::now_ms();
+    let write_quote = |price: &str, timestamp: u64| {
+        store::write_json_atomic(
+            &paths.price_path("COST"),
+            &serde_json::json!({
+                "schema_version": 1, "symbol": "COST", "price": price, "currency": "USD",
+                "exchange": "NASDAQ", "market_time_ms": timestamp, "fetched_at_ms": now,
+                "source_url": "test"
+            }),
+        )
+        .unwrap();
+    };
+    write_quote("41", now - 1000);
+    let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
+    let m2 = load_cost_company(&mut core, paths.clone());
+    let company_status = move || {
+        let history = m2.valuation_history.get_untracked().unwrap();
+        valuation_plan::evaluate_plan_status(
+            history.versions.last().unwrap(),
+            m2.understanding_record.get_untracked().as_ref(),
+            &m2.valuation_quote.get_untracked(),
+            now,
+        )
+        .unwrap()
+    };
+    let before = run_in_core(&mut core, 12, company_status);
+    assert!(matches!(
+        before.trigger,
+        valuation_plan::WaitingTrigger::AlertReached { .. }
+    ));
+    assert!(!before.investment_eligible);
+    // Neither editor's backing record should be cleared or re-seeded by a quote refresh.
+    let observations = Rc::new(Cell::new(0));
+    let count = observations.clone();
+    run_in_core(&mut core, 13, move || {
+        create_root(move || {
+            effect(move || {
+                m2.understanding_record.get();
+                m2.valuation_history.get();
+                count.set(count.get() + 1);
+            })
+        });
+    });
+    write_quote("39", now);
+    let sync_paths = paths.clone();
+    run_in_core(&mut core, 14, move || {
+        m2.refresh_discovery_guarded(sync_paths, false, false, None);
+    });
+    pump_until(&mut core, move |c| {
+        run_in_core(c, 15, move || {
+            !m2.discovery_loading.get_untracked() && !m2.today_review_loading.get_untracked()
+        })
+    });
+    let cli = m3_cli::run(&paths, &["valuation".into(), "show".into(), "COST".into()]).unwrap();
+    let cli: EvaluatedPlanStatus = serde_json::from_value(cli["data"].clone()).unwrap();
+    let today = run_in_core(&mut core, 16, move || m2.today_review.get_untracked()).unwrap();
+    let company = run_in_core(&mut core, 17, company_status);
+    assert_eq!(company.plan_version, 1);
+    assert_eq!(company.quote_price, Some(Decimal::from(39)));
+    assert_eq!(company.quote_timestamp_ms, Some(now));
+    assert!(company.investment_eligible);
+    assert_eq!(company, today.plan_statuses["COST"]);
+    assert_eq!(company, cli);
+    assert_eq!(observations.get(), 1, "only the initial record observation");
+    let _ = fs::remove_dir_all(&paths.repo_root);
+}
+
+#[test]
+fn m2_switching_companies_loads_exact_p2_and_p3_records_without_cross_company_bleed() {
+    let paths = temp_empty_workspace("company_isolation");
+
+    seed_cost_plan(&paths);
 
     // Seed MCO with P2 Understood+No (ineligible) and NO P3 valuation plan.
     understanding::confirm_understanding(
@@ -223,34 +324,11 @@ fn m2_switching_companies_loads_exact_p2_and_p3_records_without_cross_company_bl
     .unwrap();
 
     let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
-    let m2_slot: Rc<RefCell<Option<M2Store>>> = Rc::new(RefCell::new(None));
-
-    // 1. Load COST off-thread.
-    let m2_init = m2_slot.clone();
-    let p1 = paths.clone();
-    run_in_core(&mut core, 10, move || {
-        let (_owner, m2) = create_root(M2Store::new);
-        m2.load_company_m2_state(p1, "COST");
-        *m2_init.borrow_mut() = Some(m2);
-    });
-
-    let m2_poll = m2_slot.clone();
-    pump_until(&mut core, move |c| {
-        let ready = Rc::new(RefCell::new(false));
-        let r = ready.clone();
-        let m2 = m2_poll.borrow().unwrap();
-        run_in_core(c, 11, move || {
-            *r.borrow_mut() =
-                !m2.understanding_loading.get_untracked() && !m2.valuation_loading.get_untracked();
-        });
-        *ready.borrow()
-    });
+    let m2 = load_cost_company(&mut core, paths.clone());
 
     // Assert COST P2+P3 loaded, then immediately switch to MCO.
-    let m2_switch = m2_slot.clone();
     let p2 = paths.clone();
     run_in_core(&mut core, 12, move || {
-        let m2 = m2_switch.borrow().unwrap();
         assert_eq!(
             m2.understanding_ticker.get_untracked().as_deref(),
             Some("COST")
@@ -271,11 +349,9 @@ fn m2_switching_companies_loads_exact_p2_and_p3_records_without_cross_company_bl
         assert!(m2.valuation_history.get_untracked().is_none());
     });
 
-    let m2_poll2 = m2_slot.clone();
     pump_until(&mut core, move |c| {
         let ready = Rc::new(RefCell::new(false));
         let r = ready.clone();
-        let m2 = m2_poll2.borrow().unwrap();
         run_in_core(c, 13, move || {
             *r.borrow_mut() =
                 !m2.understanding_loading.get_untracked() && !m2.valuation_loading.get_untracked();
@@ -283,9 +359,7 @@ fn m2_switching_companies_loads_exact_p2_and_p3_records_without_cross_company_bl
         *ready.borrow()
     });
 
-    let m2_verify = m2_slot.clone();
     run_in_core(&mut core, 14, move || {
-        let m2 = m2_verify.borrow().unwrap();
         assert_eq!(
             m2.understanding_ticker.get_untracked().as_deref(),
             Some("MCO")

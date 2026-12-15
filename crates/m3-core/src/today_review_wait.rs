@@ -207,6 +207,7 @@ pub fn resolve_today_review_item(
     if existing_ledger.resolutions.contains_key(&trimmed_key) {
         let empty = TodayReviewQueue {
             generated_at_ms: 0,
+            plan_statuses: BTreeMap::new(),
             quiet_state: TodayQuietState::HasPendingItems { pending_count: 0 },
             pending_items: Vec::new(),
             resolved_items: Vec::new(),
@@ -254,6 +255,7 @@ pub fn resolve_today_review_wait(
     if existing_ledger.resolutions.contains_key(&trimmed_key) {
         let empty = TodayReviewQueue {
             generated_at_ms: 0,
+            plan_statuses: BTreeMap::new(),
             quiet_state: TodayQuietState::HasPendingItems { pending_count: 0 },
             pending_items: Vec::new(),
             resolved_items: Vec::new(),

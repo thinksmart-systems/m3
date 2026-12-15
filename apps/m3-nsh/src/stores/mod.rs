@@ -2,9 +2,11 @@
 
 pub mod app_store;
 pub mod async_bridge;
+pub mod backup_store;
 pub mod m2_store;
 pub mod types;
 
 pub use app_store::{AppStore, use_app_store};
+pub use backup_store::BackupStore;
 pub use m2_store::M2Store;
 pub use types::*;
