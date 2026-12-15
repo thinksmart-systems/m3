@@ -771,6 +771,30 @@ mod tests {
     }
 
     #[test]
+    fn incremental_roic_from_ptc_xbrl() -> Result<()> {
+        let facts = edgar::parse_companyfacts_bytes(
+            include_bytes!("../tests/fixtures/ptc_10k_2025_excerpt.json"),
+            "PTC",
+            "0000857005",
+            "https://data.sec.gov/api/xbrl/companyfacts/CIK0000857005.json",
+            0,
+        )?;
+        let rows: Vec<_> = facts.annuals.iter().map(calculator::from_annual).collect();
+        let [prior, latest] = rows.as_slice() else {
+            anyhow::bail!("expected exactly two PTC annual periods");
+        };
+        assert_ne!(latest.nopat, prior.nopat);
+        let pct = incremental_roic(&rows).context("expected positive capital growth")?;
+        // Pin the Python Decimal reference to 12 places here. The verifier compares unrounded values.
+        assert_eq!(
+            pct.round_dp(12),
+            Decimal::from_str_exact("219.381186459205")?
+        );
+        println!("incremental_roic={pct}");
+        Ok(())
+    }
+
+    #[test]
     fn replay_excludes_future_corrections_and_rejects_invalid_dates() -> Result<()> {
         let rows: Vec<_> = serde_json::from_slice(FILINGS)?;
         let march = select_point_in_time_observations(&rows, MARCH)?;
