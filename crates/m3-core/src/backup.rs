@@ -1169,6 +1169,7 @@ mod tests {
                 generated_at_ms: now,
                 lang: UiLang::En,
                 is_quiet: false,
+                pending_verification_count: 0,
                 headline: "1 Watchdog Item".to_owned(),
                 executive_summary: Some("COST renewal rate intact.".to_owned()),
                 summary_tokens_used: 320,

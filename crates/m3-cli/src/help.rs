@@ -413,7 +413,7 @@ EXAMPLES:
             "m3 triage — Inspect or run L1.5 Circle Filing Watchdog signal triage
 
 USAGE:
-  m3 triage [status] [--ticker <SYM>] [--verdict noise|material|falsification_alert] [--limit <N>]
+  m3 triage [status] [--ticker <SYM>] [--verdict noise|material|falsification_alert|needs_verification] [--limit <N>]
   m3 triage run [--limit <N>] [--dry-run]
 
 SUBCOMMANDS:
@@ -422,7 +422,7 @@ SUBCOMMANDS:
 
 OPTIONS:
   --ticker <SYM>      Filter `status` records by ticker symbol
-  --verdict <VERDICT> Filter `status`: noise | material | falsification_alert
+  --verdict <VERDICT> Filter `status`: noise | material | falsification_alert | needs_verification
   --limit <N>         Max records returned (`status`, default: 50) or evaluated (`run`, default: 10)
   --dry-run           Preview triage prompts/records without calling Alan or writing DuckDB
 

@@ -1503,7 +1503,7 @@ fn cmd_triage(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Val
         "status" => cmd_triage_status(paths, rest),
         "run" => cmd_triage_run(paths, rest),
         _ => anyhow::bail!(
-            "usage: m3 triage [status|run] [--ticker TICKER] [--verdict noise|material|falsification_alert] [--limit N] [--dry-run]"
+            "usage: m3 triage [status|run] [--ticker TICKER] [--verdict noise|material|falsification_alert|needs_verification] [--limit N] [--dry-run]"
         ),
     }
 }
@@ -1523,9 +1523,7 @@ fn cmd_triage_status(paths: &WorkspacePaths, args: &[String]) -> Result<serde_js
             }
             "--verdict" => {
                 i += 1;
-                let raw = args
-                    .get(i)
-                    .context("--verdict requires noise|material|falsification_alert")?;
+                let raw = args.get(i).context("--verdict requires a verdict")?;
                 verdict = Some(TriageVerdict::from_str(raw)?);
             }
             "--limit" => {

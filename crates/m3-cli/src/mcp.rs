@@ -1489,7 +1489,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     },
                     "verdict": {
                         "type": "string",
-                        "enum": ["noise", "material", "falsification_alert"],
+                        "enum": ["noise", "material", "falsification_alert", "needs_verification"],
                         "description": "Optional Watchdog triage verdict filter."
                     },
                     "limit": {
@@ -2245,14 +2245,8 @@ fn optional_briefing_period(
 }
 
 fn parse_mcp_triage_verdict(raw: &str) -> std::result::Result<TriageVerdict, JsonRpcError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "noise" => Ok(TriageVerdict::Noise),
-        "material" => Ok(TriageVerdict::Material),
-        "falsification_alert" => Ok(TriageVerdict::FalsificationAlert),
-        _ => Err(JsonRpcError::invalid_params(format!(
-            "invalid `verdict`: expected noise|material|falsification_alert, got `{raw}`"
-        ))),
-    }
+    serde_json::from_value(json!(raw.trim().to_ascii_lowercase()))
+        .map_err(|e| JsonRpcError::invalid_params(format!("invalid `verdict`: {e}")))
 }
 
 fn parse_mcp_alan_scope(
@@ -3120,6 +3114,7 @@ mod tests {
                 signal_id: "sig-mco-strike".into(),
                 ticker: "MCO".into(),
                 verdict: TriageVerdict::Material,
+                inference: Default::default(),
                 headline: "MIS issuance acceleration".into(),
                 rationale: "Debt issuance rebounded cleanly.".into(),
                 matched_metrics: vec!["Operating margin < 35%".into()],
@@ -3129,6 +3124,7 @@ mod tests {
                     filing_date: Some("2026-02-15".into()),
                     quote: "Corporate issuance grew 18% YoY.".into(),
                     source_url: "https://www.sec.gov/mco".into(),
+                    ..Default::default()
                 }],
                 fallback_no_metrics_warning: false,
                 model_used: "test-model".into(),
@@ -3145,6 +3141,7 @@ mod tests {
                 generated_at_ms: now,
                 lang: m3_core::UiLang::En,
                 is_quiet: false,
+                pending_verification_count: 0,
                 headline: "Circle Daily Briefing · 1 Watchdog Hits".into(),
                 executive_summary: Some("Watchdog flagged MIS issuance acceleration.".into()),
                 summary_tokens_used: 300,
@@ -3155,6 +3152,7 @@ mod tests {
                     signal_id: "sig-mco-strike".into(),
                     ticker: "MCO".into(),
                     verdict: TriageVerdict::Material,
+                    inference: Default::default(),
                     headline: "MIS issuance acceleration".into(),
                     rationale: "Debt issuance rebounded cleanly.".into(),
                     fallback_no_metrics_warning: false,
@@ -3172,10 +3170,9 @@ mod tests {
             json!({"period": "daily"}),
         ));
         assert!(!err);
-        assert_eq!(
-            latest["data"]["briefing"]["briefing_id"],
-            "briefing-daily-2026-11-26"
-        );
+        let briefing = &latest["data"]["briefing"];
+        assert_eq!(briefing["briefing_id"], "briefing-daily-2026-11-26");
+        assert_eq!(briefing["pending_verification_count"], 0);
 
         let (err, list) = parse_tool_payload(&call_tool(
             &mut server,

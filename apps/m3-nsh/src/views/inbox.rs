@@ -16,6 +16,7 @@ use crate::stores::{
 };
 use crate::theme::*;
 use crate::views::onboarding::onboarding_card;
+use m3_core::alan_companion::TextStatus;
 use m3_core::i18n::UiLang;
 use m3_core::industry::{self, IndustryStatus};
 use m3_core::lake::{UniverseDrawerDetails, UniverseRow};
@@ -453,6 +454,8 @@ fn render_briefing_view(store: AppStore, l: UiLang) -> View {
                     .any(|h| h.verdict == TriageVerdict::FalsificationAlert);
                 let dot_col = if has_alerts {
                     CORAL_FG
+                } else if b.pending_verification_count > 0 {
+                    GOLD_FG
                 } else if b.is_quiet {
                     INK_MUTED
                 } else {
@@ -674,6 +677,7 @@ fn render_briefing_reading_pane(store: AppStore, b: &CircleBriefing, l: UiLang) 
         format!("{} tokens", b.summary_tokens_used)
     };
 
+    let pending = b.pending_verification_count > 0;
     let exec_card = if b.is_quiet
         || b.executive_summary
             .as_deref()
@@ -681,7 +685,7 @@ fn render_briefing_reading_pane(store: AppStore, b: &CircleBriefing, l: UiLang) 
     {
         obsidian_card()
             .p(px(20.0))
-            .border_color(rgba(EMERALD_BORDER))
+            .border_color(rgba(if pending { GOLD_BORDER } else { EMERALD_BORDER }))
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -719,21 +723,11 @@ fn render_briefing_reading_pane(store: AppStore, b: &CircleBriefing, l: UiLang) 
                     )),
             )
             .child(
-                text(l.t(
-                    "无球可挥 · 耐心等待 · 0 LLM Token",
-                    "No Fat Pitches · Stay Patient · 0 LLM Tokens",
-                ))
-                .font_family(FONT_UI)
-                .text_size(px(TEXT_LG))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(EMERALD_FG)),
-            )
-            .child(
                 text(b.headline.clone())
                     .font_family(FONT_UI)
-                    .text_size(px(TEXT_BASE))
-                    .line_height(px(21.0))
-                    .text_color(rgb(INK_SECONDARY)),
+                    .text_size(px(TEXT_LG))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(if pending { GOLD_FG } else { INK_HERO })),
             )
     } else {
         obsidian_card()
@@ -1034,11 +1028,7 @@ fn render_briefing_reading_pane(store: AppStore, b: &CircleBriefing, l: UiLang) 
 
     // ③ Watchdog Hits (FalsificationAlert surfaced at top in coral + one-click Deep Research)
     let mut sorted_hits: Vec<_> = b.watchdog_hits.iter().collect();
-    sorted_hits.sort_by_key(|h| match h.verdict {
-        TriageVerdict::FalsificationAlert => 0u8,
-        TriageVerdict::Material => 1u8,
-        TriageVerdict::Noise => 2u8,
-    });
+    sorted_hits.sort_by_key(|h| std::cmp::Reverse(h.verdict.priority()));
 
     let mut watchdog_card = obsidian_card()
         .p(px(18.0))
@@ -1053,7 +1043,13 @@ fn render_briefing_reading_pane(store: AppStore, b: &CircleBriefing, l: UiLang) 
             format!("{} {}", sorted_hits.len(), l.t("条命中", "hits")),
         ));
 
-    if sorted_hits.is_empty() {
+    if pending {
+        let label = l.t("待核查", "Pending verification");
+        let count = b.pending_verification_count;
+        watchdog_card =
+            watchdog_card.child(text(format!("{label} ({count})")).text_color(rgb(GOLD_FG)));
+    }
+    if sorted_hits.is_empty() && !pending {
         watchdog_card = watchdog_card.child(
             text(l.t(
                 "本周期 Alan L1.5 巡检未发现证伪警报或实质异动（常规低噪信号已保留在「事件流」折叠区）。",
@@ -1172,7 +1168,7 @@ fn render_briefing_reading_pane(store: AppStore, b: &CircleBriefing, l: UiLang) 
                         .text_color(rgb(INK_HERO)),
                 )
                 .child(
-                    text(hit.rationale.clone())
+                    text(triage_inference(l, &hit.rationale))
                         .font_family(FONT_UI)
                         .text_size(px(TEXT_SM))
                         .line_height(px(19.0))
@@ -1271,19 +1267,13 @@ fn render_stream_view(store: AppStore, l: UiLang) -> View {
                 Some(tr) if tr.verdict == TriageVerdict::Noise => {
                     noise_rows.push((idx, sig, tr));
                 }
-                Some(tr) => {
-                    alerts_material.push((idx, sig, tr));
+                Some(tr) if tr.verdict != TriageVerdict::NeedsVerification => {
+                    alerts_material.push((idx, sig, tr))
                 }
-                None => {
-                    discovery_rows.push((idx, sig));
-                }
+                _ => discovery_rows.push((idx, sig)),
             }
         }
-        alerts_material.sort_by_key(|(_, _, tr)| match tr.verdict {
-            TriageVerdict::FalsificationAlert => 0u8,
-            TriageVerdict::Material => 1u8,
-            TriageVerdict::Noise => 2u8,
-        });
+        alerts_material.sort_by_key(|(_, _, tr)| std::cmp::Reverse(tr.verdict.priority()));
 
         let mut list_col = view().flex().flex_col();
 
@@ -1299,14 +1289,9 @@ fn render_stream_view(store: AppStore, l: UiLang) -> View {
             ));
             for (idx, sig, tr) in alerts_material {
                 let is_selected = active_id.as_deref() == Some(sig.signal_id.as_str());
-                list_col = list_col.child(render_inbox_row(
-                    store,
-                    sig,
-                    Some(tr.verdict),
-                    idx,
-                    is_selected,
-                    l,
-                ));
+                let verdict = Some(tr.verdict);
+                list_col =
+                    list_col.child(render_inbox_row(store, sig, verdict, idx, is_selected, l));
             }
         }
 
@@ -1319,7 +1304,9 @@ fn render_stream_view(store: AppStore, l: UiLang) -> View {
             ));
             for (idx, sig) in discovery_rows {
                 let is_selected = active_id.as_deref() == Some(sig.signal_id.as_str());
-                list_col = list_col.child(render_inbox_row(store, sig, None, idx, is_selected, l));
+                let verdict = triage_map.get(sig.signal_id.as_str()).map(|tr| tr.verdict);
+                list_col =
+                    list_col.child(render_inbox_row(store, sig, verdict, idx, is_selected, l));
             }
         }
 
@@ -1481,15 +1468,18 @@ fn stream_group_header(title: &str, count: usize, dot_color: u32) -> View {
         )
 }
 
+fn triage_inference(l: UiLang, rationale: &str) -> String {
+    let label = l.t("推论未核验", "Unverified inference");
+    format!("{label} · {rationale}")
+}
+
 fn triage_verdict_badge(verdict: TriageVerdict, l: UiLang) -> (&'static str, u32, u32, u32) {
+    let alert = l.t("证伪警报", "Falsification Alert");
+    let pending = l.t("待核查", "Needs verification");
     match verdict {
-        TriageVerdict::FalsificationAlert => (
-            l.t("证伪警报", "Falsification Alert"),
-            CORAL_FG,
-            CORAL_BG,
-            CORAL_BORDER,
-        ),
+        TriageVerdict::FalsificationAlert => (alert, CORAL_FG, CORAL_BG, CORAL_BORDER),
         TriageVerdict::Material => (l.t("实质异动", "Material"), SKY_FG, SKY_BG, SKY_BORDER),
+        TriageVerdict::NeedsVerification => (pending, GOLD_FG, GOLD_BG, GOLD_BORDER),
         TriageVerdict::Noise => (l.t("常规低噪", "Noise"), SLATE_FG, SLATE_BG, SLATE_BORDER),
     }
 }
@@ -1498,7 +1488,13 @@ fn render_triage_quotes_list(quotes: &[TriageQuote], l: UiLang) -> View {
     let mut col = view().flex().flex_col().gap(px(6.0));
     for q in quotes {
         let open_url = q.source_url.clone();
-        let has_url = !q.source_url.trim().is_empty();
+        let has_url = q.status == TextStatus::VerbatimVerified && !open_url.trim().is_empty();
+        let label = match q.status {
+            TextStatus::VerbatimVerified => l.t("逐字核验", "Verbatim verified"),
+            TextStatus::Paraphrase => l.t("转述", "Paraphrase"),
+            TextStatus::NeedsVerification => l.t("待核查", "Needs verification"),
+        };
+        let date = q.filing_date.as_deref().unwrap_or("—");
         col = col.child(
             view()
                 .p(px(10.0))
@@ -1517,17 +1513,13 @@ fn render_triage_quotes_list(quotes: &[TriageQuote], l: UiLang) -> View {
                         .justify_between()
                         .gap(px(8.0))
                         .child(
-                            text(format!(
-                                "{} · {}",
-                                q.section,
-                                q.filing_date.as_deref().unwrap_or("—")
-                            ))
-                            .font_family(FONT_MONO_TERM)
-                            .text_size(px(TEXT_2XS))
-                            .text_color(rgb(SKY_FG)),
+                            text(format!("{label} · {} · {date}", q.section))
+                                .font_family(FONT_MONO_TERM)
+                                .text_size(px(TEXT_2XS))
+                                .text_color(rgb(SKY_FG)),
                         )
                         .child(if has_url {
-                            action_button(l.t("原文 ↗", "SEC ↗"), false, move || {
+                            action_button(l.t("原文 ↗", "Source ↗"), false, move || {
                                 open_external_url(&open_url)
                             })
                         } else {
@@ -2079,7 +2071,7 @@ fn render_stream_triage_card(
                 .text_color(rgb(INK_HERO)),
         )
         .child(
-            text(tr.rationale.clone())
+            text(triage_inference(l, &tr.rationale))
                 .font_family(FONT_UI)
                 .text_size(px(TEXT_SM))
                 .line_height(px(20.0))
