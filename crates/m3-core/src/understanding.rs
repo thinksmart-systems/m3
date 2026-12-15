@@ -475,7 +475,7 @@ fn confirm_understanding_with_mode(
         _ => None,
     };
 
-    with_understanding_write_lock(paths, || {
+    let updated = with_understanding_write_lock(paths, || {
         let mut record = load_validated_record(&path, &ticker)?
             .unwrap_or_else(|| CompanyUnderstandingRecord::empty(ticker.clone()));
         ensure!(
@@ -531,7 +531,66 @@ fn confirm_understanding_with_mode(
 
         store::write_json_atomic(&path, &record)?;
         Ok(record)
-    })
+    })?;
+
+    // Released understanding lock before touching valuation_plan lock (avoids lock-order inversion).
+    // The judgment write is already durably committed: never conceal a committed judgment change
+    // behind a best-effort valuation-plan pause error (and `evaluate_plan_trigger_checked` still
+    // fails closed to `PausedNeedsReview` at evaluation time if the valuation file is unreadable).
+    if req.understanding != UnderstandingLevel::Understood
+        || req.willing_to_own != OwnershipWillingness::Yes
+    {
+        if let Err(err) = crate::valuation_plan::pause_valuation_plan_for_review(
+            paths,
+            &ticker,
+            &format!(
+                "Owner understanding changed to {}/{} (v{})",
+                req.understanding, req.willing_to_own, updated.current_version
+            ),
+        ) {
+            tracing::warn!(
+                ticker = %ticker,
+                version = updated.current_version,
+                error = %err,
+                "judgment committed but best-effort valuation plan pause failed"
+            );
+        }
+    } else {
+        match crate::valuation_plan::load_valuation_history(paths, &ticker) {
+            Ok(Some(plan_hist)) => {
+                if let Some(latest_plan) = plan_hist.versions.last()
+                    && let Some(linked_ver) = latest_plan.waiting_plan.linked_judgment_version
+                    && linked_ver != updated.current_version
+                    && let Err(err) = crate::valuation_plan::pause_valuation_plan_for_review(
+                        paths,
+                        &ticker,
+                        &format!(
+                            "Linked understanding v{} was superseded by v{}",
+                            linked_ver, updated.current_version
+                        ),
+                    )
+                {
+                    tracing::warn!(
+                        ticker = %ticker,
+                        version = updated.current_version,
+                        error = %err,
+                        "judgment committed but best-effort valuation plan pause failed"
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    ticker = %ticker,
+                    version = updated.current_version,
+                    error = %err,
+                    "judgment committed but valuation history could not be inspected for pause"
+                );
+            }
+        }
+    }
+
+    Ok(updated)
 }
 
 /// Revokes the latest confirmed understanding version while preserving full immutable history.
@@ -557,7 +616,7 @@ pub fn revoke_understanding(
     let ticker = canonical.as_str().to_owned();
     let path = understanding_path(paths, &ticker)?;
 
-    with_understanding_write_lock(paths, || {
+    let updated = with_understanding_write_lock(paths, || {
         let mut record = load_validated_record(&path, &ticker)?
             .with_context(|| format!("no understanding record exists for {ticker} to revoke"))?;
         ensure!(
@@ -606,7 +665,27 @@ pub fn revoke_understanding(
 
         store::write_json_atomic(&path, &record)?;
         Ok(record)
-    })
+    })?;
+
+    // Pause any active valuation plan for this ticker now that owner understanding was revoked.
+    // Never fail an already-committed revocation if the valuation file is corrupt/unwritable.
+    if let Err(err) = crate::valuation_plan::pause_valuation_plan_for_review(
+        paths,
+        &ticker,
+        &format!(
+            "Owner understanding revoked (v{}): {}",
+            updated.current_version, reason_trimmed
+        ),
+    ) {
+        tracing::warn!(
+            ticker = %ticker,
+            version = updated.current_version,
+            error = %err,
+            "understanding revocation committed but best-effort valuation plan pause failed"
+        );
+    }
+
+    Ok(updated)
 }
 
 /// Returns `true` ONLY when the latest immutable version is `Confirmed` by `HumanDirect`

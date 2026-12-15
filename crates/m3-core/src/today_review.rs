@@ -830,9 +830,9 @@ pub fn build_today_review_queue(
                 }),
                 has_open_operating_change || latest.waiting_plan.needs_review,
             ),
-            WaitingTrigger::NoWillingPrice | WaitingTrigger::Waiting { .. } => {
-                (false, "", String::new(), None, false)
-            }
+            WaitingTrigger::NoWillingPrice
+            | WaitingTrigger::AlertReached { .. }
+            | WaitingTrigger::Waiting { .. } => (false, "", String::new(), None, false),
         };
 
         if should_emit {
