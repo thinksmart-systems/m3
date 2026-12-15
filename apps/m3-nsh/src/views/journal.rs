@@ -8,11 +8,15 @@ use crate::format::{
     fmt_pct_clean, fmt_price, fmt_time_cn_for, format_theme_member_distance,
     format_theme_member_roic,
 };
-use crate::stores::{AppStore, JournalViewTab};
+use crate::stores::{AppStore, JournalViewTab, app_store::journal_intent_label};
 use crate::theme::*;
 use m3_core::budget::ThemeCluster;
 use m3_core::i18n::UiLang;
+use m3_core::journal_valuation::{
+    HoldingValuation, PortfolioValuation, PortfolioValuationStatus, evaluate_portfolio,
+};
 use m3_core::model::{DecisionJournal, JournalAction, MungerReport, PriceSnapshot};
+use m3_core::store::now_ms;
 use nsh_core::prelude::*;
 use rust_decimal::Decimal;
 
@@ -59,8 +63,8 @@ fn render_journal_header_strip(store: AppStore) -> View {
                 })))
                 .child(concept_hint_static(match active {
                     JournalViewTab::Ledger => l.t(
-                        "事前冻结、只增不改的决策账本，自动以 100% 现金与 S&P 500 检验。",
-                        "Append-only pre-committed decision ledger benchmarked against 100% cash and S&P 500.",
+                        "决策意向只增不改，不会改变模拟现金或持仓。",
+                        "Saving an intent leaves paper cash and holdings unchanged.",
                     ),
                     JournalViewTab::Themes => l.t(
                         "基于 SIC 与财报聚类生成的商业原型，可直接升级为行业研究。",
@@ -72,35 +76,7 @@ fn render_journal_header_strip(store: AppStore) -> View {
             let l = store.lang.get();
             match store.journal_view_tab.get() {
                 JournalViewTab::Ledger => {
-                    let journal = store.journal.get();
-                    let reports = store.reports.get();
-                    let benchmark = store.benchmark.get();
-                    let (nav_val, _) = compute_portfolio_totals(&journal, &reports);
-                    let port_ret_pct = if journal.starting_cash > Decimal::ZERO {
-                        Some(
-                            ((nav_val - journal.starting_cash) / journal.starting_cash)
-                                * Decimal::from(100),
-                        )
-                    } else {
-                        None
-                    };
-                    let (port_ret_txt, port_pol) = fmt_pct_clean(port_ret_pct, true);
-                    let bench_ret_pct = compute_benchmark_return_pct(&journal, benchmark.as_ref());
-                    let (bench_ret_txt, bench_pol) = fmt_pct_clean(bench_ret_pct, true);
-                    let port_col = if port_pol > 0 {
-                        EMERALD_FG
-                    } else if port_pol < 0 {
-                        CORAL_FG
-                    } else {
-                        INK_PRIMARY
-                    };
-                    let bench_col = if bench_pol > 0 {
-                        EMERALD_FG
-                    } else if bench_pol < 0 {
-                        CORAL_FG
-                    } else {
-                        INK_SECONDARY
-                    };
+                    let count = store.journal.with(|j| j.entries.len());
                     let form_open = store.journal_form_open.get();
 
                     view()
@@ -109,29 +85,15 @@ fn render_journal_header_strip(store: AppStore) -> View {
                         .items_center()
                         .gap(px(12.0))
                         .child(stat_inline(
-                            l.t("模拟现金", "Cash"),
-                            format!("${:.0}", journal.cash_balance),
-                            EMERALD_FG,
-                        ))
-                        .child(v_divider())
-                        .child(stat_inline(
-                            l.t("组合净值", "NAV"),
-                            format!("${:.0} ({port_ret_txt})", nav_val),
-                            port_col,
-                        ))
-                        .child(v_divider())
-                        .child(stat_inline("S&P 500", bench_ret_txt, bench_col))
-                        .child(v_divider())
-                        .child(stat_inline(
-                            l.t("记录", "Entries"),
-                            format!("{}", journal.entries.len()),
+                            l.t("未成交意向", "Unexecuted intents"),
+                            count.to_string(),
                             INK_HERO,
                         ))
                         .child(action_button(
                             if form_open {
                                 l.t("收起表单", "Close Form").to_owned()
                             } else {
-                                l.t("+ 记录一笔决策", "+ Record Decision").to_owned()
+                                l.t("+ 记录意向", "+ Record Intent").to_owned()
                             },
                             !form_open,
                             move || {
@@ -550,20 +512,28 @@ fn render_journal_section(store: AppStore) -> View {
     view().w_full().flex().flex_col().child(dynamic(move || {
         let l = store.lang.get();
         let journal = store.journal.get();
-        let benchmark = store.benchmark.get();
-        let reports = store.reports.get();
+        let as_of = now_ms();
+        let valuation = store.journal_quotes
+            .with(|quotes| evaluate_portfolio(&journal, quotes, as_of));
+        let benchmark = store.benchmark.get().filter(|b| {
+            b.symbol.eq_ignore_ascii_case(&journal.benchmark_symbol)
+                && m3_core::market::validate_quote_session(b, as_of).is_ok()
+        });
         let form_open = store.journal_form_open.get();
-
-        let (nav_val, positions_val) = compute_portfolio_totals(&journal, &reports);
-        let cash_pct = if nav_val > Decimal::ZERO {
-            ((journal.cash_balance / nav_val) * Decimal::from(100)).round_dp(1)
-        } else {
-            Decimal::from(100)
-        };
-        let port_ret_pct = if journal.starting_cash > Decimal::ZERO {
-            Some(((nav_val - journal.starting_cash) / journal.starting_cash) * Decimal::from(100))
-        } else {
-            None
+        let mut cash = fmt_price(Some(journal.cash_balance), &journal.currency);
+        let (nav, portfolio_return, port_col) = match &valuation.status {
+            PortfolioValuationStatus::Complete { net_worth, total_return_pct, cash_pct, .. } => {
+                if let Some(pct) = cash_pct {
+                    cash.push_str(&format!(" ({:.1}%)", pct.round_dp(1)));
+                }
+                let (ret, pol) = fmt_pct_clean(total_return_pct.map(|v| v.round_dp(2)), true);
+                (fmt_price(Some(net_worth.round_dp(2)), &journal.currency), ret, return_color(pol))
+            }
+            PortfolioValuationStatus::Incomplete { .. } => (
+                l.t("估值不完整", "Incomplete").to_owned(),
+                l.t("不可用", "Unavailable").to_owned(),
+                GOLD_FG,
+            ),
         };
         let bench_ret_pct = compute_benchmark_return_pct(&journal, benchmark.as_ref());
 
@@ -574,24 +544,9 @@ fn render_journal_section(store: AppStore) -> View {
         let bench_start = journal
             .benchmark_start_price
             .map(|p| format!("{p:.2}"))
-            .unwrap_or_else(|| l.t("首笔冻结时锁定", "Locks on 1st entry").to_owned());
+            .unwrap_or_else(|| "—".to_owned());
 
-        let (port_ret_txt, port_pol) = fmt_pct_clean(port_ret_pct, true);
-        let (bench_ret_txt, bench_pol) = fmt_pct_clean(bench_ret_pct, true);
-        let port_col = if port_pol > 0 {
-            EMERALD_FG
-        } else if port_pol < 0 {
-            CORAL_FG
-        } else {
-            INK_PRIMARY
-        };
-        let bench_col = if bench_pol > 0 {
-            EMERALD_FG
-        } else if bench_pol < 0 {
-            CORAL_FG
-        } else {
-            INK_SECONDARY
-        };
+        let (bench_ret_txt, bench_pol) = fmt_pct_clean(bench_ret_pct.map(|v| v.round_dp(2)), true);
 
         let header = view()
             .px(px(18.0))
@@ -631,16 +586,19 @@ fn render_journal_section(store: AppStore) -> View {
                     .gap(px(14.0))
                     .child(stat_inline(
                         l.t("模拟现金", "Paper Cash"),
-                        format!("${:.2} ({cash_pct}%)", journal.cash_balance),
+                        cash,
                         EMERALD_FG,
                     ))
                     .child(v_divider())
                     .child(stat_inline(
                         l.t("总净值 / 起点", "NAV / Start"),
-                        format!(
-                            "${:.2} / ${:.2} ({port_ret_txt})",
-                            nav_val, journal.starting_cash
-                        ),
+                        format!("{nav} / {}", fmt_price(Some(journal.starting_cash), &journal.currency)),
+                        port_col,
+                    ))
+                    .child(v_divider())
+                    .child(stat_inline(
+                        l.t("组合总收益率", "Total return"),
+                        portfolio_return,
                         port_col,
                     ))
                     .child(v_divider())
@@ -650,25 +608,11 @@ fn render_journal_section(store: AppStore) -> View {
                             "{bench_now} ({} {bench_start} · {bench_ret_txt})",
                             l.t("起点", "Base")
                         ),
-                        bench_col,
-                    ))
-                    .child(v_divider())
-                    .child(stat_inline(
-                        l.t("记录数", "Entries"),
-                        format!("{}", journal.entries.len()),
-                        SLATE_FG,
+                        return_color(bench_pol),
                     )),
             );
 
-        let positions_card = render_positions_card(
-            store,
-            &journal,
-            &reports,
-            positions_val,
-            port_ret_txt,
-            bench_ret_txt,
-            l,
-        );
+        let positions_card = render_positions_card(store, &journal, &valuation, l);
         let entries_card = render_entries_card(store, &journal, l);
 
         let mut content = view()
@@ -678,7 +622,7 @@ fn render_journal_section(store: AppStore) -> View {
             .flex_col()
             .gap(px(16.0));
         if form_open {
-            content = content.child(render_journal_composer_card(store, &reports, l));
+            content = content.child(render_journal_composer_card(store, &store.reports.get(), l));
         } else if journal.entries.is_empty() {
             content = content.child(render_journal_guide_card(store, l));
         }
@@ -782,10 +726,10 @@ fn render_journal_guide_card(store: AppStore, l: UiLang) -> View {
                 ))
                 .child(step_box(
                     "STEP 2",
-                    l.t("模拟盘检验耐心与眼光", "Test Against Cash & S&P 500"),
+                    l.t("核对模拟持仓", "Check Paper Holdings"),
                     l.t(
-                        "默认 100% 持有模拟现金。当 IN 核心标的进入击球区时记录「模拟买入」，即可与空仓等待及标普 500 实时比较收益率。",
-                        "Starts at 100% Paper Cash. Log a Paper Buy when an IN company enters Strike Zone to benchmark your timing vs Cash & S&P 500.",
+                        "买卖意向不会成交。持仓缺少有效报价时，组合净值与总收益率暂不可用。",
+                        "Buy and sell intents leave balances unchanged. NAV and return require a current quote for every holding.",
                     ),
                     EMERALD_FG,
                 ))
@@ -829,7 +773,7 @@ fn render_journal_composer_card(store: AppStore, reports: &[MungerReport], l: Ui
                 .items_center()
                 .justify_between()
                 .child(
-                    text(l.t("记一笔事前冻结决策", "Record Pre-Committed Decision"))
+                    text(journal_intent_label(l))
                         .font_family(FONT_UI)
                         .text_size(px(TEXT_MD))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -837,8 +781,8 @@ fn render_journal_composer_card(store: AppStore, reports: &[MungerReport], l: Ui
                 )
                 .child(
                     text(l.t(
-                        "提交后将锁定最新股价、严苛 FCF% 与 S&P 500 基准点位（只增不改）",
-                        "Locks latest price, strict FCF%, and S&P 500 benchmark (append-only)",
+                        "仅保存理由与可用的参考数据，不改变现金或持仓。",
+                        "Saves your rationale and available reference data. Cash and holdings stay unchanged.",
                     ))
                     .font_family(FONT_UI)
                     .text_size(px(TEXT_XS))
@@ -904,7 +848,7 @@ fn render_journal_composer_card(store: AppStore, reports: &[MungerReport], l: Ui
                 row = row.child(
                     styled_input(
                         move || store.journal_draft_shares.get(),
-                        move || l.t("股数（如 10）", "Shares (e.g. 10)").to_owned(),
+                        move || l.t("意向股数", "Intended shares").to_owned(),
                         true,
                     )
                     .w(px(140.0))
@@ -999,7 +943,7 @@ fn render_journal_composer_card(store: AppStore, reports: &[MungerReport], l: Ui
             .items_center()
             .gap(px(8.0))
             .child(action_button(
-                l.t("冻结并写入账本", "Freeze & Save Entry").to_owned(),
+                l.t("保存决策意向", "Save Intent").to_owned(),
                 true,
                 move || store.submit_journal_entry(),
             ))
@@ -1014,12 +958,21 @@ fn render_journal_composer_card(store: AppStore, reports: &[MungerReport], l: Ui
 fn render_positions_card(
     store: AppStore,
     journal: &DecisionJournal,
-    reports: &[MungerReport],
-    positions_val: Decimal,
-    port_ret_txt: String,
-    bench_ret_txt: String,
+    valuation: &PortfolioValuation,
     l: UiLang,
 ) -> View {
+    let (label, value) = match &valuation.status {
+        PortfolioValuationStatus::Complete { holdings_value, .. } => {
+            (l.t("持仓市值", "Market value"), holdings_value)
+        }
+        PortfolioValuationStatus::Incomplete {
+            known_priced_holdings_value,
+            ..
+        } => (
+            l.t("仅有效报价持仓小计", "Priced holdings only"),
+            known_priced_holdings_value,
+        ),
+    };
     let mut card = obsidian_card().child(
         view()
             .px(px(16.0))
@@ -1032,21 +985,16 @@ fn render_positions_card(
             .items_center()
             .justify_between()
             .child(
-                text(l.t(
-                    "模拟持仓 & 100% 现金基准对比",
-                    "Paper Positions & Cash vs S&P 500 Benchmark",
-                ))
-                .font_family(FONT_UI)
-                .text_size(px(TEXT_SM))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(INK_HERO)),
+                text(l.t("已成交模拟持仓", "Executed Paper Holdings"))
+                    .font_family(FONT_UI)
+                    .text_size(px(TEXT_SM))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(INK_HERO)),
             )
             .child(
                 text(format!(
-                    "{}: ${:.2} · {} {port_ret_txt} vs S&P 500 {bench_ret_txt}",
-                    l.t("持仓市值", "Holdings"),
-                    positions_val,
-                    l.t("组合", "Portfolio")
+                    "{label}  {}",
+                    fmt_price(Some(value.round_dp(2)), &journal.currency)
                 ))
                 .font_family(FONT_MONO_NUM)
                 .text_size(px(TEXT_XS))
@@ -1067,8 +1015,8 @@ fn render_positions_card(
                 .child(
                     text(
                         l.t(
-                            "当前 100% 持有模拟现金。当 IN 核心标的落入击球区时，点击「+ 记录一笔决策」选择「模拟买入」，即可记账并与 S&P 500 实时对比。",
-                            "Currently 100% Paper Cash — when an IN Core holding hits Strike Zone, record a Paper Buy to track performance vs S&P 500.",
+                            "暂无模拟持仓。记录买卖意向不会成交。",
+                            "No paper holdings. Recording a buy or sell intent creates no fill.",
                         )
                         .to_owned(),
                     )
@@ -1077,7 +1025,7 @@ fn render_positions_card(
                     .text_color(rgb(INK_SECONDARY)),
                 )
                 .child(badge_pill(
-                    format!("CASH ${:.2}", journal.cash_balance),
+                    fmt_price(Some(journal.cash_balance), &journal.currency),
                     EMERALD_FG,
                     EMERALD_BG,
                     EMERALD_BORDER,
@@ -1124,30 +1072,39 @@ fn render_positions_card(
             })),
     );
 
-    card.children(journal.positions.iter().enumerate().map(|(idx, pos)| {
-        let mark_opt = reports
-            .iter()
-            .find(|r| r.ticker.eq_ignore_ascii_case(&pos.ticker))
-            .and_then(|r| r.price.as_ref().map(|p| p.price));
-        let mark_val = mark_opt.unwrap_or(pos.avg_cost);
-        let mkt_val = (pos.shares * mark_val).round_dp(2);
-        let cost_val = (pos.shares * pos.avg_cost).round_dp(2);
-        let pnl = mkt_val - cost_val;
-        let pnl_pct = if cost_val > Decimal::ZERO {
-            Some(((pnl / cost_val) * Decimal::from(100)).round_dp(2))
-        } else {
-            None
-        };
-        let pnl_col = if pnl > Decimal::ZERO {
-            EMERALD_FG
-        } else if pnl < Decimal::ZERO {
-            CORAL_FG
-        } else {
-            INK_SECONDARY
-        };
-        let pnl_str = match pnl_pct {
-            Some(pct) => format!("{pnl:+.2} ({pct:+.2}%)"),
-            None => format!("{pnl:+.2}"),
+    let rows = journal.positions.iter().zip(&valuation.holdings);
+    card.children(rows.enumerate().map(|(idx, (pos, holding))| {
+        let (mark, market_value, pnl_str, pnl_col) = match holding {
+            HoldingValuation::Priced {
+                mark,
+                market_value,
+                unrealized_pnl,
+                unrealized_pct,
+            } => {
+                let unrealized_pnl = unrealized_pnl.round_dp(2);
+                let pnl = match unrealized_pct.map(|p| p.round_dp(2)) {
+                    Some(pct) => format!("{unrealized_pnl:+.2} ({pct:+.2}%)"),
+                    None => format!("{unrealized_pnl:+.2}"),
+                };
+                (
+                    fmt_price(Some(*mark), &journal.currency),
+                    Some(market_value.round_dp(2)),
+                    pnl,
+                    return_color(unrealized_pnl.cmp(&Decimal::ZERO) as i8),
+                )
+            }
+            HoldingValuation::Missing => (
+                l.t("缺报价", "Missing").to_owned(),
+                None,
+                "—".into(),
+                INK_MUTED,
+            ),
+            HoldingValuation::Stale => (
+                l.t("报价过期", "Stale").to_owned(),
+                None,
+                "—".into(),
+                INK_MUTED,
+            ),
         };
         let tk = pos.ticker.clone();
 
@@ -1190,15 +1147,19 @@ fn render_positions_card(
                 INK_SECONDARY,
             ))
             .child(mono_right(
-                fmt_price(mark_opt, &journal.currency),
+                mark,
                 100.0,
-                if mark_opt.is_some() {
+                if market_value.is_some() {
                     INK_HERO
                 } else {
-                    INK_MUTED
+                    GOLD_FG
                 },
             ))
-            .child(mono_right(format!("${:.2}", mkt_val), 120.0, INK_PRIMARY))
+            .child(mono_right(
+                fmt_price(market_value, &journal.currency),
+                120.0,
+                INK_PRIMARY,
+            ))
             .child(mono_right(pnl_str, 140.0, pnl_col))
             .child(
                 view().flex_1().min_w(px(0.0)).px(px(6.0)).child(
@@ -1215,8 +1176,8 @@ fn render_entries_card(store: AppStore, journal: &DecisionJournal, l: UiLang) ->
     let cols: &[(&str, f32, bool)] = &[
         (l.t("日期", "Date"), 98.0, false),
         (l.t("标的", "Ticker"), 84.0, false),
-        (l.t("决策动作", "Action"), 112.0, false),
-        (l.t("冻结价格", "Price"), 92.0, true),
+        (l.t("意向", "Intent"), 112.0, false),
+        (l.t("参考价", "Ref. price"), 92.0, true),
         (l.t("严苛 FCF%", "Strict FCF%"), 88.0, true),
         ("S&P 500", 88.0, true),
         (
@@ -1239,14 +1200,14 @@ fn render_entries_card(store: AppStore, journal: &DecisionJournal, l: UiLang) ->
                 .items_center()
                 .justify_between()
                 .child(
-                    text(l.t("决策记录", "Decision Entries"))
+                    text(journal_intent_label(l))
                         .font_family(FONT_UI)
                         .text_size(px(TEXT_BASE))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(INK_HERO)),
                 )
                 .child(action_button(
-                    l.t("+ 记录一笔决策", "+ Record Decision").to_owned(),
+                    l.t("+ 记录意向", "+ Record Intent").to_owned(),
                     false,
                     move || store.open_journal_form(None),
                 )),
@@ -1285,8 +1246,8 @@ fn render_entries_card(store: AppStore, journal: &DecisionJournal, l: UiLang) ->
             view().px(px(16.0)).py(px(16.0)).child(
                 text(
                     l.t(
-                        "决策账本尚无记录。点击上方「+ 记录一笔决策」，把判断依据和事前证伪条件固定下来。",
-                        "No append-only entries yet. Click '+ Record Decision' above to lock your thesis and kill criteria.",
+                        "决策账本尚无记录。点击上方「+ 记录意向」，把判断依据和事前证伪条件固定下来。",
+                        "No append-only entries yet. Click '+ Record Intent' above to lock your thesis and kill criteria.",
                     )
                     .to_owned(),
                 )
@@ -1336,14 +1297,26 @@ fn render_entries_card(store: AppStore, journal: &DecisionJournal, l: UiLang) ->
                     .flex_shrink_0()
                     .px(px(4.0))
                     .flex()
-                    .flex_row()
+                    .flex_col()
                     .items_start()
                     .child(badge_pill(
                         journal_action_display(e.action, l),
                         a_fg,
                         a_bg,
                         a_br,
-                    )),
+                    ))
+                    .child(
+                        text(match e.shares {
+                            Some(shares) => format!(
+                                "{} · {}",
+                                l.t("未成交", "Not Executed"),
+                                shares.normalize()
+                            ),
+                            None => l.t("未成交", "Not Executed").to_owned(),
+                        })
+                        .text_size(px(TEXT_2XS))
+                        .text_color(rgb(INK_MUTED)),
+                    ),
             )
             .child(mono_right(
                 e.price
@@ -1424,22 +1397,12 @@ fn stat_inline(label: &str, value: String, color: u32) -> View {
         )
 }
 
-fn compute_portfolio_totals(
-    journal: &DecisionJournal,
-    reports: &[MungerReport],
-) -> (Decimal, Decimal) {
-    let mut pos_total = Decimal::ZERO;
-    for pos in &journal.positions {
-        let mark = reports
-            .iter()
-            .find(|r| r.ticker.eq_ignore_ascii_case(&pos.ticker))
-            .and_then(|r| r.price.as_ref().map(|p| p.price))
-            .unwrap_or(pos.avg_cost);
-        pos_total += pos.shares * mark;
+fn return_color(polarity: i8) -> u32 {
+    match polarity {
+        1 => EMERALD_FG,
+        -1 => CORAL_FG,
+        _ => INK_SECONDARY,
     }
-    let pos_rounded = pos_total.round_dp(2);
-    let nav = (journal.cash_balance + pos_rounded).round_dp(2);
-    (nav, pos_rounded)
 }
 
 fn compute_benchmark_return_pct(
@@ -1453,3 +1416,6 @@ fn compute_benchmark_return_pct(
     }
     Some(((now - start) / start) * Decimal::from(100))
 }
+
+#[cfg(test)]
+mod tests;
