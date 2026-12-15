@@ -152,7 +152,7 @@ fn normalize_usd_cost(value: Decimal) -> Decimal {
 
 fn load_research_runs_file(paths: &WorkspacePaths) -> Result<ResearchRunsFile> {
     let path = research_runs_path(paths);
-    if !path.exists() {
+    if !path.try_exists()? {
         return Ok(ResearchRunsFile {
             schema_version: DURABLE_RESEARCH_SCHEMA_VERSION,
             runs: BTreeMap::new(),
@@ -172,7 +172,7 @@ fn save_research_runs_file(paths: &WorkspacePaths, file: &ResearchRunsFile) -> R
 
 fn load_signal_triages_map(paths: &WorkspacePaths) -> Result<BTreeMap<String, SignalTriageRecord>> {
     let path = signal_triage_path(paths);
-    if !path.exists() {
+    if !path.try_exists()? {
         return Ok(BTreeMap::new());
     }
     let file: SignalTriageFile = store::read_json(&path)?;
@@ -192,7 +192,7 @@ fn save_signal_triages_map(
 
 fn load_circle_briefings_map(paths: &WorkspacePaths) -> Result<BTreeMap<String, CircleBriefing>> {
     let path = circle_briefings_path(paths);
-    if !path.exists() {
+    if !path.try_exists()? {
         return Ok(BTreeMap::new());
     }
     let file: CircleBriefingsFile = store::read_json(&path)?;
@@ -214,7 +214,7 @@ fn load_briefing_usage_map(
     paths: &WorkspacePaths,
 ) -> Result<BTreeMap<String, BriefingSummaryUsageEntry>> {
     let path = briefing_usage_path(paths);
-    if !path.exists() {
+    if !path.try_exists()? {
         return Ok(BTreeMap::new());
     }
     let file: BriefingSummaryUsageFile = store::read_json(&path)?;
@@ -976,6 +976,64 @@ pub fn list_research_runs(
     });
     rows.truncate(limit);
     Ok(rows)
+}
+
+/// Migration can leave charges only in the durable stores. While holding the
+/// store lock, add only the portion of each charge absent from this month's
+/// ledger. A partial mirror therefore contributes the larger amount per task.
+pub(crate) fn unmirrored_monthly_usage(
+    paths: &WorkspacePaths,
+    ledger: &BTreeMap<String, usage_ledger::UsageLedgerEntry>,
+    now: u64,
+) -> Result<(u64, Decimal)> {
+    use usage_ledger::UsageTaskKind;
+
+    let (_, start, end) = usage_ledger::utc_month_bounds_ms(now);
+    let month = start..end;
+    let mut extra_tokens = 0u64;
+    let mut extra_usd = Decimal::ZERO;
+    let mut include = |kind, id: &str, at: u64, tokens: u64, cost: Decimal| {
+        if !month.contains(&at) {
+            return;
+        }
+        let mirrored = ledger
+            .get(id)
+            .filter(|entry| entry.kind == kind && month.contains(&entry.accounted_at_ms()));
+        let counted_tokens = mirrored.map_or(0, |e| e.input_tokens.saturating_add(e.output_tokens));
+        let counted_usd = mirrored.map_or(Decimal::ZERO, |e| e.cost_usd.max(Decimal::ZERO));
+        extra_tokens = extra_tokens.saturating_add(tokens.saturating_sub(counted_tokens));
+        if cost > counted_usd {
+            extra_usd = extra_usd.saturating_add(cost - counted_usd);
+        }
+    };
+    for run in load_research_runs_map(paths)?.into_values() {
+        include(
+            UsageTaskKind::DeepResearch,
+            &run.run_id,
+            run.started_at_ms,
+            run.input_tokens.saturating_add(run.output_tokens),
+            run.cost_usd,
+        );
+    }
+    for record in load_signal_triages_map(paths)?.into_values() {
+        include(
+            UsageTaskKind::SignalTriage,
+            &usage_ledger::triage_request_id(&record.signal_id),
+            record.created_at_ms,
+            record.tokens_used,
+            record.cost_usd,
+        );
+    }
+    for entry in merged_briefing_usage(paths, None)?.into_values() {
+        include(
+            UsageTaskKind::BriefingSummary,
+            &entry.entry_id,
+            entry.recorded_at_ms,
+            entry.tokens_used,
+            entry.cost_usd,
+        );
+    }
+    Ok((extra_tokens, extra_usd))
 }
 
 /// Shared research and companion usage for the UTC month. Run counts and

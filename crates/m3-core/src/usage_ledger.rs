@@ -128,6 +128,12 @@ pub struct UsageLedgerEntry {
     pub note: Option<String>,
 }
 
+impl UsageLedgerEntry {
+    pub(crate) fn accounted_at_ms(&self) -> u64 {
+        self.settled_at_ms.unwrap_or(self.reserved_at_ms)
+    }
+}
+
 /// Aggregated monthly usage & reconciliation summary across `usage_ledger.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageLedgerSummary {
@@ -451,13 +457,17 @@ pub(crate) fn mark_reclaimed_research_run_unlocked(
     save_ledger_map(paths, &map)
 }
 
+pub(crate) fn triage_request_id(signal_id: &str) -> String {
+    format!("triage:{signal_id}")
+}
+
 /// Idempotently mirrors a settled [`SignalTriageRecord`] into `usage_ledger.json` (caller holds lock).
 pub(crate) fn sync_signal_triage_unlocked(
     paths: &WorkspacePaths,
     record: &SignalTriageRecord,
 ) -> Result<SettleOutcome> {
     let mut map = load_ledger_map(paths)?;
-    let key = format!("triage:{}", record.signal_id);
+    let key = triage_request_id(&record.signal_id);
     if map.contains_key(&key) {
         return Ok(SettleOutcome::DuplicateIgnored);
     }
@@ -567,7 +577,7 @@ pub fn record_briefing_summary_usage(
                 briefing_id,
                 period,
                 period_key,
-                existing.settled_at_ms.unwrap_or(existing.reserved_at_ms),
+                existing.accounted_at_ms(),
                 existing.input_tokens,
                 existing.cost_usd,
             )?;
@@ -688,12 +698,15 @@ pub(crate) fn reserve_companion(
             return Ok(None);
         }
         let usage = summarize_entries(map.values(), now);
+        let (extra_tokens, extra_usd) =
+            durable_research::unmirrored_monthly_usage(paths, &map, now)?;
         let gate = budget::evaluate_budget_gate(
             &cfg,
             usage
                 .total_input_tokens
-                .saturating_add(usage.total_output_tokens),
-            usage.total_cost_usd,
+                .saturating_add(usage.total_output_tokens)
+                .saturating_add(extra_tokens),
+            usage.total_cost_usd.saturating_add(extra_usd),
             0,
             false,
         );
@@ -844,7 +857,7 @@ fn summarize_entries<'a>(
     };
 
     for entry in entries {
-        let ts = entry.settled_at_ms.unwrap_or(entry.reserved_at_ms);
+        let ts = entry.accounted_at_ms();
         if ts < start_ms || ts >= end_ms {
             continue;
         }

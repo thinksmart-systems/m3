@@ -160,29 +160,19 @@ fn research_runs_triage_briefings_and_notes_survive_duckdb_cleanup_and_rebuild()
     let _ = fs::remove_dir_all(&paths.repo_root);
 }
 
-#[test]
-fn legacy_duckdb_rows_are_exported_before_cleanup_and_corrupt_db_refuses_delete() {
-    let paths = temp_paths("legacy_migration");
-    let now = store::now_ms();
-
+fn seed_legacy_usage(db: &LakeDb, now: u64) -> Result<(SignalTriageRecord, CircleBriefing)> {
     // Populate ONLY legacy DuckDB tables directly (simulating a pre-P0-02 workspace).
-    let db = LakeDb::open(&paths).unwrap();
-    db.ensure_l2_schema().unwrap();
-    proactive::ensure_proactive_schema(&db.conn).unwrap();
-    db.conn
-        .execute(
-            "INSERT INTO research_runs (
+    db.ensure_l2_schema()?;
+    proactive::ensure_proactive_schema(&db.conn)?;
+    db.conn.execute(
+        "INSERT INTO research_runs (
                 run_id, ticker, trigger, focus, model, input_tokens, output_tokens,
                 cost_usd, started_at_ms, finished_at_ms, status, error, memo_path,
                 perspectives_json, citations_json
              ) VALUES ('legacy-run-1', 'AAPL', 'manual', 'Ecosystem', 'legacy-model', 5000, 1500,
                        '0.12', ?, ?, 'completed', NULL, 'workbench/memos/AAPL.md', '[]', '[]')",
-            duckdb::params![
-                i64::try_from(now).unwrap(),
-                i64::try_from(now + 1000).unwrap()
-            ],
-        )
-        .unwrap();
+        duckdb::params![i64::try_from(now)?, i64::try_from(now + 1000)?],
+    )?;
     let legacy_triage = SignalTriageRecord {
         signal_id: "legacy-sig-1".to_owned(),
         ticker: "AAPL".to_owned(),
@@ -205,7 +195,7 @@ fn legacy_duckdb_rows_are_exported_before_cleanup_and_corrupt_db_refuses_delete(
         cost_usd: Decimal::new(3, 2),
         created_at_ms: now,
     };
-    proactive::upsert_signal_triage(&db.conn, &legacy_triage).unwrap();
+    proactive::upsert_signal_triage(&db.conn, &legacy_triage)?;
     let legacy_briefing = CircleBriefing {
         briefing_id: "legacy-brief-1".to_owned(),
         period: BriefingPeriod::Weekly,
@@ -222,7 +212,64 @@ fn legacy_duckdb_rows_are_exported_before_cleanup_and_corrupt_db_refuses_delete(
         filing_deltas: vec![],
         watchdog_hits: vec![],
     };
-    proactive::upsert_circle_briefing(&db.conn, &legacy_briefing).unwrap();
+    proactive::upsert_circle_briefing(&db.conn, &legacy_briefing)?;
+    Ok((legacy_triage, legacy_briefing))
+}
+
+#[test]
+fn usage_ledger_companion_gate_counts_migrated_and_mirrored_spending_once() -> Result<()> {
+    use crate::budget::{BudgetConfig, estimate_cost_usd, save_budget_config};
+    use usage_ledger::{list_usage_entries, reserve_companion, settle_companion};
+
+    let paths = temp_paths("companion_migration");
+    let db = LakeDb::open(&paths)?;
+    let (triage, briefing) = seed_legacy_usage(&db, store::now_ms())?;
+    let mut older = triage.clone();
+    older.signal_id = "prior-month".into();
+    older.created_at_ms = proactive::utc_month_start_ms(older.created_at_ms) - 1;
+    proactive::upsert_signal_triage(&db.conn, &older)?;
+    migrate_from_conn(&paths, &db.conn)?;
+    drop(db);
+    assert!(list_usage_entries(&paths)?.is_empty());
+
+    // Migrated research (6,500), triage (400), and briefing (250) cost $0.16.
+    let reserve = |id| reserve_companion(&paths, id, "AAPL", "reader", 100, 20);
+    let mut cfg = BudgetConfig {
+        monthly_token_limit: 7_150,
+        ..Default::default()
+    };
+    save_budget_config(&paths, &cfg)?;
+    assert!(reserve("token-limit")?.is_none());
+    cfg.monthly_token_limit = 10_000;
+    cfg.monthly_budget_usd = Decimal::new(16, 2);
+    save_budget_config(&paths, &cfg)?;
+    assert!(reserve("usd-limit")?.is_none());
+    assert!(list_usage_entries(&paths)?.is_empty());
+
+    // Mirror two of the migrated tasks, leaving research only in its durable store.
+    upsert_signal_triage(&paths, None, &triage)?;
+    upsert_circle_briefing(&paths, None, &briefing)?;
+    assert_eq!(list_usage_entries(&paths)?.len(), 2);
+    cfg.monthly_token_limit = 7_150 + 120;
+    cfg.monthly_budget_usd += estimate_cost_usd(&cfg, 100, 20);
+    save_budget_config(&paths, &cfg)?;
+    assert!(reserve("exact-fit")?.is_some());
+    settle_companion(&paths, "exact-fit", &cfg, true, true, Some((100, 20)))?;
+
+    // The ledger-only companion cost and the durable-only research cost both count.
+    assert!(reserve("over-limit")?.is_none());
+    assert_eq!(list_usage_entries(&paths)?.len(), 3);
+    fs::remove_dir_all(paths.repo_root)?;
+    Ok(())
+}
+
+#[test]
+fn legacy_duckdb_rows_are_exported_before_cleanup_and_corrupt_db_refuses_delete() -> Result<()> {
+    let paths = temp_paths("legacy_migration");
+    let now = store::now_ms();
+
+    let db = LakeDb::open(&paths)?;
+    let (legacy_triage, legacy_briefing) = seed_legacy_usage(&db, now)?;
     drop(db);
 
     assert!(!research_store_dir(&paths).exists());
@@ -264,7 +311,8 @@ fn legacy_duckdb_rows_are_exported_before_cleanup_and_corrupt_db_refuses_delete(
     );
     assert!(paths.lake_parquet_dir().join("keep.parquet").exists());
 
-    let _ = fs::remove_dir_all(&paths.repo_root);
+    fs::remove_dir_all(&paths.repo_root)?;
+    Ok(())
 }
 
 #[tokio::test]
