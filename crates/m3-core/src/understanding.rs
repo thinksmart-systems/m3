@@ -475,7 +475,7 @@ fn confirm_understanding_with_mode(
         _ => None,
     };
 
-    with_understanding_write_lock(paths, || {
+    let updated = with_understanding_write_lock(paths, || {
         let mut record = load_validated_record(&path, &ticker)?
             .unwrap_or_else(|| CompanyUnderstandingRecord::empty(ticker.clone()));
         ensure!(
@@ -531,7 +531,36 @@ fn confirm_understanding_with_mode(
 
         store::write_json_atomic(&path, &record)?;
         Ok(record)
-    })
+    })?;
+
+    // Released understanding lock before touching valuation_plan lock (avoids lock-order inversion).
+    if req.understanding != UnderstandingLevel::Understood
+        || req.willing_to_own != OwnershipWillingness::Yes
+    {
+        let _ = crate::valuation_plan::pause_valuation_plan_for_review(
+            paths,
+            &ticker,
+            &format!(
+                "Owner understanding changed to {}/{} (v{})",
+                req.understanding, req.willing_to_own, updated.current_version
+            ),
+        )?;
+    } else if let Some(plan_hist) = crate::valuation_plan::load_valuation_history(paths, &ticker)?
+        && let Some(latest_plan) = plan_hist.versions.last()
+        && let Some(linked_ver) = latest_plan.waiting_plan.linked_judgment_version
+        && linked_ver != updated.current_version
+    {
+        let _ = crate::valuation_plan::pause_valuation_plan_for_review(
+            paths,
+            &ticker,
+            &format!(
+                "Linked understanding v{} was superseded by v{}",
+                linked_ver, updated.current_version
+            ),
+        )?;
+    }
+
+    Ok(updated)
 }
 
 /// Revokes the latest confirmed understanding version while preserving full immutable history.
@@ -557,7 +586,7 @@ pub fn revoke_understanding(
     let ticker = canonical.as_str().to_owned();
     let path = understanding_path(paths, &ticker)?;
 
-    with_understanding_write_lock(paths, || {
+    let updated = with_understanding_write_lock(paths, || {
         let mut record = load_validated_record(&path, &ticker)?
             .with_context(|| format!("no understanding record exists for {ticker} to revoke"))?;
         ensure!(
@@ -606,7 +635,19 @@ pub fn revoke_understanding(
 
         store::write_json_atomic(&path, &record)?;
         Ok(record)
-    })
+    })?;
+
+    // Pause any active valuation plan for this ticker now that owner understanding was revoked.
+    let _ = crate::valuation_plan::pause_valuation_plan_for_review(
+        paths,
+        &ticker,
+        &format!(
+            "Owner understanding revoked (v{}): {}",
+            updated.current_version, reason_trimmed
+        ),
+    )?;
+
+    Ok(updated)
 }
 
 /// Returns `true` ONLY when the latest immutable version is `Confirmed` by `HumanDirect`

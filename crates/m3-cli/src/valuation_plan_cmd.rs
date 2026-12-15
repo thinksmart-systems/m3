@@ -64,7 +64,9 @@ fn cmd_valuation_show(paths: &WorkspacePaths, args: &[String]) -> Result<serde_j
         .map(valuation_plan::recompute_version_scenarios)
         .transpose()?;
     let trigger = match (current, price) {
-        (Some(ver), Some(p)) => Some(valuation_plan::evaluate_plan_trigger(
+        (Some(ver), Some(p)) => Some(valuation_plan::evaluate_plan_trigger_checked(
+            paths,
+            &history.ticker,
             ver,
             p,
             store::now_ms(),

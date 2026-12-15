@@ -534,6 +534,12 @@ fn render_valuation_summary(
                     EMERALD_BG,
                     EMERALD_BORDER,
                 ),
+                Some(WaitingTrigger::AlertReached { .. }) => badge_pill(
+                    l.t("触及提前提醒价", "Alert Price Reached"),
+                    GOLD_FG,
+                    GOLD_BG,
+                    GOLD_BORDER,
+                ),
                 Some(WaitingTrigger::Waiting { .. }) => {
                     badge_pill(l.t("耐心等待中", "Waiting"), SKY_FG, SKY_BG, SKY_BORDER)
                 }
@@ -1095,12 +1101,10 @@ mod tests {
                 .waiting_reason
                 .set("Wait for better margin of safety".to_owned());
 
-            let req_v1 = editor
-                .build_save_request("AAPL", Some(2))
-                .expect("build v1");
+            let req_v1 = editor.build_save_request("AAPL", None).expect("build v1");
             assert_eq!(req_v1.expected_version, 0);
             assert_eq!(req_v1.waiting_plan.willing_price, None);
-            assert_eq!(req_v1.waiting_plan.linked_judgment_version, Some(2));
+            assert_eq!(req_v1.waiting_plan.linked_judgment_version, None);
             let v1 = valuation_plan::save_valuation_plan(&paths_clone, &req_v1).expect("save v1");
             assert_eq!(v1.version, 1);
             assert_eq!(v1.waiting_plan.willing_price, None);
@@ -1123,9 +1127,7 @@ mod tests {
             // Appending v2 with explicit owner willing price preserves v1 verbatim.
             editor.willing_price.set("85".to_owned());
             editor.alert_price.set("95".to_owned());
-            let req_v2 = editor
-                .build_save_request("AAPL", Some(2))
-                .expect("build v2");
+            let req_v2 = editor.build_save_request("AAPL", None).expect("build v2");
             assert_eq!(req_v2.expected_version, 1);
             let v2 = valuation_plan::save_valuation_plan(&paths_clone, &req_v2).expect("save v2");
             assert_eq!(v2.version, 2);

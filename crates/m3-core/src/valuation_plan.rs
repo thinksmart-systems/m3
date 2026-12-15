@@ -162,7 +162,18 @@ pub enum WaitingTrigger {
         #[serde(with = "serde_decimal_str")]
         margin_below_willing_pct: Decimal,
     },
-    /// Current price is above the owner's explicit `willing_price`; keep waiting calmly.
+    /// Current price is above `willing_price` but at or below the owner's explicit `alert_price`.
+    AlertReached {
+        #[serde(with = "serde_decimal_str")]
+        willing_price: Decimal,
+        #[serde(with = "serde_decimal_str")]
+        alert_price: Decimal,
+        #[serde(with = "serde_decimal_str")]
+        current_price: Decimal,
+        #[serde(with = "serde_decimal_str")]
+        distance_above_willing_pct: Decimal,
+    },
+    /// Current price is above the owner's explicit `willing_price` (and `alert_price`, if set).
     Waiting {
         #[serde(with = "serde_decimal_str")]
         willing_price: Decimal,
@@ -353,12 +364,174 @@ pub fn evaluate_plan_trigger(
             .context("decimal overflow computing distance percentage")?
             .round_dp(2)
             .normalize();
+        if let Some(alert_price) = version.waiting_plan.alert_price
+            && alert_price > Decimal::ZERO
+            && current_price <= alert_price
+        {
+            return Ok(WaitingTrigger::AlertReached {
+                willing_price,
+                alert_price,
+                current_price,
+                distance_above_willing_pct: pct,
+            });
+        }
         Ok(WaitingTrigger::Waiting {
             willing_price,
             current_price,
             distance_above_willing_pct: pct,
         })
     }
+}
+
+/// Workspace-aware variant of [`evaluate_plan_trigger`] that also verifies any
+/// `linked_judgment_version` is still the active, human-confirmed, owner-eligible judgment
+/// (`Understood` + `Yes`). If the linked judgment was revoked, superseded, or is no longer
+/// owner-eligible, the plan is treated as [`WaitingTrigger::PausedNeedsReview`].
+pub fn evaluate_plan_trigger_checked(
+    paths: &WorkspacePaths,
+    ticker: &str,
+    version: &ValuationPlanVersion,
+    current_price: Decimal,
+    now_ms_val: u64,
+) -> Result<WaitingTrigger> {
+    let base = evaluate_plan_trigger(version, current_price, now_ms_val)?;
+    let Some(linked_ver) = version.waiting_plan.linked_judgment_version else {
+        return Ok(base);
+    };
+    let Some(willing_price) = version.waiting_plan.willing_price else {
+        return Ok(base);
+    };
+    if matches!(
+        base,
+        WaitingTrigger::PausedNeedsReview { .. } | WaitingTrigger::Expired { .. }
+    ) {
+        return Ok(base);
+    }
+    let rec = crate::understanding::load_understanding(paths, ticker)?;
+    let still_valid = rec
+        .as_ref()
+        .is_some_and(|r| is_active_confirmed_eligible_judgment(r, linked_ver));
+    if !still_valid {
+        return Ok(WaitingTrigger::PausedNeedsReview {
+            willing_price,
+            current_price,
+        });
+    }
+    Ok(base)
+}
+
+fn is_active_confirmed_eligible_judgment(
+    rec: &crate::understanding::CompanyUnderstandingRecord,
+    version: u64,
+) -> bool {
+    crate::understanding::is_owner_eligible(rec)
+        && rec.history.last().is_some_and(|v| v.version == version)
+}
+
+fn validate_linked_judgment_version(
+    paths: &WorkspacePaths,
+    ticker: &str,
+    linked_version: u64,
+    allow_historical_for_pause: bool,
+) -> Result<()> {
+    let rec = crate::understanding::load_understanding(paths, ticker)?.with_context(|| {
+        format!(
+            "cannot link valuation plan for {ticker} to judgment v{linked_version}: no understanding record exists"
+        )
+    })?;
+    if allow_historical_for_pause {
+        ensure!(
+            rec.history.iter().any(|v| v.version == linked_version),
+            "cannot link paused valuation plan for {ticker} to non-existent judgment v{linked_version}"
+        );
+        return Ok(());
+    }
+    let matched = rec
+        .history
+        .iter()
+        .find(|v| v.version == linked_version)
+        .with_context(|| {
+            format!(
+                "cannot link valuation plan for {ticker} to non-existent judgment v{linked_version}"
+            )
+        })?;
+    ensure!(
+        matched.status == crate::understanding::JudgmentStatus::Confirmed,
+        "cannot link valuation plan for {ticker} to judgment v{linked_version} with status `{}` (must be `confirmed`)",
+        matched.status
+    );
+    ensure!(
+        matched.origin == crate::understanding::JudgmentOrigin::HumanDirect
+            && matched.confirmed_at_ms.is_some(),
+        "cannot link valuation plan for {ticker} to judgment v{linked_version}: requires human_direct confirmation"
+    );
+    ensure!(
+        matched.understanding == crate::understanding::UnderstandingLevel::Understood
+            && matched.willing_to_own == crate::understanding::OwnershipWillingness::Yes,
+        "cannot link valuation plan for {ticker} to judgment v{linked_version} ({}/{}); requires understood + yes",
+        matched.understanding,
+        matched.willing_to_own
+    );
+    ensure!(
+        rec.history
+            .last()
+            .is_some_and(|latest| latest.version == linked_version),
+        "cannot link valuation plan for {ticker} to superseded judgment v{linked_version}"
+    );
+    Ok(())
+}
+
+/// Flags an active valuation waiting plan with `needs_review = true` by appending a new immutable
+/// version, pausing it while preserving all prior versions verbatim.
+pub fn pause_valuation_plan_for_review(
+    paths: &WorkspacePaths,
+    ticker: &str,
+    reason: &str,
+) -> Result<Option<ValuationPlanVersion>> {
+    let parsed = Ticker::parse(ticker).map_err(|e| anyhow::anyhow!("{e}"))?;
+    with_valuation_lock(paths, || {
+        let Some(mut history) = load_valuation_history(paths, parsed.as_str())? else {
+            return Ok(None);
+        };
+        let Some(latest) = history.versions.last().cloned() else {
+            return Ok(None);
+        };
+        if latest.waiting_plan.needs_review {
+            return Ok(Some(latest));
+        }
+
+        let mut waiting_plan = latest.waiting_plan.clone();
+        waiting_plan.needs_review = true;
+        let trimmed_reason = reason.trim();
+        if !trimmed_reason.is_empty() {
+            if waiting_plan.waiting_reason.is_empty() {
+                waiting_plan.waiting_reason = format!("Paused for review: {trimmed_reason}");
+            } else if !waiting_plan.waiting_reason.contains(trimmed_reason) {
+                waiting_plan.waiting_reason = format!(
+                    "{} [Paused for review: {}]",
+                    waiting_plan.waiting_reason, trimmed_reason
+                );
+            }
+        }
+
+        let next_version = history
+            .current_version
+            .checked_add(1)
+            .context("valuation plan version overflow")?;
+        let version = ValuationPlanVersion {
+            version: next_version,
+            created_at_ms: now_ms(),
+            formula_description: latest.formula_description,
+            scenarios: latest.scenarios,
+            waiting_plan,
+        };
+        history.current_version = next_version;
+        history.versions.push(version.clone());
+
+        let path = valuation_plan_path(paths, parsed.as_str())?;
+        write_json_atomic(&path, &history)?;
+        Ok(Some(version))
+    })
 }
 
 /// Loads the append-only [`CompanyValuationHistory`] for `ticker` without mutating disk state.
@@ -428,6 +601,14 @@ pub fn save_valuation_plan(
         .collect::<Result<Vec<_>>>()?;
 
     let mut waiting_plan = req.waiting_plan.clone();
+    if let Some(linked_ver) = waiting_plan.linked_judgment_version {
+        validate_linked_judgment_version(
+            paths,
+            ticker.as_str(),
+            linked_ver,
+            waiting_plan.needs_review,
+        )?;
+    }
     if let Some(id) = waiting_plan.evidence_snapshot_id.as_deref() {
         let verified = crate::evidence_snapshot::verify_evidence_snapshot(paths, id)
             .with_context(|| format!("verify explicit evidence_snapshot_id `{id}`"))?;
@@ -511,6 +692,21 @@ mod tests {
     #[test]
     fn qinghe_membership_store_scenarios_willing_price_and_immutable_history() -> Result<()> {
         let paths = temp_ws("qinghe");
+
+        // Seed confirmed owner-eligible understanding v1 for QINGHE before linking `Some(1)`.
+        let _ = crate::understanding::confirm_understanding(
+            &paths,
+            &crate::understanding::ConfirmUnderstandingRequest {
+                ticker: "QINGHE".to_owned(),
+                expected_version: 0,
+                origin: crate::understanding::JudgmentOrigin::HumanDirect,
+                understanding: crate::understanding::UnderstandingLevel::Understood,
+                willing_to_own: crate::understanding::OwnershipWillingness::Yes,
+                notes: crate::understanding::SixQuestionNotes::default(),
+                change_summary: "Initial confirmed understanding".to_owned(),
+                evidence_snapshot_id: None,
+            },
+        )?;
 
         // 1. Qinghe Membership Store: 3 * 15 = 45 (conservative), 4 * 18 = 72 (base), no willing_price yet.
         let v1 = save_valuation_plan(
@@ -776,6 +972,336 @@ mod tests {
         fs::write(&path, raw.replace("\"AAPL\"", "\"MSFT\""))?;
         let err = load_valuation_history(&paths, "AAPL");
         assert!(err.is_err());
+
+        let _ = fs::remove_dir_all(&paths.repo_root);
+        Ok(())
+    }
+
+    #[test]
+    fn linked_judgment_version_rejects_missing_revoked_and_non_eligible() -> Result<()> {
+        use crate::understanding::{
+            self, ConfirmUnderstandingRequest, DraftUnderstandingRequest, JudgmentOrigin,
+            OwnershipWillingness, SixQuestionNotes, UnderstandingLevel,
+        };
+        let paths = temp_ws("linked_judgment_validation");
+
+        // 1. Non-existent judgment v999 on an empty workspace MUST be rejected.
+        let missing = save_valuation_plan(
+            &paths,
+            &SaveValuationPlanRequest {
+                ticker: "QHMS".to_owned(),
+                expected_version: 0,
+                scenarios: Vec::new(),
+                waiting_plan: OwnerWaitingPlan {
+                    willing_price: Some(Decimal::from(40)),
+                    linked_judgment_version: Some(999),
+                    ..OwnerWaitingPlan::default()
+                },
+                formula_description: None,
+            },
+        );
+        assert!(missing.is_err());
+
+        // 2. Unconfirmed draft v1 MUST be rejected.
+        let _ = understanding::save_understanding_draft(
+            &paths,
+            &DraftUnderstandingRequest {
+                ticker: "QHMS".to_owned(),
+                expected_version: 0,
+                origin: JudgmentOrigin::HumanDirect,
+                understanding: UnderstandingLevel::Understood,
+                willing_to_own: OwnershipWillingness::Yes,
+                notes: SixQuestionNotes::default(),
+                change_summary: "draft".to_owned(),
+            },
+        )?;
+        assert!(
+            save_valuation_plan(
+                &paths,
+                &SaveValuationPlanRequest {
+                    ticker: "QHMS".to_owned(),
+                    expected_version: 0,
+                    scenarios: Vec::new(),
+                    waiting_plan: OwnerWaitingPlan {
+                        willing_price: Some(Decimal::from(40)),
+                        linked_judgment_version: Some(1),
+                        ..OwnerWaitingPlan::default()
+                    },
+                    formula_description: None,
+                },
+            )
+            .is_err()
+        );
+
+        // 3. Confirmed Understood + No (v2) MUST be rejected.
+        let _ = understanding::confirm_understanding(
+            &paths,
+            &ConfirmUnderstandingRequest {
+                ticker: "QHMS".to_owned(),
+                expected_version: 1,
+                origin: JudgmentOrigin::HumanDirect,
+                understanding: UnderstandingLevel::Understood,
+                willing_to_own: OwnershipWillingness::No,
+                notes: SixQuestionNotes::default(),
+                change_summary: "not willing".to_owned(),
+                evidence_snapshot_id: None,
+            },
+        )?;
+        assert!(
+            save_valuation_plan(
+                &paths,
+                &SaveValuationPlanRequest {
+                    ticker: "QHMS".to_owned(),
+                    expected_version: 0,
+                    scenarios: Vec::new(),
+                    waiting_plan: OwnerWaitingPlan {
+                        willing_price: Some(Decimal::from(40)),
+                        linked_judgment_version: Some(2),
+                        ..OwnerWaitingPlan::default()
+                    },
+                    formula_description: None,
+                },
+            )
+            .is_err()
+        );
+
+        // 4. Confirmed Understood + Yes (v3) succeeds; revoked v3 later rejected.
+        let _ = understanding::confirm_understanding(
+            &paths,
+            &ConfirmUnderstandingRequest {
+                ticker: "QHMS".to_owned(),
+                expected_version: 2,
+                origin: JudgmentOrigin::HumanDirect,
+                understanding: UnderstandingLevel::Understood,
+                willing_to_own: OwnershipWillingness::Yes,
+                notes: SixQuestionNotes::default(),
+                change_summary: "confirmed eligible".to_owned(),
+                evidence_snapshot_id: None,
+            },
+        )?;
+        let saved = save_valuation_plan(
+            &paths,
+            &SaveValuationPlanRequest {
+                ticker: "QHMS".to_owned(),
+                expected_version: 0,
+                scenarios: Vec::new(),
+                waiting_plan: OwnerWaitingPlan {
+                    willing_price: Some(Decimal::from(40)),
+                    linked_judgment_version: Some(3),
+                    ..OwnerWaitingPlan::default()
+                },
+                formula_description: None,
+            },
+        )?;
+        assert_eq!(saved.waiting_plan.linked_judgment_version, Some(3));
+
+        // 5. Revoke v3 -> v4; linking a new plan to revoked/superseded v3 MUST fail.
+        let _ = understanding::revoke_understanding(
+            &paths,
+            "QHMS",
+            3,
+            JudgmentOrigin::HumanDirect,
+            "Core margin broke",
+        )?;
+        assert!(
+            save_valuation_plan(
+                &paths,
+                &SaveValuationPlanRequest {
+                    ticker: "QHMS".to_owned(),
+                    expected_version: 2,
+                    scenarios: Vec::new(),
+                    waiting_plan: OwnerWaitingPlan {
+                        willing_price: Some(Decimal::from(40)),
+                        linked_judgment_version: Some(3),
+                        ..OwnerWaitingPlan::default()
+                    },
+                    formula_description: None,
+                },
+            )
+            .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&paths.repo_root);
+        Ok(())
+    }
+
+    #[test]
+    fn revoking_or_changing_understanding_pauses_linked_valuation_plan() -> Result<()> {
+        use crate::understanding::{
+            self, ConfirmUnderstandingRequest, JudgmentOrigin, OwnershipWillingness,
+            SixQuestionNotes, UnderstandingLevel,
+        };
+        let paths = temp_ws("revoke_pauses_plan");
+
+        let _ = understanding::confirm_understanding(
+            &paths,
+            &ConfirmUnderstandingRequest {
+                ticker: "QHMS".to_owned(),
+                expected_version: 0,
+                origin: JudgmentOrigin::HumanDirect,
+                understanding: UnderstandingLevel::Understood,
+                willing_to_own: OwnershipWillingness::Yes,
+                notes: SixQuestionNotes::default(),
+                change_summary: "initial".to_owned(),
+                evidence_snapshot_id: None,
+            },
+        )?;
+        let v1 = save_valuation_plan(
+            &paths,
+            &SaveValuationPlanRequest {
+                ticker: "QHMS".to_owned(),
+                expected_version: 0,
+                scenarios: Vec::new(),
+                waiting_plan: OwnerWaitingPlan {
+                    willing_price: Some(Decimal::from(40)),
+                    linked_judgment_version: Some(1),
+                    ..OwnerWaitingPlan::default()
+                },
+                formula_description: None,
+            },
+        )?;
+        assert!(matches!(
+            evaluate_plan_trigger_checked(&paths, "QHMS", &v1, Decimal::from(39), now_ms())?,
+            WaitingTrigger::Triggered { .. }
+        ));
+
+        // Revoking understanding auto-pauses the valuation plan on disk AND checked eval returns PausedNeedsReview.
+        let _ = understanding::revoke_understanding(
+            &paths,
+            "QHMS",
+            1,
+            JudgmentOrigin::HumanDirect,
+            "Unit economics deteriorated",
+        )?;
+        let hist = load_valuation_history(&paths, "QHMS")?.context("history exists")?;
+        let latest = hist.versions.last().context("latest version")?;
+        assert!(latest.waiting_plan.needs_review);
+        assert!(matches!(
+            evaluate_plan_trigger_checked(&paths, "QHMS", latest, Decimal::from(39), now_ms())?,
+            WaitingTrigger::PausedNeedsReview { .. }
+        ));
+        assert!(matches!(
+            evaluate_plan_trigger_checked(&paths, "QHMS", &v1, Decimal::from(39), now_ms())?,
+            WaitingTrigger::PausedNeedsReview { .. }
+        ));
+
+        // Confirming willing_to_own = No also pauses an active plan.
+        let _ = understanding::confirm_understanding(
+            &paths,
+            &ConfirmUnderstandingRequest {
+                ticker: "COST".to_owned(),
+                expected_version: 0,
+                origin: JudgmentOrigin::HumanDirect,
+                understanding: UnderstandingLevel::Understood,
+                willing_to_own: OwnershipWillingness::Yes,
+                notes: SixQuestionNotes::default(),
+                change_summary: "eligible".to_owned(),
+                evidence_snapshot_id: None,
+            },
+        )?;
+        let _ = save_valuation_plan(
+            &paths,
+            &SaveValuationPlanRequest {
+                ticker: "COST".to_owned(),
+                expected_version: 0,
+                scenarios: Vec::new(),
+                waiting_plan: OwnerWaitingPlan {
+                    willing_price: Some(Decimal::from(500)),
+                    linked_judgment_version: Some(1),
+                    ..OwnerWaitingPlan::default()
+                },
+                formula_description: None,
+            },
+        )?;
+        let _ = understanding::confirm_understanding(
+            &paths,
+            &ConfirmUnderstandingRequest {
+                ticker: "COST".to_owned(),
+                expected_version: 1,
+                origin: JudgmentOrigin::HumanDirect,
+                understanding: UnderstandingLevel::Understood,
+                willing_to_own: OwnershipWillingness::No,
+                notes: SixQuestionNotes::default(),
+                change_summary: "changed mind".to_owned(),
+                evidence_snapshot_id: None,
+            },
+        )?;
+        let cost_hist = load_valuation_history(&paths, "COST")?.context("cost history")?;
+        let cost_latest = cost_hist.versions.last().context("cost latest")?;
+        assert!(cost_latest.waiting_plan.needs_review);
+        assert!(matches!(
+            evaluate_plan_trigger_checked(
+                &paths,
+                "COST",
+                cost_latest,
+                Decimal::from(450),
+                now_ms()
+            )?,
+            WaitingTrigger::PausedNeedsReview { .. }
+        ));
+
+        let _ = fs::remove_dir_all(&paths.repo_root);
+        Ok(())
+    }
+
+    #[test]
+    fn alert_price_triggers_independently_between_willing_and_alert() -> Result<()> {
+        let paths = temp_ws("alert_price_trigger");
+        let v1 = save_valuation_plan(
+            &paths,
+            &SaveValuationPlanRequest {
+                ticker: "QHMS".to_owned(),
+                expected_version: 0,
+                scenarios: Vec::new(),
+                waiting_plan: OwnerWaitingPlan {
+                    willing_price: Some(Decimal::from(40)),
+                    alert_price: Some(Decimal::from(42)),
+                    ..OwnerWaitingPlan::default()
+                },
+                formula_description: None,
+            },
+        )?;
+
+        // 41 is above willing (40) but <= alert (42) -> AlertReached!
+        assert_eq!(
+            evaluate_plan_trigger(&v1, Decimal::from(41), now_ms())?,
+            WaitingTrigger::AlertReached {
+                willing_price: Decimal::from(40),
+                alert_price: Decimal::from(42),
+                current_price: Decimal::from(41),
+                distance_above_willing_pct: Decimal::new(250, 2),
+            }
+        );
+        // 40 <= willing (40) -> Triggered!
+        assert!(matches!(
+            evaluate_plan_trigger(&v1, Decimal::from(40), now_ms())?,
+            WaitingTrigger::Triggered { .. }
+        ));
+        // 43 > alert (42) -> Waiting!
+        assert!(matches!(
+            evaluate_plan_trigger(&v1, Decimal::from(43), now_ms())?,
+            WaitingTrigger::Waiting { .. }
+        ));
+
+        // When willing_price is None, alert_price alone MUST NOT trigger (P3 invariant).
+        let v2 = save_valuation_plan(
+            &paths,
+            &SaveValuationPlanRequest {
+                ticker: "QHMS".to_owned(),
+                expected_version: 1,
+                scenarios: Vec::new(),
+                waiting_plan: OwnerWaitingPlan {
+                    willing_price: None,
+                    alert_price: Some(Decimal::from(42)),
+                    ..OwnerWaitingPlan::default()
+                },
+                formula_description: None,
+            },
+        )?;
+        assert_eq!(
+            evaluate_plan_trigger(&v2, Decimal::from(41), now_ms())?,
+            WaitingTrigger::NoWillingPrice
+        );
 
         let _ = fs::remove_dir_all(&paths.repo_root);
         Ok(())
