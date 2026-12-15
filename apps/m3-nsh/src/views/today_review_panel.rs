@@ -28,12 +28,20 @@ pub fn today_shared_top_shell(store: AppStore, subview: View) -> View {
         .child(
             view()
                 .flex_shrink_0()
-                .px(px(18.0))
-                .pt(px(12.0))
-                .pb(px(8.0))
+                .max_h(px(320.0))
                 .border_b_1()
                 .border_color(rgb(BORDER_HAIRLINE))
-                .child(today_review_panel(store)),
+                .flex()
+                .flex_col()
+                .child(
+                    scroll().min_h(px(0.0)).child(
+                        view()
+                            .px(px(18.0))
+                            .pt(px(12.0))
+                            .pb(px(8.0))
+                            .child(today_review_panel(store)),
+                    ),
+                ),
         )
         .child(subview)
 }
