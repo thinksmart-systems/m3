@@ -197,28 +197,38 @@ fn render_historical_judgment(j: &HistoricalJudgmentSnapshot, l: UiLang) -> View
         .text_size(px(TEXT_XS))
         .text_color(rgb(INK_SECONDARY)),
     );
-    if !j.how_it_makes_money.trim().is_empty() {
-        box_v = box_v.child(
-            text(format!(
-                "{}: {}",
-                l.t("赚钱逻辑", "How it makes money"),
-                j.how_it_makes_money.trim()
-            ))
-            .font_family(FONT_UI)
-            .text_size(px(TEXT_XS))
-            .text_color(rgb(INK_PRIMARY)),
-        );
+    for (label_zh, label_en, val) in [
+        ("赚钱逻辑", "How it makes money", &j.how_it_makes_money),
+        ("客户留存", "Why customers stay", &j.why_customers_stay),
+        (
+            "壁垒与替代难度",
+            "Why competitors can't replace",
+            &j.why_competitors_cant_replace,
+        ),
+        ("现金流向与资本配置", "Where cash goes", &j.where_cash_goes),
+        ("管理层信任", "Management trust", &j.management_trust),
+    ] {
+        if !val.trim().is_empty() {
+            box_v = box_v.child(
+                text(format!("{}: {}", l.t(label_zh, label_en), val.trim()))
+                    .font_family(FONT_UI)
+                    .text_size(px(TEXT_XS))
+                    .text_color(rgb(INK_PRIMARY)),
+            );
+        }
     }
-    if !j.why_customers_stay.trim().is_empty() {
+    if let Some(ref missing) = j.missing_knowledge
+        && !missing.trim().is_empty()
+    {
         box_v = box_v.child(
             text(format!(
                 "{}: {}",
-                l.t("客户留存", "Why customers stay"),
-                j.why_customers_stay.trim()
+                l.t("已知盲区", "Missing knowledge"),
+                missing.trim()
             ))
             .font_family(FONT_UI)
             .text_size(px(TEXT_XS))
-            .text_color(rgb(INK_PRIMARY)),
+            .text_color(rgb(GOLD_FG)),
         );
     }
     if !j.falsification_facts.is_empty() {
@@ -271,6 +281,16 @@ fn render_historical_valuation(v: &HistoricalValuationSnapshot, l: UiLang) -> Vi
         );
     }
     for sc in &v.scenarios {
+        let oe = sc
+            .input
+            .per_share_owner_earnings
+            .map(|d| d.normalize().to_string())
+            .unwrap_or_else(|| "—".to_owned());
+        let mult = sc
+            .input
+            .multiple
+            .map(|d| d.normalize().to_string())
+            .unwrap_or_else(|| "—".to_owned());
         let calc = match &sc.calculation {
             ScenarioCalculation::Computed { reference_price } => {
                 format!("ref {}", reference_price.normalize())
@@ -281,13 +301,27 @@ fn render_historical_valuation(v: &HistoricalValuationSnapshot, l: UiLang) -> Vi
         };
         box_v = box_v.child(
             text(format!(
-                "• {} ({}): {calc}",
+                "• {} ({}): OE {oe} × {mult}x → {calc}",
                 sc.input.label, sc.input.assumptions_source
             ))
             .font_family(FONT_MONO_NUM)
             .text_size(px(TEXT_XS))
             .text_color(rgb(INK_MUTED)),
         );
+        if let Some(ref capex_note) = sc.input.maintenance_capex_note
+            && !capex_note.trim().is_empty()
+        {
+            box_v = box_v.child(
+                text(format!(
+                    "  {}: {}",
+                    l.t("维护性资本开支说明", "Maintenance CapEx note"),
+                    capex_note.trim()
+                ))
+                .font_family(FONT_UI)
+                .text_size(px(TEXT_XS))
+                .text_color(rgb(INK_SECONDARY)),
+            );
+        }
     }
     box_v
 }
