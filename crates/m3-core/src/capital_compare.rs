@@ -55,6 +55,15 @@ pub struct CashflowEvent {
     pub note: Option<String>,
 }
 
+/// One dated per-share cash dividend distribution for an equity/ETF alternative.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DividendEvent {
+    /// Canonical `YYYY-MM-DD` ex-dividend date within `[start_date, end_date]`.
+    pub ex_date: String,
+    /// Non-negative cash dividend per share entitled to holders before `ex_date` cashflows.
+    pub amount_per_share: Decimal,
+}
+
 /// Market and friction inputs for one equity/ETF alternative over `[start_date, end_date]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssetPeriodInput {
@@ -65,11 +74,15 @@ pub struct AssetPeriodInput {
     /// Execution prices for dates referenced in [`CapitalCompareInputFile::cashflows`].
     #[serde(default)]
     pub price_at_cashflow: BTreeMap<String, Decimal>,
-    /// Total cash dividends per share over `[start_date, end_date]`.
-    /// `None` is treated as an explicit data gap (`missing_dividend_data`); pass `Some(0)` when
-    /// zero dividends were verified.
+    /// Aggregate cash dividends per share over `[start_date, end_date]` (valid when share count
+    /// is constant, or `Some(0)` when zero dividends were verified). When `cashflows` change the
+    /// share count and dividends are non-zero, supply `dividend_events` instead.
     #[serde(default)]
     pub dividends_per_share: Option<Decimal>,
+    /// Optional dated dividend schedule used to credit distributions strictly against shares held
+    /// on each `ex_date`. Required whenever `cashflows` are non-empty and dividends are positive.
+    #[serde(default)]
+    pub dividend_events: Vec<DividendEvent>,
     #[serde(default)]
     pub entry_fee_bps: Decimal,
     #[serde(default)]
@@ -317,6 +330,8 @@ pub fn compare_four_way_capital(
     let plan_a_outcome = evaluate_equity_option(
         plan_a.as_str(),
         request.capital_amount_usd,
+        start_date,
+        end_date,
         &sorted_cashflows,
         plan_a_input,
         request.inputs.max_quote_age_ms,
@@ -345,6 +360,8 @@ pub fn compare_four_way_capital(
     let alt_b_outcome = evaluate_equity_option(
         alt_b.as_str(),
         request.capital_amount_usd,
+        start_date,
+        end_date,
         &sorted_cashflows,
         alt_b_input,
         request.inputs.max_quote_age_ms,
@@ -373,6 +390,8 @@ pub fn compare_four_way_capital(
     let bench_outcome = evaluate_equity_option(
         benchmark.as_str(),
         request.capital_amount_usd,
+        start_date,
+        end_date,
         &sorted_cashflows,
         bench_input,
         request.inputs.max_quote_age_ms,
@@ -576,8 +595,10 @@ fn evaluate_cash_option(
     let yield_rate = annual_yield_pct / Decimal::from(PCT_MULTIPLIER);
     let days_per_year = Decimal::from(DAYS_PER_YEAR);
 
-    let mut balance = starting_capital;
-    let mut total_yield = Decimal::ZERO;
+    // Track principal and accrued simple interest separately so cashflow event boundaries never
+    // capitalize accrued interest into the interest-bearing principal.
+    let mut principal = starting_capital;
+    let mut accrued_yield = Decimal::ZERO;
     let mut prev_date = start_date;
 
     for cf in cashflows {
@@ -590,27 +611,31 @@ fn evaluate_cash_option(
             };
         };
         let elapsed_days = (cf_date - prev_date).num_days().max(0);
-        let segment_yield = balance * yield_rate * Decimal::from(elapsed_days) / days_per_year;
-        total_yield += segment_yield;
-        balance += segment_yield + cf.amount_usd;
-        if balance < Decimal::ZERO {
-            return OptionOutcome::Incomplete {
-                starting_capital_usd: starting_capital,
-                gross_contributed_capital_usd: gross_contributed,
-                net_contributed_capital_usd: net_contributed,
-                data_gaps: vec![format!("insufficient_cash_for_withdrawal:{}", cf.date)],
-            };
+        accrued_yield += principal * yield_rate * Decimal::from(elapsed_days) / days_per_year;
+        let next_principal = principal + cf.amount_usd;
+        if next_principal >= Decimal::ZERO {
+            principal = next_principal;
+        } else {
+            let deficit = -next_principal;
+            if deficit > accrued_yield {
+                return OptionOutcome::Incomplete {
+                    starting_capital_usd: starting_capital,
+                    gross_contributed_capital_usd: gross_contributed,
+                    net_contributed_capital_usd: net_contributed,
+                    data_gaps: vec![format!("insufficient_cash_for_withdrawal:{}", cf.date)],
+                };
+            }
+            principal = Decimal::ZERO;
+            accrued_yield -= deficit;
         }
         prev_date = cf_date;
     }
 
     let tail_days = (end_date - prev_date).num_days().max(0);
-    let tail_yield = balance * yield_rate * Decimal::from(tail_days) / days_per_year;
-    total_yield += tail_yield;
-    balance += tail_yield;
+    accrued_yield += principal * yield_rate * Decimal::from(tail_days) / days_per_year;
 
-    let ending_value_usd = balance.round_dp(4);
-    let cash_yield_earned_usd = total_yield.round_dp(4);
+    let ending_value_usd = (principal + accrued_yield).round_dp(4);
+    let cash_yield_earned_usd = accrued_yield.round_dp(4);
     let net_gain_usd = (ending_value_usd - net_contributed).round_dp(4);
     let total_return_pct = if gross_contributed > Decimal::ZERO {
         (net_gain_usd * Decimal::from(PCT_MULTIPLIER) / gross_contributed).round_dp(4)
@@ -632,9 +657,12 @@ fn evaluate_cash_option(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_equity_option(
     ticker: &str,
     starting_capital: Decimal,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
     cashflows: &[CashflowEvent],
     asset_input: Option<&AssetPeriodInput>,
     max_quote_age_ms: Option<u64>,
@@ -671,6 +699,32 @@ fn evaluate_equity_option(
             "{ticker}: dividends_per_share must be non-negative, got {div}"
         );
     }
+    let mut dated_dividends: Vec<(NaiveDate, usize, Decimal)> =
+        Vec::with_capacity(inp.dividend_events.len());
+    for (idx, ev) in inp.dividend_events.iter().enumerate() {
+        let d = parse_canonical_date(&ev.ex_date, "dividend_events.ex_date")?;
+        ensure!(
+            d >= start_date && d <= end_date,
+            "{ticker}: dividend ex_date {} must be within [{}..={}]",
+            ev.ex_date,
+            start_date.format("%Y-%m-%d"),
+            end_date.format("%Y-%m-%d")
+        );
+        ensure!(
+            ev.amount_per_share >= Decimal::ZERO,
+            "{ticker}: dividend amount_per_share on {} must be non-negative, got {}",
+            ev.ex_date,
+            ev.amount_per_share
+        );
+        dated_dividends.push((d, idx, ev.amount_per_share));
+    }
+    dated_dividends.sort_by_key(|(d, idx, _)| (*d, *idx));
+    if !dated_dividends.is_empty() {
+        ensure!(
+            inp.dividends_per_share.is_none_or(|d| d.is_zero()),
+            "{ticker}: specify either dividend_events or non-zero dividends_per_share, not both"
+        );
+    }
 
     let mut data_gaps = Vec::new();
     let start_price = match inp.start_price {
@@ -687,11 +741,19 @@ fn evaluate_equity_option(
             None
         }
     };
-    let dividends_per_share = match inp.dividends_per_share {
-        Some(d) => Some(d),
-        None => {
-            data_gaps.push(format!("missing_dividend_data:{ticker}"));
-            None
+    let aggregate_dps = if !dated_dividends.is_empty() {
+        Some(Decimal::ZERO)
+    } else {
+        match inp.dividends_per_share {
+            Some(d) if !cashflows.is_empty() && d > Decimal::ZERO => {
+                data_gaps.push(format!("missing_dated_dividend_schedule:{ticker}"));
+                None
+            }
+            Some(d) => Some(d),
+            None => {
+                data_gaps.push(format!("missing_dividend_data:{ticker}"));
+                None
+            }
         }
     };
     if inp.end_quote_stale {
@@ -724,7 +786,7 @@ fn evaluate_equity_option(
         });
     }
 
-    let (Some(sp), Some(ep), Some(dps)) = (start_price, end_price, dividends_per_share) else {
+    let (Some(sp), Some(ep), Some(dps)) = (start_price, end_price, aggregate_dps) else {
         return Ok(OptionOutcome::Incomplete {
             starting_capital_usd: starting_capital,
             gross_contributed_capital_usd: gross_contributed,
@@ -745,8 +807,16 @@ fn evaluate_equity_option(
     }
     let mut shares = (starting_capital - init_fee) / sp;
     let mut total_fees = init_fee;
+    let mut dividends_received = Decimal::ZERO;
+    let mut div_idx = 0usize;
 
     for cf in cashflows {
+        let cf_date = parse_canonical_date(&cf.date, "cashflow.date")?;
+        // Credit all distributions with ex_date <= cf_date before mutating shares on cf_date.
+        while div_idx < dated_dividends.len() && dated_dividends[div_idx].0 <= cf_date {
+            dividends_received += shares * dated_dividends[div_idx].2;
+            div_idx += 1;
+        }
         let Some(&cf_price) = inp.price_at_cashflow.get(&cf.date) else {
             return Ok(OptionOutcome::Incomplete {
                 starting_capital_usd: starting_capital,
@@ -772,8 +842,19 @@ fn evaluate_equity_option(
             total_fees += cf_fee;
         } else {
             let withdraw_abs = cf.amount_usd.abs();
-            let cf_fee = (withdraw_abs * inp.exit_fee_bps / bps_div) + inp.exit_fee_flat_usd;
-            let shares_needed = (withdraw_abs + cf_fee) / cf_price;
+            let exit_rate = inp.exit_fee_bps / bps_div;
+            if exit_rate >= Decimal::ONE {
+                return Ok(OptionOutcome::Incomplete {
+                    starting_capital_usd: starting_capital,
+                    gross_contributed_capital_usd: gross_contributed,
+                    net_contributed_capital_usd: net_contributed,
+                    data_gaps: vec![format!("withdrawal_fee_infeasible:{ticker}:{}", cf.date)],
+                });
+            }
+            let gross_proceeds =
+                (withdraw_abs + inp.exit_fee_flat_usd) / (Decimal::ONE - exit_rate);
+            let cf_fee = gross_proceeds - withdraw_abs;
+            let shares_needed = gross_proceeds / cf_price;
             if shares_needed > shares {
                 return Ok(OptionOutcome::Incomplete {
                     starting_capital_usd: starting_capital,
@@ -790,8 +871,14 @@ fn evaluate_equity_option(
         }
     }
 
+    while div_idx < dated_dividends.len() {
+        dividends_received += shares * dated_dividends[div_idx].2;
+        div_idx += 1;
+    }
+    if dated_dividends.is_empty() {
+        dividends_received += shares * dps;
+    }
     let gross_equity_value = shares * ep;
-    let dividends_received = shares * dps;
     let exit_fee = (gross_equity_value * inp.exit_fee_bps / bps_div) + inp.exit_fee_flat_usd;
     total_fees += exit_fee;
 
@@ -847,400 +934,5 @@ fn build_opportunity_cost_summary(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::understanding::{
-        ConfirmUnderstandingRequest, JudgmentOrigin, OwnershipWillingness, SixQuestionNotes,
-        UnderstandingLevel, confirm_understanding, revoke_understanding,
-    };
-    use crate::valuation_plan::{
-        OwnerWaitingPlan, SaveValuationPlanRequest, ValuationScenarioInput, save_valuation_plan,
-    };
-    use std::fs;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static CMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_ws(label: &str) -> WorkspacePaths {
-        let seq = CMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "m3-capital-cmp-{label}-{}-{}-{seq}",
-            std::process::id(),
-            now_ms()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        let paths = WorkspacePaths::from_root(root);
-        let _ = fs::create_dir_all(&paths.workbench_dir);
-        paths
-    }
-
-    fn sample_notes() -> SixQuestionNotes {
-        SixQuestionNotes {
-            how_it_makes_money: "Membership renewals and wholesale scale".to_owned(),
-            why_customers_stay: "Low markup trust".to_owned(),
-            why_competitors_cant_replace: "Warehouse scale + buying power".to_owned(),
-            where_cash_goes: "New clubs and special dividends".to_owned(),
-            management_trust: "Long-tenured disciplined operators".to_owned(),
-            missing_knowledge: Some("International saturation risk".to_owned()),
-            ..SixQuestionNotes::default()
-        }
-    }
-
-    fn seed_confirmed_company(
-        paths: &WorkspacePaths,
-        ticker: &str,
-        snapshot_id: Option<&str>,
-    ) -> Result<u64> {
-        let rec = confirm_understanding(
-            paths,
-            &ConfirmUnderstandingRequest {
-                ticker: ticker.to_owned(),
-                expected_version: 0,
-                understanding: UnderstandingLevel::Understood,
-                willing_to_own: OwnershipWillingness::Yes,
-                notes: sample_notes(),
-                origin: JudgmentOrigin::HumanDirect,
-                evidence_snapshot_id: snapshot_id.map(str::to_owned),
-                change_summary: "Confirmed for capital comparison test".to_owned(),
-            },
-        )?;
-        Ok(rec.current_version)
-    }
-
-    fn seed_bound_plan(paths: &WorkspacePaths, ticker: &str, judgment_version: u64) -> Result<u64> {
-        let ver = save_valuation_plan(
-            paths,
-            &SaveValuationPlanRequest {
-                ticker: ticker.to_owned(),
-                expected_version: 0,
-                scenarios: vec![ValuationScenarioInput {
-                    label: "conservative".to_owned(),
-                    per_share_owner_earnings: Some(Decimal::from(5)),
-                    multiple: Some(Decimal::from(15)),
-                    assumptions_source: "FY2025 10-K".to_owned(),
-                    maintenance_capex_note: None,
-                }],
-                waiting_plan: OwnerWaitingPlan {
-                    willing_price: Some(Decimal::from(100)),
-                    alert_price: Some(Decimal::from(105)),
-                    waiting_reason: "Margin of safety".to_owned(),
-                    linked_judgment_version: Some(judgment_version),
-                    ..OwnerWaitingPlan::default()
-                },
-                formula_description: None,
-            },
-        )?;
-        Ok(ver.version)
-    }
-
-    fn asset_input(start: i64, end: i64, div: i64, fee_bps: i64) -> AssetPeriodInput {
-        AssetPeriodInput {
-            start_price: Some(Decimal::from(start)),
-            end_price: Some(Decimal::from(end)),
-            price_at_cashflow: BTreeMap::new(),
-            dividends_per_share: Some(Decimal::from(div)),
-            entry_fee_bps: Decimal::from(fee_bps),
-            entry_fee_flat_usd: Decimal::ZERO,
-            exit_fee_bps: Decimal::from(fee_bps),
-            exit_fee_flat_usd: Decimal::ZERO,
-            end_quote_stale: false,
-            end_quote_timestamp_ms: Some(1_767_225_600_000),
-            source_note: Some("test fixture".to_owned()),
-        }
-    }
-
-    fn seed_evidence_snapshot(paths: &WorkspacePaths, ticker: &str) -> Result<String> {
-        let report: crate::model::MungerReport = serde_json::from_value(serde_json::json!({
-            "schema_version": crate::calculator::REPORT_SCHEMA_VERSION,
-            "computed_at_ms": now_ms(),
-            "ticker": ticker,
-            "name": format!("{ticker} Corp"),
-            "bucket": "core",
-            "source": "sec_edgar",
-            "currency": "USD",
-            "circle": "Quality",
-            "assumptions": {
-                "multiple_low": "12",
-                "multiple_high": "18",
-                "target_return_pct": "15",
-                "expected_growth_pct": "8"
-            },
-            "annual_rows": [],
-            "warnings": [],
-            "status": "wait",
-            "provenance_summary": [],
-        }))?;
-        let snap = crate::evidence_snapshot::capture_evidence_snapshot(paths, &report)?;
-        Ok(snap.snapshot_id)
-    }
-
-    #[test]
-    fn four_way_comparison_applies_identical_capital_cashflows_fees_dividends_and_stays_read_only()
-    -> Result<()> {
-        let paths = temp_ws("four-way-complete");
-        let snap_a = seed_evidence_snapshot(&paths, "COST")?;
-        let snap_b = seed_evidence_snapshot(&paths, "BRK.B")?;
-        let jv_a = seed_confirmed_company(&paths, "COST", Some(&snap_a))?;
-        let pv_a = seed_bound_plan(&paths, "COST", jv_a)?;
-        let jv_b = seed_confirmed_company(&paths, "BRK.B", Some(&snap_b))?;
-
-        let journal_before = fs::read(paths.journal_path()).ok();
-        let watchlist_before = fs::read(paths.watchlist_path()).ok();
-
-        let mut cost_in = asset_input(100, 120, 4, 10); // 10 bps entry/exit
-        cost_in
-            .price_at_cashflow
-            .insert("2025-07-01".to_owned(), Decimal::from(110));
-        let mut brk_in = asset_input(200, 250, 0, 10);
-        brk_in
-            .price_at_cashflow
-            .insert("2025-07-01".to_owned(), Decimal::from(220));
-        let mut spy_in = asset_input(500, 550, 6, 5);
-        spy_in
-            .price_at_cashflow
-            .insert("2025-07-01".to_owned(), Decimal::from(525));
-
-        let mut assets = BTreeMap::new();
-        assets.insert("COST".to_owned(), cost_in);
-        assets.insert("BRK.B".to_owned(), brk_in);
-        assets.insert("SPY".to_owned(), spy_in);
-
-        let report = compare_four_way_capital(
-            &paths,
-            &CapitalCompareRequest {
-                capital_amount_usd: Decimal::from(10_000),
-                start_date: "2025-01-01".to_owned(),
-                end_date: "2026-01-01".to_owned(),
-                plan_a_ticker: "COST".to_owned(),
-                alt_b_ticker: "BRK.B".to_owned(),
-                benchmark_ticker: "SPY".to_owned(),
-                inputs: CapitalCompareInputFile {
-                    cash: CashOptionInput {
-                        annual_yield_pct: Decimal::from(4),
-                        source_note: Some("T-bill 4%".to_owned()),
-                    },
-                    assets,
-                    cashflows: vec![CashflowEvent {
-                        date: "2025-07-01".to_owned(),
-                        amount_usd: Decimal::from(2_000),
-                        note: Some("Mid-year contribution".to_owned()),
-                    }],
-                    max_quote_age_ms: Some(86_400_000),
-                    as_of_ms: Some(1_767_225_600_000),
-                },
-            },
-        )?;
-
-        assert!(report.mutually_exclusive);
-        assert!(report.read_only_verified);
-        assert!(report.combined_return_prohibited);
-        assert_eq!(report.options.len(), 4);
-
-        // Every option starts with the exact same 10,000 + 2,000 = 12,000 contributed capital.
-        for opt in &report.options {
-            match &opt.outcome {
-                OptionOutcome::Complete {
-                    starting_capital_usd,
-                    gross_contributed_capital_usd,
-                    net_contributed_capital_usd,
-                    ending_value_usd,
-                    ..
-                } => {
-                    assert_eq!(*starting_capital_usd, Decimal::from(10_000));
-                    assert_eq!(*gross_contributed_capital_usd, Decimal::from(12_000));
-                    assert_eq!(*net_contributed_capital_usd, Decimal::from(12_000));
-                    assert!(*ending_value_usd > Decimal::from(12_000));
-                }
-                OptionOutcome::Incomplete { data_gaps, .. } => {
-                    bail!(
-                        "unexpected incomplete option {:?}: {:?}",
-                        opt.kind,
-                        data_gaps
-                    );
-                }
-            }
-        }
-
-        // Plan A carries bound plan version + snapshot + explicit fees & dividends.
-        let plan_a = &report.options[1];
-        assert_eq!(plan_a.kind, CapitalOptionKind::OriginalPlanA);
-        assert!(plan_a.allocation_eligible);
-        assert_eq!(plan_a.judgment_version, Some(jv_a));
-        assert_eq!(plan_a.plan_version, Some(pv_a));
-        assert_eq!(
-            plan_a.evidence_snapshot_id.as_deref(),
-            Some(snap_a.as_str())
-        );
-        if let OptionOutcome::Complete {
-            fees_paid_usd,
-            dividends_received_usd,
-            ..
-        } = &plan_a.outcome
-        {
-            assert!(
-                *fees_paid_usd > Decimal::ZERO,
-                "fees must be accounted separately"
-            );
-            assert!(
-                *dividends_received_usd > Decimal::ZERO,
-                "dividends must be accounted separately"
-            );
-        }
-
-        // Company B carries confirmed understanding version + snapshot.
-        let alt_b = &report.options[2];
-        assert_eq!(alt_b.kind, CapitalOptionKind::AlternativeCompanyB);
-        assert!(alt_b.allocation_eligible);
-        assert_eq!(alt_b.judgment_version, Some(jv_b));
-        assert_eq!(alt_b.evidence_snapshot_id.as_deref(), Some(snap_b.as_str()));
-
-        // Benchmark is strictly NOT allocation-eligible.
-        let bench = &report.options[3];
-        assert_eq!(bench.kind, CapitalOptionKind::BroadIndexBenchmark);
-        assert!(!bench.allocation_eligible);
-
-        // Opportunity cost summary computes pairwise differences (never stacked sums).
-        assert!(
-            report
-                .opportunity_cost_summary
-                .plan_a_minus_cash_usd
-                .is_some()
-        );
-        assert!(
-            report
-                .opportunity_cost_summary
-                .alt_b_minus_plan_a_usd
-                .is_some()
-        );
-        assert!(
-            report
-                .opportunity_cost_summary
-                .plan_a_minus_benchmark_usd
-                .is_some()
-        );
-
-        // Strict read-only invariant: journal and watchlist files are completely untouched.
-        assert_eq!(fs::read(paths.journal_path()).ok(), journal_before);
-        assert_eq!(fs::read(paths.watchlist_path()).ok(), watchlist_before);
-
-        let _ = fs::remove_dir_all(&paths.repo_root);
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_unconfirmed_or_revoked_company_a_or_b() -> Result<()> {
-        let paths = temp_ws("reject-unconfirmed");
-        let jv_a = seed_confirmed_company(&paths, "COST", None)?;
-        let _ = seed_bound_plan(&paths, "COST", jv_a)?;
-
-        // Company B has NO confirmed understanding -> must fail closed.
-        let mut assets = BTreeMap::new();
-        assets.insert("COST".to_owned(), asset_input(100, 110, 1, 0));
-        assets.insert("MSFT".to_owned(), asset_input(300, 330, 2, 0));
-        assets.insert("SPY".to_owned(), asset_input(500, 520, 5, 0));
-
-        let req = CapitalCompareRequest {
-            capital_amount_usd: Decimal::from(5_000),
-            start_date: "2025-01-01".to_owned(),
-            end_date: "2025-12-31".to_owned(),
-            plan_a_ticker: "COST".to_owned(),
-            alt_b_ticker: "MSFT".to_owned(),
-            benchmark_ticker: "SPY".to_owned(),
-            inputs: CapitalCompareInputFile {
-                assets: assets.clone(),
-                ..CapitalCompareInputFile::default()
-            },
-        };
-        let err_b = compare_four_way_capital(&paths, &req);
-        assert!(err_b.is_err(), "unconfirmed alt_b must be rejected");
-
-        // Confirm MSFT, then revoke COST -> Plan A must now be rejected.
-        let _ = seed_confirmed_company(&paths, "MSFT", None)?;
-        let _ = revoke_understanding(
-            &paths,
-            "COST",
-            jv_a,
-            JudgmentOrigin::HumanDirect,
-            "Thesis invalidated",
-        )?;
-        let err_a = compare_four_way_capital(&paths, &req);
-        assert!(err_a.is_err(), "revoked plan_a must be rejected");
-
-        let _ = fs::remove_dir_all(&paths.repo_root);
-        Ok(())
-    }
-
-    #[test]
-    fn missing_or_stale_quote_returns_incomplete_with_explicit_gaps_without_substituting_cost()
-    -> Result<()> {
-        let paths = temp_ws("incomplete-gaps");
-        let jv_a = seed_confirmed_company(&paths, "COST", None)?;
-        let _ = seed_bound_plan(&paths, "COST", jv_a)?;
-        let _ = seed_confirmed_company(&paths, "BRK.B", None)?;
-
-        let mut stale_cost = asset_input(100, 115, 2, 0);
-        stale_cost.end_quote_timestamp_ms = Some(1_000); // far older than max_quote_age_ms
-        let missing_end_brk = AssetPeriodInput {
-            start_price: Some(Decimal::from(200)),
-            end_price: None,
-            dividends_per_share: None,
-            ..AssetPeriodInput::default()
-        };
-        let mut assets = BTreeMap::new();
-        assets.insert("COST".to_owned(), stale_cost);
-        assets.insert("BRK.B".to_owned(), missing_end_brk);
-        assets.insert("SPY".to_owned(), asset_input(500, 540, 5, 0));
-
-        let report = compare_four_way_capital(
-            &paths,
-            &CapitalCompareRequest {
-                capital_amount_usd: Decimal::from(10_000),
-                start_date: "2025-01-01".to_owned(),
-                end_date: "2025-12-31".to_owned(),
-                plan_a_ticker: "COST".to_owned(),
-                alt_b_ticker: "BRK.B".to_owned(),
-                benchmark_ticker: "SPY".to_owned(),
-                inputs: CapitalCompareInputFile {
-                    assets,
-                    max_quote_age_ms: Some(3_600_000),
-                    as_of_ms: Some(1_767_225_600_000),
-                    ..CapitalCompareInputFile::default()
-                },
-            },
-        )?;
-
-        match &report.options[1].outcome {
-            OptionOutcome::Incomplete { data_gaps, .. } => {
-                assert!(
-                    data_gaps.iter().any(|g| g.contains("stale_end_quote:COST")),
-                    "expected stale_end_quote gap, got {data_gaps:?}"
-                );
-            }
-            OptionOutcome::Complete { .. } => bail!("stale COST quote must be Incomplete"),
-        }
-        match &report.options[2].outcome {
-            OptionOutcome::Incomplete { data_gaps, .. } => {
-                assert!(
-                    data_gaps
-                        .iter()
-                        .any(|g| g.contains("missing_end_price:BRK.B"))
-                );
-                assert!(
-                    data_gaps
-                        .iter()
-                        .any(|g| g.contains("missing_dividend_data:BRK.B"))
-                );
-            }
-            OptionOutcome::Complete { .. } => bail!("missing BRK.B quote must be Incomplete"),
-        }
-        assert!(
-            report
-                .opportunity_cost_summary
-                .alt_b_minus_plan_a_usd
-                .is_none()
-        );
-
-        let _ = fs::remove_dir_all(&paths.repo_root);
-        Ok(())
-    }
-}
+#[path = "capital_compare_tests.rs"]
+mod tests;
