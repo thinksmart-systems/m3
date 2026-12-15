@@ -20,6 +20,11 @@ keys/
 *.sqlite
 *.sqlite3
 
+# Local simulated account and its atomic write artifacts
+/workbench/paper_ledger.json
+/workbench/.paper_ledger.lock
+/workbench/.paper_ledger.json.*.tmp
+
 # Logs & Runtime Artifacts
 logs/
 *.log

@@ -45,6 +45,7 @@ pub mod model;
 pub mod operating_monitor;
 pub mod operating_monitor_auto;
 pub mod operating_monitor_classify;
+pub mod paper_ledger;
 pub mod proactive;
 pub mod research;
 pub mod starter;

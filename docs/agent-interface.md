@@ -121,6 +121,21 @@ m3 monitor auto-check QHMS --no-pause-plan
 m3 monitor auto-check QHMS
 ```
 
+#### `m3 ledger` 有限资金模拟买入与对账（D5）
+
+```text
+m3 ledger init --cash <USD>
+m3 ledger buy <TICKER> --shares <N> --price <USD> --fee <USD> --quote-date <YYYY-MM-DD> --idempotency-key <KEY>
+m3 ledger reconcile
+```
+
+- `init` 只允许一次，期初美元现金须为正。模拟账户独立保存在受保护的 `workbench/paper_ledger.json`，不从 `journal.json` 回填成交。仅提供本地 CLI，不新增 MCP 工具。
+- `buy` 要求当前估值计划关联本人仍有效的「看懂且愿意拥有」确认，计划未暂停、未过期，成交价不高于本人愿付价。仅有提醒价不能买入。份数与价格须为正，手续费须显式传入且非负。金额和份数按精确 Decimal 字符串返回，精度不足时拒绝入账。
+- `--price` 和 `--quote-date` 必须匹配同一标的最新本地美元行情及其市场交易日。先用 `m3 valuation show <TICKER>` 检查缓存。行情时间须在计划创建与实际执行之间，距执行最多 10 天，沿用内核行情时效规则。缺行情、未来行情、错过的触发或计划前的行情均不能补单。执行时间由内核记录。
+- 每个事件使用一个账户内唯一的 `--idempotency-key`。重试返回原 `data.fill`、`data.duplicate=true` 和当前余额，不重复扣款或加仓。并发买入串行核对余额，含费超过可用现金报 `InsufficientCash`，补造历史成交报 `NoRetroactiveFill`。撤销本人确认只阻止新增，不自动卖出。
+- `reconcile` 从期初现金减去逐笔成交额和费用，并按标的重算份数，返回 `data.current_cash`、`data.positions` 和 `data.fills`。账实不符即报错并停止新增，保留原文件供复查。可由成交记录中的计划版本和判断版本回查原始依据。
+- `data.scope_note` 标明 D5 仅交付 P8 首笔模拟买入和对账。分红、拆股、卖出、退市和跨期归因仍待后续交付。
+
 #### `m3 monitor` 经营前提与披露证据
 
 `define` 向 `workbench/operating_conditions/<TICKER>.json` 追加条件，同一公司不可重用 ID。`--linked-judgment-version` 可选，仅记录本人提供的版本号，不核验或修改本人判断。`list` 返回 `data.conditions`。

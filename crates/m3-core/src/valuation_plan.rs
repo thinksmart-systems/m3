@@ -296,7 +296,7 @@ pub fn valuation_plan_path(paths: &WorkspacePaths, ticker: &str) -> Result<PathB
     Ok(valuation_plans_dir(paths).join(format!("{safe}.json")))
 }
 
-fn check_no_symlink_components(base: &Path, rel: &Path) -> Result<()> {
+pub(crate) fn check_no_symlink_components(base: &Path, rel: &Path) -> Result<()> {
     let mut cursor = base.to_path_buf();
     for component in rel.components() {
         cursor.push(component);
@@ -315,16 +315,17 @@ fn check_no_symlink_components(base: &Path, rel: &Path) -> Result<()> {
     Ok(())
 }
 
-fn with_valuation_lock<T>(paths: &WorkspacePaths, op: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn with_valuation_lock<T>(
+    paths: &WorkspacePaths,
+    op: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     let _in_proc = VALUATION_STORE_MUTEX
         .get_or_init(|| Mutex::new(()))
         .lock()
         .map_err(|_| anyhow::anyhow!("valuation plan store mutex poisoned"))?;
     let dir = valuation_plans_dir(paths);
-    check_no_symlink_components(
-        &paths.repo_root,
-        &PathBuf::from("workbench").join(VALUATION_PLANS_SUBDIR),
-    )?;
+    let rel = Path::new("workbench").join(VALUATION_PLANS_SUBDIR);
+    check_no_symlink_components(&paths.repo_root, &rel)?;
     fs::create_dir_all(&dir)
         .with_context(|| format!("create valuation plans dir {}", dir.display()))?;
     let lock_path = dir.join(".store.lock");

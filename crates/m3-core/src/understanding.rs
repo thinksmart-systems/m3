@@ -42,7 +42,7 @@ pub const UNDERSTANDING_SUBDIR: &str = "understanding";
 
 static UNDERSTANDING_WRITE_MUTEX: Mutex<()> = Mutex::new(());
 
-fn with_understanding_write_lock<T>(
+pub(crate) fn with_understanding_write_lock<T>(
     paths: &WorkspacePaths,
     op: impl FnOnce() -> Result<T>,
 ) -> Result<T> {

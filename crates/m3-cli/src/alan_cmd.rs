@@ -1,0 +1,814 @@
+use super::parse_usize_flag;
+use anyhow::{Context, Result, ensure};
+use m3_core::{
+    UiLang, alan_connection,
+    alan_interrogator::{self, AlanScope},
+    alan_session, app_config,
+    app_control::{self, AppControlRequest},
+    industry, research,
+    store::{self, WorkspacePaths},
+};
+use serde_json::json;
+use std::{path::Path, time::Duration};
+
+pub(crate) const MAX_ALAN_TIMEOUT_SECS: usize = 600;
+pub(crate) const DEFAULT_ALAN_TIMEOUT_SECS: u64 = 120;
+pub(crate) const MAX_APP_TIMEOUT_SECS: usize = 120;
+
+pub(crate) fn parse_alan_scope(raw: &str) -> Result<AlanScope> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty(),
+        "scope cannot be empty; expected company:TICKER | industry:SLUG | briefing:latest | portfolio"
+    );
+    if trimmed.eq_ignore_ascii_case("portfolio") {
+        return Ok(AlanScope::Portfolio);
+    }
+    if trimmed.eq_ignore_ascii_case("briefing") {
+        return Ok(AlanScope::Briefing("latest".to_owned()));
+    }
+    let Some((prefix, rest)) = trimmed.split_once(':') else {
+        anyhow::bail!(
+            "invalid scope `{trimmed}`; expected company:TICKER | industry:SLUG | briefing:latest | portfolio"
+        );
+    };
+    let val = rest.trim();
+    match prefix.trim().to_ascii_lowercase().as_str() {
+        "company" => {
+            ensure!(
+                !val.is_empty(),
+                "company scope requires a non-empty ticker (e.g. company:COST)"
+            );
+            Ok(AlanScope::Company(val.to_ascii_uppercase()))
+        }
+        "industry" => {
+            ensure!(
+                !val.is_empty(),
+                "industry scope requires a non-empty slug (e.g. industry:retail)"
+            );
+            Ok(AlanScope::Industry(val.to_owned()))
+        }
+        "briefing" => {
+            let id = if val.is_empty() { "latest" } else { val };
+            Ok(AlanScope::Briefing(id.to_owned()))
+        }
+        _ => anyhow::bail!(
+            "invalid scope `{trimmed}`; expected company:TICKER | industry:SLUG | briefing:latest | portfolio"
+        ),
+    }
+}
+
+pub(crate) fn format_alan_scope_token(scope: &AlanScope) -> String {
+    match scope.normalized() {
+        AlanScope::Company(t) => format!("company:{t}"),
+        AlanScope::Industry(s) => format!("industry:{s}"),
+        AlanScope::Briefing(id) => format!("briefing:{id}"),
+        AlanScope::Portfolio => "portfolio".to_owned(),
+    }
+}
+
+pub(crate) fn parse_ui_lang(raw: &str) -> Result<UiLang> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "zh" | "zh-cn" | "cn" => Ok(UiLang::Zh),
+        "en" | "en-us" => Ok(UiLang::En),
+        _ => anyhow::bail!("invalid language `{raw}`; expected `zh` or `en`"),
+    }
+}
+
+pub(super) fn cmd_alan_standalone(args: &[String]) -> Result<serde_json::Value> {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let rest = args.get(1..).unwrap_or(&[]);
+    match sub {
+        "status" => {
+            if let Some(unexpected) = rest.first() {
+                anyhow::bail!("unknown alan status argument: {unexpected}");
+            }
+            execute_alan_status()
+        }
+        "test" => cmd_alan_test(rest),
+        _ => anyhow::bail!(
+            "usage: m3 alan <status|test [--profile ID]|ask --scope SCOPE \"QUESTION\" [--lang zh|en] [--timeout SECS]|session <show|clear> --scope SCOPE>"
+        ),
+    }
+}
+
+pub(super) fn cmd_alan(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value> {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let rest = args.get(1..).unwrap_or(&[]);
+    match sub {
+        "status" | "test" => cmd_alan_standalone(args),
+        "ask" => cmd_alan_ask(paths, rest),
+        "session" => cmd_alan_session(paths, rest),
+        _ => anyhow::bail!(
+            "usage: m3 alan <status|test [--profile ID]|ask --scope SCOPE \"QUESTION\" [--lang zh|en] [--timeout SECS]|session <show|clear> --scope SCOPE>"
+        ),
+    }
+}
+
+fn cmd_alan_test(args: &[String]) -> Result<serde_json::Value> {
+    let mut profile_id: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--profile" => {
+                i += 1;
+                let raw = args.get(i).context("--profile requires profile ID")?.trim();
+                ensure!(!raw.is_empty(), "--profile cannot be empty");
+                profile_id = Some(raw.to_owned());
+            }
+            other => anyhow::bail!("unknown alan test flag: {other}"),
+        }
+        i += 1;
+    }
+    execute_alan_test(profile_id.as_deref())
+}
+
+fn cmd_alan_ask(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value> {
+    let mut scope: Option<AlanScope> = None;
+    let mut question: Option<String> = None;
+    let mut lang: Option<UiLang> = None;
+    let mut timeout_secs: u64 = DEFAULT_ALAN_TIMEOUT_SECS;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--scope" => {
+                i += 1;
+                let raw = args.get(i).context("--scope requires scope value")?;
+                scope = Some(parse_alan_scope(raw)?);
+            }
+            "--lang" => {
+                i += 1;
+                let raw = args.get(i).context("--lang requires `zh` or `en`")?;
+                lang = Some(parse_ui_lang(raw)?);
+            }
+            "--timeout" => {
+                timeout_secs =
+                    parse_usize_flag(args, &mut i, "--timeout", 1, MAX_ALAN_TIMEOUT_SECS)? as u64;
+            }
+            other if other.starts_with('-') => {
+                anyhow::bail!("unknown alan ask flag: {other}");
+            }
+            text => {
+                ensure!(
+                    question.is_none(),
+                    "unexpected extra argument `{text}`; quote multi-word questions"
+                );
+                let trimmed = text.trim();
+                ensure!(!trimmed.is_empty(), "question cannot be empty");
+                question = Some(trimmed.to_owned());
+            }
+        }
+        i += 1;
+    }
+
+    let scope = scope.context(
+        "usage: m3 alan ask --scope <company:TICKER|industry:SLUG|briefing:latest|portfolio> \"<QUESTION>\" [--lang zh|en] [--timeout SECS]",
+    )?;
+    let question = question.context(
+        "usage: m3 alan ask --scope <company:TICKER|industry:SLUG|briefing:latest|portfolio> \"<QUESTION>\" [--lang zh|en] [--timeout SECS]",
+    )?;
+    let resolved_lang = lang.unwrap_or_else(app_config::read_ui_language);
+    execute_alan_ask(paths, &scope, resolved_lang, &question, timeout_secs)
+}
+
+fn cmd_alan_session(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value> {
+    let (sub, rest) = match args.first().map(String::as_str) {
+        Some(first) if !first.starts_with('-') => (first, &args[1..]),
+        _ => ("show", args),
+    };
+    let mut scope: Option<AlanScope> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--scope" => {
+                i += 1;
+                let raw = rest.get(i).context("--scope requires scope value")?;
+                scope = Some(parse_alan_scope(raw)?);
+            }
+            other => anyhow::bail!("unknown alan session flag: {other}"),
+        }
+        i += 1;
+    }
+    let scope = scope.context("usage: m3 alan session <show|clear> --scope <SCOPE>")?;
+    match sub {
+        "show" => execute_alan_session_show(paths, &scope),
+        "clear" => execute_alan_session_clear(paths, &scope),
+        _ => anyhow::bail!("usage: m3 alan session <show|clear> --scope <SCOPE>"),
+    }
+}
+
+pub(crate) fn execute_alan_status() -> Result<serde_json::Value> {
+    let status = alan_connection::list_alan_connection_status()?;
+    Ok(alan_status_payload(&status))
+}
+
+pub(crate) fn alan_status_payload(
+    status: &alan_connection::AlanConnectionStatus,
+) -> serde_json::Value {
+    let active = status.active_profile().cloned();
+    json!({
+        "schema_version": 1,
+        "ok": true,
+        "data": {
+            "default_profile": status.default_profile,
+            "active_profile": active,
+            "profiles": status.profiles,
+        }
+    })
+}
+
+pub(crate) fn execute_alan_test(profile_id: Option<&str>) -> Result<serde_json::Value> {
+    let result = alan_connection::test_alan_connection(profile_id)?;
+    Ok(json!({
+        "schema_version": 1,
+        "ok": true,
+        "data": result,
+    }))
+}
+
+pub(crate) fn execute_alan_ask(
+    paths: &WorkspacePaths,
+    scope: &AlanScope,
+    lang: UiLang,
+    question: &str,
+    timeout_secs: u64,
+) -> Result<serde_json::Value> {
+    let reply = alan_interrogator::ask_scoped_blocking(
+        paths,
+        scope,
+        lang,
+        question,
+        Duration::from_secs(timeout_secs),
+    )?;
+    Ok(json!({
+        "schema_version": 1,
+        "ok": true,
+        "data": reply,
+    }))
+}
+
+pub(crate) fn execute_alan_session_show(
+    paths: &WorkspacePaths,
+    scope: &AlanScope,
+) -> Result<serde_json::Value> {
+    let norm = scope.normalized();
+    let path = alan_session::alan_session_path(paths, &norm);
+    let session = alan_session::load_alan_session(paths, &norm);
+    Ok(json!({
+        "schema_version": 1,
+        "ok": true,
+        "data": {
+            "session_path": path.display().to_string(),
+            "exists": path.exists(),
+            "message_count": session.messages.len(),
+            "session": session,
+        }
+    }))
+}
+
+pub(crate) fn execute_alan_session_clear(
+    paths: &WorkspacePaths,
+    scope: &AlanScope,
+) -> Result<serde_json::Value> {
+    let norm = scope.normalized();
+    let path = alan_session::alan_session_path(paths, &norm);
+    let cleared = alan_session::clear_alan_session(paths, &norm)?;
+    Ok(json!({
+        "schema_version": 1,
+        "ok": true,
+        "data": {
+            "scope": norm,
+            "scope_key": norm.scope_key(),
+            "session_path": path.display().to_string(),
+            "cleared": cleared,
+        }
+    }))
+}
+
+pub(crate) fn parse_workspace_tab(raw: &str) -> Result<String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    ensure!(
+        matches!(
+            normalized.as_str(),
+            "inbox" | "universe" | "industry" | "baskets" | "journal" | "settings"
+        ),
+        "invalid tab `{raw}`; expected inbox|universe|industry|baskets|journal|settings"
+    );
+    Ok(normalized)
+}
+
+pub(crate) fn parse_alan_stage_mode(raw: &str) -> Result<String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    ensure!(
+        matches!(normalized.as_str(), "closed" | "split" | "immersive"),
+        "invalid mode `{raw}`; expected closed|split|immersive"
+    );
+    Ok(normalized)
+}
+
+pub(crate) fn parse_alan_canvas_tab(raw: &str) -> Result<String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    ensure!(
+        matches!(normalized.as_str(), "interrogate" | "feynman"),
+        "invalid Alan tab `{raw}`; expected interrogate|feynman"
+    );
+    Ok(normalized)
+}
+
+fn parse_bool_token(raw: &str, flag: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        _ => anyhow::bail!("invalid {flag} boolean `{raw}`; expected true|false"),
+    }
+}
+
+pub(super) fn cmd_app(args: &[String]) -> Result<serde_json::Value> {
+    let sub = args.first().map(String::as_str).unwrap_or("state");
+    let rest = args.get(1..).unwrap_or(&[]);
+    match sub {
+        "ping" => {
+            let timeout_secs = parse_app_timeout_only(rest, "ping")?;
+            execute_app_control(&AppControlRequest::Ping, timeout_secs)
+        }
+        "state" => {
+            let timeout_secs = parse_app_timeout_only(rest, "state")?;
+            execute_app_control(&AppControlRequest::GetState, timeout_secs)
+        }
+        "navigate" => cmd_app_navigate(rest),
+        "alan" => cmd_app_alan(rest),
+        "action" => cmd_app_action(rest),
+        "screenshot" => cmd_app_screenshot(rest),
+        _ => anyhow::bail!("usage: m3 app <ping|state|navigate|alan|action|screenshot> [OPTIONS]"),
+    }
+}
+
+fn parse_app_timeout_only(args: &[String], sub: &str) -> Result<u64> {
+    let mut timeout_secs = app_control::DEFAULT_APP_CONTROL_TIMEOUT.as_secs();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--timeout" => {
+                timeout_secs =
+                    parse_usize_flag(args, &mut i, "--timeout", 1, MAX_APP_TIMEOUT_SECS)? as u64;
+            }
+            other => anyhow::bail!("unknown app {sub} flag: {other}"),
+        }
+        i += 1;
+    }
+    Ok(timeout_secs)
+}
+
+fn cmd_app_navigate(args: &[String]) -> Result<serde_json::Value> {
+    let mut tab: Option<String> = None;
+    let mut ticker: Option<String> = None;
+    let mut industry: Option<String> = None;
+    let mut timeout_secs = app_control::DEFAULT_APP_CONTROL_TIMEOUT.as_secs();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tab" => {
+                i += 1;
+                let raw = args.get(i).context("--tab requires workspace tab name")?;
+                tab = Some(parse_workspace_tab(raw)?);
+            }
+            "--ticker" => {
+                i += 1;
+                let raw = args.get(i).context("--ticker requires symbol or \"\"")?;
+                let trimmed = raw.trim();
+                ticker = Some(if trimmed.is_empty() {
+                    String::new()
+                } else {
+                    trimmed.to_ascii_uppercase()
+                });
+            }
+            "--industry" => {
+                i += 1;
+                let raw = args.get(i).context("--industry requires slug")?.trim();
+                ensure!(!raw.is_empty(), "--industry cannot be empty");
+                industry = Some(raw.to_owned());
+            }
+            "--timeout" => {
+                timeout_secs =
+                    parse_usize_flag(args, &mut i, "--timeout", 1, MAX_APP_TIMEOUT_SECS)? as u64;
+            }
+            other => anyhow::bail!("unknown app navigate flag: {other}"),
+        }
+        i += 1;
+    }
+
+    ensure!(
+        tab.is_some() || ticker.is_some() || industry.is_some(),
+        "usage: m3 app navigate [--tab inbox|universe|industry|baskets|journal|settings] [--ticker T] [--industry SLUG]"
+    );
+
+    execute_app_control(
+        &AppControlRequest::Navigate {
+            tab,
+            ticker,
+            industry,
+        },
+        timeout_secs,
+    )
+}
+
+fn cmd_app_alan(args: &[String]) -> Result<serde_json::Value> {
+    let mut mode: Option<String> = None;
+    let mut tab: Option<String> = None;
+    let mut scope: Option<String> = None;
+    let mut pin: Option<bool> = None;
+    let mut anchor_label: Option<String> = None;
+    let mut prompt: Option<String> = None;
+    let mut submit = false;
+    let mut timeout_secs = app_control::DEFAULT_APP_CONTROL_TIMEOUT.as_secs();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mode" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .context("--mode requires closed|split|immersive")?;
+                mode = Some(parse_alan_stage_mode(raw)?);
+            }
+            "--tab" => {
+                i += 1;
+                let raw = args.get(i).context("--tab requires interrogate|feynman")?;
+                tab = Some(parse_alan_canvas_tab(raw)?);
+            }
+            "--scope" => {
+                i += 1;
+                let raw = args.get(i).context("--scope requires scope value")?;
+                let parsed = parse_alan_scope(raw)?;
+                scope = Some(format_alan_scope_token(&parsed));
+            }
+            "--pin" => {
+                i += 1;
+                let raw = args.get(i).context("--pin requires true|false")?;
+                pin = Some(parse_bool_token(raw, "--pin")?);
+            }
+            "--anchor" => {
+                i += 1;
+                let raw = args.get(i).context("--anchor requires label text")?.trim();
+                ensure!(!raw.is_empty(), "--anchor cannot be empty");
+                anchor_label = Some(raw.to_owned());
+            }
+            "--prompt" => {
+                i += 1;
+                let raw = args.get(i).context("--prompt requires text")?.trim();
+                ensure!(!raw.is_empty(), "--prompt cannot be empty");
+                prompt = Some(raw.to_owned());
+            }
+            "--submit" => submit = true,
+            "--timeout" => {
+                timeout_secs =
+                    parse_usize_flag(args, &mut i, "--timeout", 1, MAX_APP_TIMEOUT_SECS)? as u64;
+            }
+            other => anyhow::bail!("unknown app alan flag: {other}"),
+        }
+        i += 1;
+    }
+
+    ensure!(
+        mode.is_some()
+            || tab.is_some()
+            || scope.is_some()
+            || pin.is_some()
+            || anchor_label.is_some()
+            || prompt.is_some()
+            || submit,
+        "usage: m3 app alan [--mode closed|split|immersive] [--tab interrogate|feynman] [--scope ...] [--pin true|false] [--anchor LABEL] [--prompt TEXT] [--submit]"
+    );
+
+    execute_app_control(
+        &AppControlRequest::SetAlan {
+            mode,
+            tab,
+            scope,
+            pin,
+            anchor_label,
+            prompt,
+            submit,
+        },
+        timeout_secs,
+    )
+}
+
+fn cmd_app_action(args: &[String]) -> Result<serde_json::Value> {
+    let mut action: Option<String> = None;
+    let mut ticker: Option<String> = None;
+    let mut timeout_secs = app_control::DEFAULT_APP_CONTROL_TIMEOUT.as_secs();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--ticker" => {
+                i += 1;
+                let raw = args.get(i).context("--ticker requires symbol")?.trim();
+                ensure!(!raw.is_empty(), "--ticker cannot be empty");
+                ticker = Some(raw.to_ascii_uppercase());
+            }
+            "--timeout" => {
+                timeout_secs =
+                    parse_usize_flag(args, &mut i, "--timeout", 1, MAX_APP_TIMEOUT_SECS)? as u64;
+            }
+            other if other.starts_with('-') => {
+                anyhow::bail!("unknown app action flag: {other}");
+            }
+            act => {
+                ensure!(
+                    action.is_none(),
+                    "unexpected extra argument for app action: {act}"
+                );
+                let normalized = act.trim().to_ascii_lowercase();
+                ensure!(!normalized.is_empty(), "action cannot be empty");
+                action = Some(normalized);
+            }
+        }
+        i += 1;
+    }
+
+    let action = action.context("usage: m3 app action <ACTION> [--ticker T]")?;
+    execute_app_control(
+        &AppControlRequest::TriggerAction { action, ticker },
+        timeout_secs,
+    )
+}
+
+fn cmd_app_screenshot(args: &[String]) -> Result<serde_json::Value> {
+    let mut output_path: Option<String> = None;
+    let mut timeout_secs = app_control::DEFAULT_APP_CONTROL_TIMEOUT.as_secs();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--timeout" => {
+                timeout_secs =
+                    parse_usize_flag(args, &mut i, "--timeout", 1, MAX_APP_TIMEOUT_SECS)? as u64;
+            }
+            other if other.starts_with('-') => {
+                anyhow::bail!("unknown app screenshot flag: {other}");
+            }
+            path => {
+                ensure!(
+                    output_path.is_none(),
+                    "unexpected extra argument for app screenshot: {path}"
+                );
+                let trimmed = path.trim();
+                ensure!(
+                    !trimmed.is_empty(),
+                    "screenshot output path cannot be empty"
+                );
+                output_path = Some(trimmed.to_owned());
+            }
+        }
+        i += 1;
+    }
+
+    let output_path = output_path.context("usage: m3 app screenshot <PATH>")?;
+    execute_app_control(&AppControlRequest::Screenshot { output_path }, timeout_secs)
+}
+
+pub(crate) fn execute_app_control(
+    req: &AppControlRequest,
+    timeout_secs: u64,
+) -> Result<serde_json::Value> {
+    execute_app_control_at(None, req, timeout_secs)
+}
+
+pub(crate) fn execute_app_control_at(
+    socket_path: Option<&Path>,
+    req: &AppControlRequest,
+    timeout_secs: u64,
+) -> Result<serde_json::Value> {
+    let timeout = Duration::from_secs(timeout_secs.max(1));
+    let resp = match socket_path {
+        Some(path) => app_control::send_app_control_request_at(path, req, timeout)?,
+        None => app_control::send_app_control_request(req, timeout)?,
+    };
+    if resp.ok {
+        Ok(json!({
+            "schema_version": 1,
+            "ok": true,
+            "data": resp,
+        }))
+    } else {
+        let err_msg = resp
+            .error
+            .clone()
+            .unwrap_or_else(|| "M3 desktop app control request failed".to_owned());
+        Ok(json!({
+            "schema_version": 1,
+            "ok": false,
+            "error": err_msg,
+            "data": resp,
+        }))
+    }
+}
+
+pub(crate) fn execute_memo_read(paths: &WorkspacePaths, ticker: &str) -> Result<serde_json::Value> {
+    let upper = ticker.trim().to_ascii_uppercase();
+    ensure!(!upper.is_empty(), "ticker cannot be empty");
+    let memo_path = research::memo_path_for(paths, &upper);
+    let memo_markdown = research::load_research_memo(paths, &upper);
+    let feynman_scope = m3_core::feynman::FeynmanScope::Company {
+        ticker: upper.clone(),
+    };
+    let feynman_path = m3_core::feynman::defense_archive_path(paths, &feynman_scope);
+    let feynman_markdown = m3_core::feynman::load_defense_history(paths, &feynman_scope)
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
+    Ok(json!({
+        "schema_version": 1,
+        "ok": true,
+        "data": {
+            "ticker": upper,
+            "memo_path": memo_path.display().to_string(),
+            "memo_exists": memo_path.exists(),
+            "memo_markdown": memo_markdown,
+            "feynman_path": feynman_path.display().to_string(),
+            "feynman_exists": feynman_path.exists(),
+            "feynman_markdown": feynman_markdown,
+        }
+    }))
+}
+
+pub(crate) fn execute_falsification_update(
+    paths: &WorkspacePaths,
+    ticker: &str,
+    action: &str,
+    metric: Option<&str>,
+    index: Option<usize>,
+    metrics: Option<Vec<String>>,
+) -> Result<serde_json::Value> {
+    let upper = ticker.trim().to_ascii_uppercase();
+    ensure!(!upper.is_empty(), "ticker cannot be empty");
+    let dossier = match action {
+        "add" => {
+            let text = metric
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("metric text is required for `add`")?;
+            store::add_falsification_metric(paths, &upper, text)?
+        }
+        "remove" => {
+            let idx = index.context("index is required for `remove`")?;
+            let existing = store::load_or_init_dossier(paths, &upper)?;
+            let count = existing.human_judgment.falsification_metrics.len();
+            ensure!(
+                idx < count,
+                "falsification metric index {idx} out of range (count: {count})"
+            );
+            store::remove_falsification_metric(paths, &upper, idx)?
+        }
+        "replace" => {
+            let list = metrics.context("metrics array is required for `replace`")?;
+            store::update_falsification_metrics(paths, &upper, list)?
+        }
+        other => {
+            anyhow::bail!("unknown falsification action `{other}`; expected add | remove | replace")
+        }
+    };
+
+    Ok(json!({
+        "schema_version": 1,
+        "ok": true,
+        "data": {
+            "ticker": dossier.ticker,
+            "name": dossier.name,
+            "count": dossier.human_judgment.falsification_metrics.len(),
+            "falsification_metrics": dossier.human_judgment.falsification_metrics,
+        }
+    }))
+}
+
+fn build_company_feynman_summary(
+    ticker: &str,
+    report: Option<&m3_core::model::MungerReport>,
+    dossier: Option<&m3_core::model::Dossier>,
+) -> String {
+    let mut lines = Vec::new();
+    if let Some(rep) = report {
+        lines.push(format!(
+            "Ticker: {} | Name: {} | Bucket: {}",
+            rep.ticker,
+            rep.name,
+            rep.bucket.code()
+        ));
+        if let Some(p) = &rep.price {
+            lines.push(format!("Latest Price: {} {}", rep.currency, p.price));
+        }
+        if let Some(v) = rep.ttm_valuation.as_ref().or(rep.fy_valuation.as_ref())
+            && let Some(strike) = v.strike_price
+        {
+            lines.push(format!(
+                "Strike Price ({}): {} {strike}",
+                v.basis_label, rep.currency
+            ));
+        }
+        if let Some(roic) = rep.roic_5y_avg_pct {
+            lines.push(format!("5Y Avg ROIC: {}%", roic.round_dp(2).normalize()));
+        }
+        if let Some(gm) = rep.gross_margin_5y_avg_pct {
+            lines.push(format!(
+                "5Y Avg Gross Margin: {}%",
+                gm.round_dp(2).normalize()
+            ));
+        }
+    } else {
+        lines.push(format!("Ticker: {ticker}"));
+    }
+    if let Some(dos) = dossier {
+        if !dos.three_sentence_business.trim().is_empty() {
+            lines.push(format!(
+                "3-Sentence Business: {}",
+                dos.three_sentence_business.trim()
+            ));
+        }
+        if !dos.premortem.is_empty() {
+            lines.push(format!("Premortem Risks: {}", dos.premortem.join("; ")));
+        }
+    }
+    lines.join("\n")
+}
+
+pub(crate) fn execute_feynman_round(
+    paths: &WorkspacePaths,
+    scope: &m3_core::feynman::FeynmanScope,
+    round: m3_core::feynman::FeynmanRound,
+    answer: &str,
+    lang: UiLang,
+    draft_metrics: &[String],
+) -> Result<serde_json::Value> {
+    use m3_core::feynman::{self, FeynmanScope};
+
+    let trimmed_answer = answer.trim();
+    ensure!(!trimmed_answer.is_empty(), "answer cannot be empty");
+    let norm_scope = scope.normalized();
+
+    let (question, prompt) = match &norm_scope {
+        FeynmanScope::Company { ticker } => {
+            let report = store::load_or_recompute_ticker(paths, ticker).ok();
+            let dossier = store::load_dossier(paths, ticker).ok().flatten();
+            let subject_label = report
+                .as_ref()
+                .map(|r| format!("{} ({})", r.ticker, r.name))
+                .unwrap_or_else(|| ticker.clone());
+            let question = feynman::round_question_prompt(&norm_scope, round, &subject_label, lang);
+            let report_summary =
+                build_company_feynman_summary(ticker, report.as_ref(), dossier.as_ref());
+            let mut metrics = draft_metrics.to_vec();
+            if metrics.is_empty()
+                && let Some(dos) = &dossier
+            {
+                metrics = dos.human_judgment.falsification_metrics.clone();
+            }
+            let prompt = feynman::compose_company_feynman_critique_prompt(
+                ticker,
+                &report_summary,
+                round,
+                &question,
+                trimmed_answer,
+                &metrics,
+                lang,
+            );
+            (question, prompt)
+        }
+        FeynmanScope::Industry { slug } => {
+            let profile = industry::load_industry(paths, slug)
+                .with_context(|| format!("industry profile `{slug}` not found"))?;
+            let primer_excerpt = industry::load_industry_primer_md(paths, slug).unwrap_or_default();
+            let question = feynman::round_question_prompt(&norm_scope, round, &profile.title, lang);
+            let prompt = feynman::compose_industry_feynman_critique_prompt(
+                &profile,
+                &primer_excerpt,
+                round,
+                &question,
+                trimmed_answer,
+                lang,
+            );
+            (question, prompt)
+        }
+    };
+
+    let (parsed, raw_response) = feynman::evaluate_feynman_round_blocking(paths, prompt, lang)?;
+    Ok(json!({
+        "schema_version": 1,
+        "ok": true,
+        "data": {
+            "scope": norm_scope,
+            "round": round.as_u8(),
+            "round_title": round.title_for(lang),
+            "question": question,
+            "human_answer": trimmed_answer,
+            "critique": parsed.critique,
+            "blind_spots": parsed.blind_spots,
+            "suggested_falsification_metrics": parsed.suggested_falsification_metrics,
+            "raw_response": raw_response,
+        }
+    }))
+}

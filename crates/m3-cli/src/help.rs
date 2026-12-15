@@ -9,6 +9,10 @@ const VALUE_FLAGS: &[&str] = &[
     "--action",
     "--note",
     "--shares",
+    "--cash",
+    "--fee",
+    "--quote-date",
+    "--idempotency-key",
     "--falsification",
     "--min-roic",
     "--max-sbc-ocf",
@@ -145,6 +149,7 @@ COMMANDS:
     today             Daily review queue: operating changes first, dedup, and honest quiet state
     companion         Read approved excerpts with Alan or verify and review offline (P5)
     add               Add or update a company in your Circle watchlist
+    ledger            Record simulated USD buys and reconcile finite cash and shares (D5)
     journal           List or record paper decision journal entries
     industry          List or inspect Industry Research Studio profiles
     start             Launch the M3 desktop app (macOS)
@@ -255,6 +260,21 @@ OPTIONS:
 EXAMPLES:
   m3 add MCO --bucket core --circle \"Credit Ratings & Analytics\"
   m3 add INTC --bucket too_hard --reason \"Capital-intensive foundry execution risk\"
+"
+        }
+        "ledger" => {
+            "m3 ledger — Buy-only USD paper ledger (D5, first P8 slice)
+
+Usage:
+  m3 ledger init --cash <USD>
+  m3 ledger buy <TICKER> --shares <N> --price <USD> --fee <USD> --quote-date <YYYY-MM-DD> --idempotency-key <KEY>
+  m3 ledger reconcile
+
+Initialize once with positive cash. Buy requires positive shares, a nonnegative fee,
+and a fresh cached USD quote matching the supplied price and market date.
+The quote must follow an active plan linked to owner confirmation and meet its willing price.
+Retry the same event with the same key. Reconciliation never sells or rewrites holdings.
+Dividends, splits, sells, delistings and cross-period attribution remain future P8 work.
 "
         }
         "journal" => {
