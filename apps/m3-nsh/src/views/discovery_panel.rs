@@ -5,12 +5,15 @@
 //! expensive-business warnings, and cheap-but-incomplete `data_gaps` without ever mutating
 //! personal `watchlist.json`, `dossiers/`, or `journal.json`.
 
-use crate::components::{action_button, badge_pill, cmd_kbd_right_overlay, obsidian_card};
+use crate::components::{
+    action_button, badge_pill, cmd_kbd_right_overlay, obsidian_card, styled_input,
+};
 use crate::icons::{ICON_INBOX, ICON_JOURNAL, ICON_LAYERS, ICON_RADAR, ICON_TARGET, icon};
+use crate::platform_desktop::open_external_url;
 use crate::stores::{AppStore, CompanyViewTab, WorkspaceTab};
 use crate::theme::*;
 use m3_core::discovery::{
-    DiscoveryCandidate, DiscoveryFeed, DiscoveryScanState, IncompleteCandidateNote,
+    DiscoveryCandidate, DiscoveryFeed, DiscoveryScanState, ExcerptLookup, IncompleteCandidateNote,
 };
 use m3_core::i18n::UiLang;
 use nsh_core::prelude::*;
@@ -481,9 +484,15 @@ fn render_feed_body(mut card: View, store: AppStore, feed: &DiscoveryFeed, l: Ui
             ));
         }
     } else {
+        if !feed.demo_mode && !store.discovery.workspace_notes_loaded.get_untracked() {
+            store
+                .discovery
+                .load_workspace_notes(store.paths.get_untracked());
+        }
         for cand in &feed.candidates {
             card = card.child(render_candidate_row(store, cand, feed.demo_mode, l));
         }
+        card = card.child(render_primary_excerpt_panel(store, l));
     }
 
     if !feed.incomplete_skipped.is_empty() {
@@ -512,7 +521,124 @@ fn render_candidate_row(
     l: UiLang,
 ) -> View {
     let ticker_open = cand.ticker.clone();
+    let ticker_excerpt = cand.ticker.clone();
+    let ticker_defer = cand.ticker.clone();
+    let ticker_resume = cand.ticker.clone();
+    let ticker_form = cand.ticker.clone();
     let ticker_ignore = cand.ticker.clone();
+    let cik_opt = Some(cand.evidence_provenance.cik.clone()).filter(|s| !s.is_empty());
+    let filing_end_opt = cand.evidence_provenance.latest_filing_end.clone();
+
+    let deferral = store.discovery.deferral_for(&cand.ticker, demo_mode);
+    let existing_reason = deferral.as_ref().map(|d| d.reason.clone());
+    let saved_questions = store.discovery.open_questions_for(&cand.ticker, demo_mode);
+    let is_deferring =
+        store.discovery.defer_target_ticker.get().as_deref() == Some(cand.ticker.as_str());
+
+    let mut title_badges = view()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            text(format!("{} · {}", cand.ticker, cand.company_name))
+                .font_family(FONT_UI)
+                .text_size(px(TEXT_SM))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(INK_HERO)),
+        )
+        .child(if cand.is_expensive {
+            badge_pill(
+                l.t("好生意·当前偏贵", "Quality · Expensive"),
+                GOLD_FG,
+                GOLD_BG,
+                GOLD_BORDER,
+            )
+        } else {
+            badge_pill(
+                l.t("值得读懂", "Worth Reading"),
+                EMERALD_FG,
+                EMERALD_BG,
+                EMERALD_BORDER,
+            )
+        });
+    if deferral.is_some() {
+        title_badges = title_badges.child(badge_pill(
+            l.t("稍后研究（非否决）", "Deferred"),
+            SKY_FG,
+            SKY_BG,
+            SKY_BORDER,
+        ));
+    }
+    if !saved_questions.is_empty() {
+        title_badges = title_badges.child(badge_pill(
+            format!("{} {}", saved_questions.len(), l.t("个疑问", "open Q")),
+            VIOLET_FG,
+            VIOLET_BG,
+            VIOLET_BORDER,
+        ));
+    }
+
+    let mut actions_row =
+        view()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(action_button(
+                l.t("阅读原文", "Read Excerpt"),
+                true,
+                move || {
+                    store.discovery.open_excerpt(
+                        store.paths.get_untracked(),
+                        ticker_excerpt.clone(),
+                        cik_opt.clone(),
+                        filing_end_opt.clone(),
+                        demo_mode,
+                    );
+                },
+            ));
+    if deferral.is_some() {
+        actions_row = actions_row.child(action_button(
+            l.t("恢复关注", "Resume"),
+            false,
+            move || {
+                store.discovery.clear_deferral(
+                    store.paths.get_untracked(),
+                    ticker_resume.clone(),
+                    demo_mode,
+                );
+            },
+        ));
+    } else {
+        actions_row = actions_row.child(action_button(
+            l.t("稍后研究", "Defer"),
+            false,
+            move || {
+                store
+                    .discovery
+                    .begin_defer(ticker_defer.clone(), existing_reason.clone());
+            },
+        ));
+    }
+    actions_row = actions_row
+        .child(action_button(
+            l.t("查看公司", "Open"),
+            false,
+            move || {
+                if !demo_mode {
+                    store.open_company(&ticker_open, CompanyViewTab::FinancialsMemo);
+                }
+            },
+        ))
+        .child(action_button(l.t("忽略", "Dismiss"), false, move || {
+            let paths = store.paths.get_untracked();
+            let u_sync = store.universe_syncing.get_untracked();
+            let l1_sync = store.inbox_catching_up.get_untracked();
+            store
+                .m2
+                .exclude_discovery_ticker_guarded(paths, &ticker_ignore, u_sync, l1_sync);
+        }));
 
     let mut row = view()
         .p(px(12.0))
@@ -530,63 +656,8 @@ fn render_candidate_row(
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
-                .child(
-                    view()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            text(format!("{} · {}", cand.ticker, cand.company_name))
-                                .font_family(FONT_UI)
-                                .text_size(px(TEXT_SM))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(INK_HERO)),
-                        )
-                        .child(if cand.is_expensive {
-                            badge_pill(
-                                l.t("好生意·当前偏贵", "Quality · Expensive"),
-                                GOLD_FG,
-                                GOLD_BG,
-                                GOLD_BORDER,
-                            )
-                        } else {
-                            badge_pill(
-                                l.t("值得读懂", "Worth Reading"),
-                                EMERALD_FG,
-                                EMERALD_BG,
-                                EMERALD_BORDER,
-                            )
-                        }),
-                )
-                .child(
-                    view()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(action_button(
-                            l.t("查看公司", "Open"),
-                            false,
-                            move || {
-                                if !demo_mode {
-                                    store
-                                        .open_company(&ticker_open, CompanyViewTab::FinancialsMemo);
-                                }
-                            },
-                        ))
-                        .child(action_button(l.t("忽略", "Dismiss"), false, move || {
-                            let paths = store.paths.get_untracked();
-                            let u_sync = store.universe_syncing.get_untracked();
-                            let l1_sync = store.inbox_catching_up.get_untracked();
-                            store.m2.exclude_discovery_ticker_guarded(
-                                paths,
-                                &ticker_ignore,
-                                u_sync,
-                                l1_sync,
-                            );
-                        })),
-                ),
+                .child(title_badges)
+                .child(actions_row),
         )
         .child(
             text(format!(
@@ -625,6 +696,68 @@ fn render_candidate_row(
                 .text_color(rgb(INK_SECONDARY)),
         );
 
+    if let Some(ref def) = deferral
+        && !def.reason.is_empty()
+    {
+        row = row.child(
+            text(format!(
+                "{} {}",
+                l.t("稍后研究理由：", "Deferral reason:"),
+                def.reason
+            ))
+            .font_family(FONT_UI)
+            .text_size(px(TEXT_XS))
+            .text_color(rgb(SKY_FG)),
+        );
+    }
+
+    if is_deferring {
+        row = row.child(
+            view()
+                .w_full()
+                .p(px(8.0))
+                .rounded_sm()
+                .bg(rgb(BG_SURFACE))
+                .border_1()
+                .border_color(rgb(SKY_BORDER))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    styled_input(
+                        move || store.discovery.defer_reason_draft.get(),
+                        l.t(
+                            "可选：记录稍后研究的原因（不会记为否决）",
+                            "Optional: why defer for later? (never recorded as rejection)",
+                        )
+                        .to_owned(),
+                        false,
+                    )
+                    .flex_1()
+                    .on_change(move |val: &str| {
+                        store.discovery.defer_reason_draft.set(val.to_owned());
+                    }),
+                )
+                .child(action_button(
+                    l.t("保存稍后研究", "Save Deferral"),
+                    true,
+                    move || {
+                        let reason = store.discovery.defer_reason_draft.get_untracked();
+                        store.discovery.submit_deferral(
+                            store.paths.get_untracked(),
+                            ticker_form.clone(),
+                            reason,
+                            demo_mode,
+                        );
+                    },
+                ))
+                .child(action_button(l.t("取消", "Cancel"), false, move || {
+                    store.discovery.cancel_defer();
+                })),
+        );
+    }
+
     if let Some(ref filing_end) = cand.evidence_provenance.latest_filing_end {
         row = row.child(
             text(format!(
@@ -638,6 +771,273 @@ fn render_candidate_row(
     }
 
     row
+}
+
+fn render_primary_excerpt_panel(store: AppStore, l: UiLang) -> View {
+    view().w_full().child(dynamic(move || {
+        let Some(ticker) = store.discovery.selected_ticker.get() else {
+            return view().into_element();
+        };
+        let demo_mode = store.discovery.selected_demo_mode.get();
+        let loading = store.discovery.excerpt_loading.get();
+        let lookup_opt = store.discovery.excerpt_result.get();
+        let err_opt = store.discovery.excerpt_error.get();
+        let notice_opt = store.discovery.action_notice.get();
+        let action_err = store.discovery.action_error.get();
+        let saved_qs = store.discovery.open_questions_for(&ticker, demo_mode);
+
+        let mut panel = view()
+            .w_full()
+            .p(px(14.0))
+            .rounded_md()
+            .bg(rgb(BG_SURFACE))
+            .border_1()
+            .border_color(rgb(SKY_BORDER))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                view()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                text(format!(
+                                    "{} · {ticker}",
+                                    l.t("一手财报原文摘录", "Primary-Source Filing Excerpt")
+                                ))
+                                .font_family(FONT_UI)
+                                .text_size(px(TEXT_SM))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(INK_HERO)),
+                            )
+                            .child(if demo_mode {
+                                badge_pill(
+                                    l.t("只读示例·不改工作区", "Demo · Isolated"),
+                                    GOLD_FG,
+                                    GOLD_BG,
+                                    GOLD_BORDER,
+                                )
+                            } else {
+                                badge_pill(
+                                    l.t("一手原文", "Primary Source"),
+                                    EMERALD_FG,
+                                    EMERALD_BG,
+                                    EMERALD_BORDER,
+                                )
+                            }),
+                    )
+                    .child(action_button(l.t("关闭", "Close"), false, move || {
+                        store.discovery.close_excerpt();
+                    })),
+            );
+
+        if loading {
+            panel = panel.child(
+                text(l.t("正在读取本地一手财报原文…", "Loading local primary filing excerpt…"))
+                    .font_family(FONT_UI)
+                    .text_size(px(TEXT_XS))
+                    .text_color(rgb(INK_MUTED)),
+            );
+            return panel.into_element();
+        }
+
+        if let Some(err) = err_opt {
+            panel = panel.child(
+                text(format!("{}: {err}", l.t("读取失败", "Excerpt load failed")))
+                    .font_family(FONT_UI)
+                    .text_size(px(TEXT_XS))
+                    .text_color(rgb(CORAL_FG)),
+            );
+        }
+
+        let mut source_section_for_q: Option<String> = None;
+        let mut filing_period_for_q: Option<String> = None;
+
+        if let Some(lookup) = lookup_opt {
+            match lookup {
+                ExcerptLookup::Available(ex) => {
+                    source_section_for_q = Some(ex.section_label.clone());
+                    filing_period_for_q = Some(ex.filing_period.clone());
+                    let sha_short = ex
+                        .source_sha256
+                        .as_deref()
+                        .map(|s| s.chars().take(12).collect::<String>())
+                        .unwrap_or_else(|| "—".to_owned());
+                    let mut meta_row = view()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            text(format!(
+                                "{} · {} · {} · sha256:{sha_short}",
+                                ex.form_type, ex.filing_period, ex.section_label
+                            ))
+                            .font_family(FONT_MONO_TERM)
+                            .text_size(px(TEXT_2XS))
+                            .text_color(rgb(INK_MUTED)),
+                        );
+                    if let Some(url) = ex.source_url {
+                        meta_row = meta_row.child(action_button("SEC EDGAR ↗", false, move || {
+                            open_external_url(&url);
+                        }));
+                    }
+                    panel = panel
+                        .child(meta_row)
+                        .child(
+                            view()
+                                .w_full()
+                                .p(px(10.0))
+                                .rounded_sm()
+                                .bg(rgb(BG_WELL))
+                                .border_1()
+                                .border_color(rgb(BORDER_HAIRLINE))
+                                .child(
+                                    text(ex.excerpt_text)
+                                        .font_family(FONT_UI)
+                                        .text_size(px(TEXT_XS))
+                                        .text_color(rgb(INK_HERO)),
+                                ),
+                        )
+                        .child(
+                            text(format!(
+                                "{} {}",
+                                l.t("上下文语境：", "Surrounding context:"),
+                                ex.surrounding_context
+                            ))
+                            .font_family(FONT_UI)
+                            .text_size(px(TEXT_XS))
+                            .text_color(rgb(INK_SECONDARY)),
+                        );
+                }
+                ExcerptLookup::Missing(missing) => {
+                    let mut gap_row = view()
+                        .w_full()
+                        .p(px(10.0))
+                        .rounded_sm()
+                        .bg(rgb(BG_WELL))
+                        .border_1()
+                        .border_color(rgb(GOLD_BORDER))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            text(format!(
+                                "{} {}",
+                                l.t("本地原文缺失（绝不编造摘录）：", "Local excerpt unavailable (never fabricated):"),
+                                missing.gap_reason
+                            ))
+                            .font_family(FONT_UI)
+                            .text_size(px(TEXT_XS))
+                            .text_color(rgb(GOLD_FG)),
+                        );
+                    if let Some(url) = missing.source_url {
+                        gap_row = gap_row.child(action_button(
+                            l.t("打开 SEC 原文链接 ↗", "Open SEC Filing Link ↗"),
+                            false,
+                            move || open_external_url(&url),
+                        ));
+                    }
+                    panel = panel.child(gap_row);
+                }
+            }
+        }
+
+        // Save open research question row
+        let ticker_q = ticker.clone();
+        panel = panel.child(
+            view()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    styled_input(
+                        move || store.discovery.question_draft.get(),
+                        l.t(
+                            "记下读完原文后的具体疑点（如：会员费上涨能否证明续费？）",
+                            "Save a concrete research question (e.g. Does the fee hike prove renewal power?)",
+                        )
+                        .to_owned(),
+                        false,
+                    )
+                    .flex_1()
+                    .on_change(move |val: &str| {
+                        store.discovery.question_draft.set(val.to_owned());
+                    }),
+                )
+                .child(action_button(
+                    l.t("存为待核实疑问", "Save Open Question"),
+                    true,
+                    move || {
+                        let q = store.discovery.question_draft.get_untracked();
+                        store.discovery.save_open_question(
+                            store.paths.get_untracked(),
+                            ticker_q.clone(),
+                            q,
+                            source_section_for_q.clone(),
+                            filing_period_for_q.clone(),
+                            demo_mode,
+                        );
+                    },
+                )),
+        );
+
+        if let Some(err) = action_err {
+            panel = panel.child(
+                text(err)
+                    .font_family(FONT_UI)
+                    .text_size(px(TEXT_XS))
+                    .text_color(rgb(CORAL_FG)),
+            );
+        } else if let Some(notice) = notice_opt {
+            panel = panel.child(
+                text(notice)
+                    .font_family(FONT_UI)
+                    .text_size(px(TEXT_XS))
+                    .text_color(rgb(EMERALD_FG)),
+            );
+        }
+
+        if !saved_qs.is_empty() {
+            let mut qs_box = view()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    text(l.t("已保存的待核实疑问：", "Saved Open Questions:"))
+                        .font_family(FONT_UI)
+                        .text_size(px(TEXT_2XS))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(INK_SECONDARY)),
+                );
+            for item in saved_qs {
+                qs_box = qs_box.child(
+                    text(format!("• {}", item.question))
+                        .font_family(FONT_UI)
+                        .text_size(px(TEXT_XS))
+                        .text_color(rgb(INK_PRIMARY)),
+                );
+            }
+            panel = panel.child(qs_box);
+        }
+
+        panel.into_element()
+    }))
 }
 
 fn render_incomplete_row(note: &IncompleteCandidateNote) -> View {

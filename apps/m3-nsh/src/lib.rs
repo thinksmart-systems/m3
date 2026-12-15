@@ -15,6 +15,8 @@ pub mod views;
 #[cfg(test)]
 mod backup_tests;
 #[cfg(test)]
+mod discovery_tests;
+#[cfg(test)]
 mod m2_tests;
 #[cfg(test)]
 mod tests;

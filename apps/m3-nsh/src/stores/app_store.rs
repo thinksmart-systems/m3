@@ -91,6 +91,7 @@ pub struct AppStore {
     pub paths: Signal<WorkspacePaths>,
     pub m2: crate::stores::M2Store,
     pub backup: crate::stores::BackupStore,
+    pub discovery: crate::stores::DiscoveryStore,
     pub active_tab: Signal<WorkspaceTab>,
     pub company_open: Signal<bool>,
     pub company_view_tab: Signal<CompanyViewTab>,
@@ -538,6 +539,7 @@ impl AppStore {
             paths: signal_with(paths, SignalEquals::Never),
             m2: crate::stores::M2Store::new(),
             backup: crate::stores::BackupStore::new(),
+            discovery: crate::stores::DiscoveryStore::new(),
             active_tab: signal(WorkspaceTab::Inbox),
             company_open: signal(false),
             company_view_tab: signal(CompanyViewTab::FinancialsMemo),
@@ -1638,15 +1640,14 @@ impl AppStore {
                 let p = self.paths.get_untracked();
                 self.m2.reset_for_workspace(p, String::new());
                 self.backup.reset_for_workspace();
+                self.discovery.reset_for_workspace();
                 self.refresh_storage_report();
                 let msg = l.t("已切换工作区至", "Switched workspace to");
                 self.set_info_notice(format!("{msg}: {}", canonical.display()));
             }
             Err(err) => {
-                self.set_error_notice(format!(
-                    "{}: {err:#}",
-                    l.t("切换工作区失败", "Failed to switch workspace")
-                ));
+                let fail = l.t("切换工作区失败", "Failed to switch workspace");
+                self.set_error_notice(format!("{fail}: {err:#}"));
             }
         }
     }
@@ -1671,6 +1672,7 @@ impl AppStore {
                 self.m2
                     .reset_for_workspace(self.paths.get_untracked(), String::new());
                 self.backup.reset_for_workspace();
+                self.discovery.reset_for_workspace();
                 self.refresh_storage_report();
                 let reset_msg = l.t(
                     "已恢复默认空白工作区",
@@ -1679,10 +1681,8 @@ impl AppStore {
                 self.set_info_notice(format!("{reset_msg}: {}", canonical.display()));
             }
             Err(err) => {
-                self.set_error_notice(format!(
-                    "{}: {err:#}",
-                    l.t("恢复默认工作区失败", "Failed to reset workspace")
-                ));
+                let fail = l.t("恢复默认工作区失败", "Failed to reset workspace");
+                self.set_error_notice(format!("{fail}: {err:#}"));
             }
         }
     }
