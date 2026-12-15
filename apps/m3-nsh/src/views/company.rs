@@ -521,7 +521,7 @@ fn empty_company_state(store: AppStore, l: UiLang) -> View {
             )),
     );
 
-    view().p(px(24.0)).child(card)
+    super::operating_conditions_panel::with_conditions(store, view().p(px(24.0)).child(card))
 }
 
 fn rich_top_bar(store: AppStore) -> View {
@@ -878,7 +878,7 @@ fn financials_memo_body(
     // 6. Human Judgment · Feynman Gate & Pre-Falsification Metrics CRUD
     canvas_col = canvas_col.child(human_judgment_card(store, &rep.ticker, metric_draft));
 
-    canvas_col
+    super::operating_conditions_panel::with_conditions(store, canvas_col)
 }
 
 fn ask_alan_anchor_button(

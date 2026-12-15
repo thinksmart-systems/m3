@@ -10,6 +10,7 @@ pub mod inbox;
 pub mod industry;
 pub mod journal;
 pub mod onboarding;
+pub mod operating_conditions_panel;
 pub mod settings;
 pub mod today_review_compare_view;
 pub mod today_review_panel;
