@@ -36,6 +36,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--period",
     "--verdict",
     "--scope",
+    "--scope-file",
+    "--response-file",
     "--lang",
     "--timeout",
     "--profile",
@@ -108,6 +110,7 @@ COMMANDS:
     dossier           Load human-agent interrogation dossier for a ticker
     valuation         Deterministic valuation scenarios, willing price, and waiting plans
     today             Daily review queue: operating changes first, dedup, and honest quiet state
+    companion         Verify approved excerpts offline and review Alan findings (P5)
     add               Add or update a company in your Circle watchlist
     journal           List or record paper decision journal entries
     industry          List or inspect Industry Research Studio profiles
@@ -669,6 +672,19 @@ USAGE:
 
 EXAMPLES:
   m3 start
+"
+        }
+        "companion" => {
+            "m3 companion — Single-company Alan companion (offline, no model calls)
+
+USAGE:
+  m3 companion show <TICKER>
+  m3 companion clear-chat <TICKER>
+  m3 companion verify <TICKER> --scope-file <PATH> --response-file <PATH>
+
+  verify      Check structured JSON and save only completed findings and chat
+  show        Read saved findings and chat
+  clear-chat  Remove chat only, preserving findings and owner judgment
 "
         }
         "today" => {
