@@ -87,6 +87,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--good-roic",
     "--date-window",
     "--holdout-window",
+    "--universe-evidence",
+    "--delisted-evidence",
     "--scope-limitation",
     "--input-file",
     "--as-of",
@@ -618,15 +620,21 @@ USAGE:
     --baseline-rule <JSON> --variant-rule <JSON> --good-roic <PCT>
     --failure-criteria <no_fewer_errors|no_fewer_misses|no_fewer_false_positives>
     --date-window <START..END> --holdout-window <START..END>
-    [--complete-universe] [--complete-delisted] [--scope-limitation <TEXT>]
+    [--complete-universe --universe-evidence <JSON>]
+    [--complete-delisted --delisted-evidence <JSON>] [--scope-limitation <TEXT>]
   m3 study run <STUDY_ID> --input-file <JSON_PATH> --as-of <YYYY-MM-DD>
-    [--inspect-holdout] [--variant-rule <JSON>]
+    [--open-holdout | --inspect-holdout] [--variant-rule <JSON>]
 
 Rules combine min_avg_5y_roic, min_incremental_roic, min_owner_earnings_per_share
 and max_net_debt_to_ebit. Input is a JSON array (see docs/agent-interface.md).
 Provide evidence_snapshot_id on each filing and subsequent operating outcome.
 Missing evidence limits conclusions. Invalid evidence rejects the run.
-Only attest complete coverage when verified. Holdout inspection is permanent.
+Full coverage requires both flags and evidence for the historical roster and
+delistings. Each JSON object needs source_ref and a 64-hex sha256.
+By default holdout outcomes and delistings are masked and holdout as-of dates
+are rejected. --open-holdout (alias --inspect-holdout) permanently records access.
+Only the first opening is independent_holdout. All other runs are exploratory,
+including repeats under a new ID for the same question, hypothesis and window.
 "
         }
         "evidence" => {
