@@ -473,6 +473,29 @@ fn m2_today_review_loads_honest_coverage_and_persists_owner_resolution() {
 
     // 5. Overlapping resolutions on the same workspace must NOT drop each other when refresh
     // increments `today_review_gen` (guarded by `workspace_epoch` instead).
+    for (sym, q) in [
+        ("AAPL", "Verify services margin durability"),
+        ("MSFT", "Verify Azure CapEx payback"),
+    ] {
+        understanding::save_understanding_draft(
+            &paths,
+            &understanding::DraftUnderstandingRequest {
+                ticker: sym.to_owned(),
+                expected_version: 0,
+                origin: JudgmentOrigin::HumanDirect,
+                understanding: UnderstandingLevel::NotYet,
+                willing_to_own: OwnershipWillingness::Undecided,
+                notes: SixQuestionNotes {
+                    next_question: Some(q.to_owned()),
+                    ..SixQuestionNotes::default()
+                },
+                change_summary: "seed overlap test".to_owned(),
+            },
+        )
+        .unwrap();
+    }
+    let key_a = "open_question:AAPL:understanding:v1:jv1:pv0";
+    let key_b = "open_question:MSFT:understanding:v1:jv1:pv0";
     let m2_overlap = m2_slot.clone();
     let p_ov1 = paths.clone();
     let p_ov2 = paths.clone();
@@ -482,8 +505,8 @@ fn m2_today_review_loads_honest_coverage_and_persists_owner_resolution() {
         let idle_b = nsh_core::prelude::signal(false);
         m2.resolve_today_item(
             p_ov1,
-            "operating_change:QHMS:10-K-A:rev1:jv0:pv0".to_owned(),
-            "QHMS".to_owned(),
+            key_a.to_owned(),
+            "AAPL".to_owned(),
             ReviewResolution::Maintain,
             "overlap-1".to_owned(),
             idle_a,
@@ -491,8 +514,8 @@ fn m2_today_review_loads_honest_coverage_and_persists_owner_resolution() {
         );
         m2.resolve_today_item(
             p_ov2,
-            "operating_change:QHMS:10-K-B:rev1:jv0:pv0".to_owned(),
-            "QHMS".to_owned(),
+            key_b.to_owned(),
+            "MSFT".to_owned(),
             ReviewResolution::Revise,
             "overlap-2".to_owned(),
             idle_a,
@@ -502,12 +525,7 @@ fn m2_today_review_loads_honest_coverage_and_persists_owner_resolution() {
     let p_poll = paths.clone();
     pump_until(&mut core, move |_| {
         today_review::load_today_review_ledger(&p_poll)
-            .map(|l| {
-                l.resolutions
-                    .contains_key("operating_change:QHMS:10-K-A:rev1:jv0:pv0")
-                    && l.resolutions
-                        .contains_key("operating_change:QHMS:10-K-B:rev1:jv0:pv0")
-            })
+            .map(|l| l.resolutions.contains_key(key_a) && l.resolutions.contains_key(key_b))
             .unwrap_or(false)
     });
 

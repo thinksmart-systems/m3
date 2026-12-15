@@ -31,17 +31,6 @@ fn cmd_today_status(paths: &WorkspacePaths, args: &[String]) -> Result<serde_jso
     }))
 }
 
-fn infer_ticker_from_item_key(item_key: &str) -> Option<&str> {
-    let mut parts = item_key.split(':');
-    let _kind = parts.next()?;
-    let ticker = parts.next()?.trim();
-    if ticker.is_empty() {
-        None
-    } else {
-        Some(ticker)
-    }
-}
-
 fn cmd_today_resolve(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value> {
     let mut item_key: Option<String> = None;
     let mut ticker: Option<String> = None;
@@ -80,9 +69,7 @@ fn cmd_today_resolve(paths: &WorkspacePaths, args: &[String]) -> Result<serde_js
     let action = action.context("--action maintain|revise|reject|wait is required")?;
     let ticker = match ticker {
         Some(t) => t,
-        None => infer_ticker_from_item_key(&item_key)
-            .context("--ticker is required when ticker cannot be inferred from <ITEM_KEY>")?
-            .to_owned(),
+        None => today_review::parse_item_key(&item_key)?.ticker,
     };
     let resolution = today_review::parse_resolution_action(&action, &note)?;
     let record =
@@ -187,6 +174,132 @@ mod tests {
                 .iter()
                 .any(|item| item["item_key"] == item_key)
         );
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn cli_today_resolve_rejects_wrong_ticker_and_fabricated_key_and_pauses_plan_on_reject()
+    -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "m3-cli-today-audit-{}-{}",
+            std::process::id(),
+            store::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let paths = WorkspacePaths::from_root(root.clone());
+        fs::create_dir_all(&paths.workbench_dir)?;
+
+        // Seed QHMS valuation plan (willing=40) + valid cached price=39 -> triggers plan_due item.
+        let _ = run(
+            &paths,
+            &[
+                "valuation".into(),
+                "save".into(),
+                "QHMS".into(),
+                "--expected-version".into(),
+                "0".into(),
+                "--scenario".into(),
+                "conservative:3:15".into(),
+                "--willing-price".into(),
+                "40".into(),
+                "--reason".into(),
+                "Wait for 40".into(),
+            ],
+        )?;
+        let now = store::now_ms();
+        let price_path = paths.price_path("QHMS");
+        if let Some(parent) = price_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        store::write_json_atomic(
+            &price_path,
+            &m3_core::model::PriceSnapshot {
+                schema_version: 1,
+                symbol: "QHMS".to_owned(),
+                currency: "USD".to_owned(),
+                price: rust_decimal::Decimal::from(39),
+                previous_close: None,
+                exchange: "NASDAQ".to_owned(),
+                market_time_ms: Some(now),
+                fetched_at_ms: now,
+                source_url: "https://example.test/quote/QHMS".to_owned(),
+            },
+        )?;
+
+        let status = run(&paths, &["today".into(), "status".into()])?;
+        let pending = status["data"]["pending_items"]
+            .as_array()
+            .context("expected pending_items array")?;
+        let plan_item = pending
+            .iter()
+            .find(|i| i["category"] == "plan_due_or_price_reached" && i["ticker"] == "QHMS")
+            .context("expected QHMS plan_due_or_price_reached item")?;
+        let item_key = plan_item["item_key"]
+            .as_str()
+            .context("expected item_key")?
+            .to_owned();
+
+        // 1. OTHER attempting to resolve QHMS's item must fail; QHMS item stays pending.
+        let wrong_ticker = run(
+            &paths,
+            &[
+                "today".into(),
+                "resolve".into(),
+                item_key.clone(),
+                "--ticker".into(),
+                "OTHER".into(),
+                "--action".into(),
+                "maintain".into(),
+            ],
+        );
+        assert!(wrong_ticker.is_err());
+
+        // 2. Fabricated non-existent item_key must fail.
+        let fake_key = run(
+            &paths,
+            &[
+                "today".into(),
+                "resolve".into(),
+                "plan_due:QHMS:fabricated:rev1:jv0:pv1".into(),
+                "--ticker".into(),
+                "QHMS".into(),
+                "--action".into(),
+                "maintain".into(),
+            ],
+        );
+        assert!(fake_key.is_err());
+
+        // 3. Rejecting QHMS's item with correct ticker pauses the waiting plan so `--price 39`
+        //    returns `paused_needs_review` instead of `triggered`.
+        let rejected = run(
+            &paths,
+            &[
+                "today".into(),
+                "resolve".into(),
+                item_key,
+                "--ticker".into(),
+                "QHMS".into(),
+                "--action".into(),
+                "reject".into(),
+                "--note".into(),
+                "Maintenance CapEx undermines premise".into(),
+            ],
+        )?;
+        assert_eq!(rejected["ok"], true);
+
+        let val_show = run(
+            &paths,
+            &[
+                "valuation".into(),
+                "show".into(),
+                "QHMS".into(),
+                "--price".into(),
+                "39".into(),
+            ],
+        )?;
+        assert_eq!(val_show["data"]["trigger"]["state"], "paused_needs_review");
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

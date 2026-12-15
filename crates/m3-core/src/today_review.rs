@@ -318,7 +318,81 @@ pub fn load_today_review_ledger(paths: &WorkspacePaths) -> Result<TodayReviewLed
     }
 }
 
-/// Persists an owner's resolution for `item_key` atomically under `workbench/today_reviews.json`.
+/// Parsed canonical components of a review `item_key`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedItemKey {
+    pub kind: String,
+    pub ticker: String,
+    pub judgment_version: u64,
+    pub plan_version: u64,
+}
+
+/// Parses and validates a canonical `item_key` produced by [`build_item_key`].
+pub fn parse_item_key(item_key: &str) -> Result<ParsedItemKey> {
+    let trimmed = item_key.trim();
+    ensure!(!trimmed.is_empty(), "item_key must not be empty");
+    let (prefix_without_pv, pv_part) = trimmed
+        .rsplit_once(":pv")
+        .with_context(|| format!("invalid item_key `{trimmed}`: missing `:pv<version>` suffix"))?;
+    let plan_version = pv_part.parse::<u64>().with_context(|| {
+        format!("invalid item_key `{trimmed}`: invalid plan version `{pv_part}`")
+    })?;
+    let (prefix_without_jv, jv_part) = prefix_without_pv
+        .rsplit_once(":jv")
+        .with_context(|| format!("invalid item_key `{trimmed}`: missing `:jv<version>` segment"))?;
+    let judgment_version = jv_part.parse::<u64>().with_context(|| {
+        format!("invalid item_key `{trimmed}`: invalid judgment version `{jv_part}`")
+    })?;
+    let mut head = prefix_without_jv.splitn(4, ':');
+    let kind = head
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .with_context(|| format!("invalid item_key `{trimmed}`: missing review kind"))?;
+    ensure!(
+        matches!(
+            kind,
+            "operating_change"
+                | "data_gap"
+                | "coverage_gap"
+                | "price_gap"
+                | "plan_due"
+                | "open_question"
+                | "discovery"
+        ),
+        "invalid item_key `{trimmed}`: unknown review item kind `{kind}`"
+    );
+    let raw_ticker = head
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .with_context(|| format!("invalid item_key `{trimmed}`: missing ticker"))?;
+    let source_id = head
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .with_context(|| format!("invalid item_key `{trimmed}`: missing source_id"))?;
+    let source_rev = head
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .with_context(|| format!("invalid item_key `{trimmed}`: missing source_revision"))?;
+    let _ = (source_id, source_rev);
+    let canonical_ticker = Ticker::parse(raw_ticker).map_err(|e| {
+        anyhow::anyhow!("invalid ticker `{raw_ticker}` in item_key `{trimmed}`: {e}")
+    })?;
+    Ok(ParsedItemKey {
+        kind: kind.to_owned(),
+        ticker: canonical_ticker.as_str().to_owned(),
+        judgment_version,
+        plan_version,
+    })
+}
+
+/// Persists an owner's resolution for `item_key` atomically under `workbench/today_reviews.json`
+/// after verifying canonical `item_key` ownership, existence in the current workspace review queue
+/// (or existing resolution ledger for idempotent retry), and pausing the linked waiting plan when
+/// rejecting an `OperatingChange` or `PlanDueOrPriceReached` item.
 pub fn resolve_today_review_item(
     paths: &WorkspacePaths,
     item_key: &str,
@@ -327,8 +401,60 @@ pub fn resolve_today_review_item(
     note: &str,
 ) -> Result<ReviewResolutionRecord> {
     let trimmed_key = item_key.trim();
-    ensure!(!trimmed_key.is_empty(), "item_key must not be empty");
+    let parsed_key = parse_item_key(trimmed_key)?;
     let parsed_ticker = Ticker::parse(ticker).map_err(|e| anyhow::anyhow!("{e}"))?;
+    ensure!(
+        parsed_key
+            .ticker
+            .eq_ignore_ascii_case(parsed_ticker.as_str()),
+        "ticker mismatch: review item `{trimmed_key}` belongs to {}, not {}",
+        parsed_key.ticker,
+        parsed_ticker.as_str()
+    );
+    if let ReviewResolution::WaitNextFiling { ref reason } = resolution {
+        ensure!(
+            !reason.trim().is_empty(),
+            "wait_next_filing resolution requires a non-empty reason"
+        );
+    }
+
+    // Fast-path idempotent retry / immutability check before rebuilding the workspace queue.
+    let existing_ledger = load_today_review_ledger(paths)?;
+    if let Some(existing) = existing_ledger.resolutions.get(trimmed_key) {
+        if existing.resolution == resolution && existing.note == note.trim() {
+            return Ok(existing.clone());
+        }
+        bail!(
+            "review item `{trimmed_key}` is already resolved as {:?} at {}; prior resolutions are immutable",
+            existing.resolution,
+            existing.resolved_at_ms
+        );
+    }
+
+    let queue = build_today_review_from_workspace(paths, 0)?;
+    resolve_today_review_item_in_queue(paths, &queue, trimmed_key, ticker, resolution, note)
+}
+
+/// Persists an owner's resolution for `item_key` validated against an explicit [`TodayReviewQueue`].
+pub fn resolve_today_review_item_in_queue(
+    paths: &WorkspacePaths,
+    queue: &TodayReviewQueue,
+    item_key: &str,
+    ticker: &str,
+    resolution: ReviewResolution,
+    note: &str,
+) -> Result<ReviewResolutionRecord> {
+    let trimmed_key = item_key.trim();
+    let parsed_key = parse_item_key(trimmed_key)?;
+    let parsed_ticker = Ticker::parse(ticker).map_err(|e| anyhow::anyhow!("{e}"))?;
+    ensure!(
+        parsed_key
+            .ticker
+            .eq_ignore_ascii_case(parsed_ticker.as_str()),
+        "ticker mismatch: review item `{trimmed_key}` belongs to {}, not {}",
+        parsed_key.ticker,
+        parsed_ticker.as_str()
+    );
     if let ReviewResolution::WaitNextFiling { ref reason } = resolution {
         ensure!(
             !reason.trim().is_empty(),
@@ -349,6 +475,43 @@ pub fn resolve_today_review_item(
                 existing.resolved_at_ms
             );
         }
+
+        let target = queue
+            .pending_items
+            .iter()
+            .find(|item| item.item_key == trimmed_key)
+            .with_context(|| {
+                format!(
+                    "review item `{trimmed_key}` does not exist as a pending item for {}",
+                    parsed_ticker.as_str()
+                )
+            })?;
+        ensure!(
+            target.ticker.eq_ignore_ascii_case(parsed_ticker.as_str()),
+            "ticker mismatch: queue item `{trimmed_key}` belongs to {}, not {}",
+            target.ticker,
+            parsed_ticker.as_str()
+        );
+        ensure!(
+            target.judgment_version == parsed_key.judgment_version
+                && target.plan_version == parsed_key.plan_version,
+            "version mismatch for review item `{trimmed_key}`"
+        );
+
+        if resolution == ReviewResolution::Reject
+            && matches!(
+                target.category,
+                ReviewCategory::OperatingChange | ReviewCategory::PlanDueOrPriceReached
+            )
+        {
+            let pause_reason = if trimmed_note.is_empty() {
+                format!("Owner rejected review item: {}", target.headline)
+            } else {
+                format!("Owner rejected review item: {trimmed_note}")
+            };
+            let _ = pause_valuation_plan_for_review(paths, parsed_ticker.as_str(), &pause_reason)?;
+        }
+
         let record = ReviewResolutionRecord {
             item_key: trimmed_key.to_owned(),
             ticker: parsed_ticker.as_str().to_owned(),

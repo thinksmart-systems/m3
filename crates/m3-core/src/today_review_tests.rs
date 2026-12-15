@@ -169,8 +169,9 @@ fn scoped_query_surfaces_rank_201_filing_and_dedups_until_revision_or_version_bu
     let first_key = q1.pending_items[0].item_key.clone();
 
     // Resolve the item -> persists across reload; re-syncing same revision stays resolved.
-    let _ = resolve_today_review_item(
+    let _ = resolve_today_review_item_in_queue(
         &paths,
+        &q1,
         &first_key,
         "QINGHE",
         ReviewResolution::WaitNextFiling {
@@ -287,25 +288,40 @@ fn enforces_immutable_resolutions_missing_quote_gap_and_per_ticker_sync_coverage
     );
 
     // 2. Resolutions are immutable: identical retry is idempotent, conflicting overwrite fails.
-    let key = "operating_change:QINGHE:10-K:rev1:jv0:pv1";
-    let first = resolve_today_review_item(
+    let key = no_quote
+        .pending_items
+        .iter()
+        .find(|i| i.category == ReviewCategory::DataGapOrStale && i.ticker == "QINGHE")
+        .context("expected QINGHE price gap item")?
+        .item_key
+        .clone();
+    let first = resolve_today_review_item_in_queue(
         &paths,
-        key,
+        &no_quote,
+        &key,
         "QINGHE",
         ReviewResolution::Reject,
         "Moat broken",
     )?;
-    let retry = resolve_today_review_item(
+    let retry = resolve_today_review_item_in_queue(
         &paths,
-        key,
+        &no_quote,
+        &key,
         "QINGHE",
         ReviewResolution::Reject,
         "Moat broken",
     )?;
     assert_eq!(first.resolved_at_ms, retry.resolved_at_ms);
     assert!(
-        resolve_today_review_item(&paths, key, "QINGHE", ReviewResolution::Maintain, "Changed")
-            .is_err()
+        resolve_today_review_item_in_queue(
+            &paths,
+            &no_quote,
+            &key,
+            "QINGHE",
+            ReviewResolution::Maintain,
+            "Changed",
+        )
+        .is_err()
     );
     let ledger = load_today_review_ledger(&paths)?;
     assert_eq!(ledger.resolution_history.len(), 1);
@@ -420,6 +436,99 @@ fn workspace_adapter_surfaces_sec_edgar_10k_events_and_requires_sec_watermark() 
         .find(|s| s.source_name == "sec_filing_events")
         .context("expected sec_filing_events coverage entry")?;
     assert!(sec_cov.gap_reason.is_some());
+
+    let _ = fs::remove_dir_all(&paths.repo_root);
+    Ok(())
+}
+
+#[test]
+fn audit_rejects_wrong_ticker_or_fabricated_key_and_pauses_plan_on_reject() -> Result<()> {
+    let paths = temp_ws("audit-02");
+    let _ = seed_qinghe_plan(&paths)?;
+    let now = 2_000_000_000_000u64;
+
+    let mut prices = BTreeMap::new();
+    prices.insert("QINGHE".to_owned(), Decimal::from(39));
+    let queue = build_today_review_queue(
+        &paths,
+        &TodayReviewInput {
+            now_ms: now,
+            scoped_tickers: vec!["QINGHE".to_owned()],
+            current_prices: prices,
+            source_coverage: vec![SourceCoverageStatus {
+                source_name: "sec_filings".to_owned(),
+                checked_scope: "QINGHE".to_owned(),
+                last_success_ms: Some(now - 500),
+                required: true,
+                stale_after_ms: Some(86_400_000),
+                gap_reason: None,
+            }],
+            ..TodayReviewInput::default()
+        },
+    )?;
+    let price_item = queue
+        .pending_items
+        .iter()
+        .find(|i| i.category == ReviewCategory::PlanDueOrPriceReached && i.ticker == "QINGHE")
+        .context("expected QINGHE price-reached item")?;
+
+    // 1. OTHER attempting to resolve QINGHE's item MUST fail; QINGHE's item stays pending.
+    let wrong_ticker = resolve_today_review_item_in_queue(
+        &paths,
+        &queue,
+        &price_item.item_key,
+        "OTHER",
+        ReviewResolution::Maintain,
+        "cross-company hijack attempt",
+    );
+    assert!(wrong_ticker.is_err());
+    assert!(
+        !load_today_review_ledger(&paths)?
+            .resolutions
+            .contains_key(&price_item.item_key)
+    );
+
+    // 2. Fabricated non-existent item_key MUST fail (both via workspace API and queue API).
+    assert!(
+        resolve_today_review_item(
+            &paths,
+            "operating_change:QINGHE:fabricated-filing:rev1:jv0:pv1",
+            "QINGHE",
+            ReviewResolution::Maintain,
+            "fake item",
+        )
+        .is_err()
+    );
+    assert!(
+        resolve_today_review_item(
+            &paths,
+            "not-even-a-valid-key",
+            "QINGHE",
+            ReviewResolution::Maintain,
+            "malformed key",
+        )
+        .is_err()
+    );
+
+    // 3. Rejecting QINGHE's price-reached item with the right ticker MUST durably pause the
+    //    active valuation plan so price 39 returns PausedNeedsReview instead of Triggered.
+    let resolved = resolve_today_review_item_in_queue(
+        &paths,
+        &queue,
+        &price_item.item_key,
+        "QINGHE",
+        ReviewResolution::Reject,
+        "Store economics deteriorated",
+    )?;
+    assert_eq!(resolved.resolution, ReviewResolution::Reject);
+
+    let history = valuation_plan::load_valuation_history(&paths, "QINGHE")?
+        .context("expected QINGHE valuation history")?;
+    let latest = history.versions.last().context("expected latest version")?;
+    assert_eq!(latest.version, 2);
+    assert!(latest.waiting_plan.needs_review);
+    let trigger = valuation_plan::evaluate_plan_trigger(latest, Decimal::from(39), now)?;
+    assert!(matches!(trigger, WaitingTrigger::PausedNeedsReview { .. }));
 
     let _ = fs::remove_dir_all(&paths.repo_root);
     Ok(())
