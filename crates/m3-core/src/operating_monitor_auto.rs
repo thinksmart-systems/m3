@@ -118,6 +118,8 @@ struct AutoCheckPersistedState {
     last_evaluated_at_ms: u64,
     #[serde(default)]
     last_valuation_plan_version: Option<u64>,
+    #[serde(default)]
+    last_report_sha256: Option<String>,
     verified_snapshot_ids: Vec<String>,
     period_disclosures: Vec<VerifiedPeriodDisclosure>,
 }
@@ -126,7 +128,7 @@ struct AutoCheckPersistedState {
 struct FingerprintInput<'a> {
     ticker: &'a str,
     conditions: &'a [OperatingCondition],
-    verified_snapshot_ids: &'a [String],
+    period_disclosures: &'a [VerifiedPeriodDisclosure],
     evaluated_observations: &'a [MetricObservation],
     active_understanding_version: Option<u64>,
     active_understanding_eligible: bool,
@@ -150,15 +152,7 @@ fn is_valid_iso_date(raw: &str) -> bool {
             .is_ok_and(|d| d.to_string() == trimmed)
 }
 
-fn resolve_disclosed_at_date(period: &EvidenceFiscalPeriod, snap: &EvidenceSnapshot) -> String {
-    if is_valid_iso_date(&period.period_end) {
-        return period.period_end.trim().to_owned();
-    }
-    if let Some(ref latest) = snap.report_summary.latest_filing_end
-        && is_valid_iso_date(latest)
-    {
-        return latest.trim().to_owned();
-    }
+fn resolve_disclosed_at_date(snap: &EvidenceSnapshot) -> String {
     i64::try_from(snap.captured_at_ms)
         .ok()
         .and_then(DateTime::from_timestamp_millis)
@@ -214,10 +208,22 @@ fn resolve_unit(snap: &EvidenceSnapshot) -> String {
 /// Corrupt or tampered snapshot files are skipped and reported in `skipped_corrupt_snapshot_ids`.
 /// Same-period restatements across multiple snapshots are preserved in `period_disclosures` and
 /// summarized in `restated_periods`, while `evaluated_observations` carries the latest verified
-/// disclosure per fiscal period.
+/// disclosure per fiscal period. Equivalent financial disclosures across unrelated price/assumption
+/// snapshot recaptures are deduplicated by `(source_sha256, value, unit, period_end)`.
 pub fn extract_verified_owner_earnings_per_share(
     paths: &WorkspacePaths,
     ticker: &str,
+) -> Result<ExtractedSnapshotSeries> {
+    extract_verified_owner_earnings_per_share_as_of(paths, ticker, u64::MAX)
+}
+
+/// Point-in-time variant of [`extract_verified_owner_earnings_per_share`] that only considers
+/// verified snapshots captured at or before `as_of_ms`, preventing future filings or restatements
+/// from leaking into earlier as-of checks.
+pub fn extract_verified_owner_earnings_per_share_as_of(
+    paths: &WorkspacePaths,
+    ticker: &str,
+    as_of_ms: u64,
 ) -> Result<ExtractedSnapshotSeries> {
     let canonical_ticker = Ticker::parse(ticker)?.into_inner();
     let dir = evidence_snapshot::evidence_snapshots_dir(paths);
@@ -245,7 +251,9 @@ pub fn extract_verified_owner_earnings_per_share(
         for snapshot_id in stems {
             match evidence_snapshot::load_verified_snapshot(paths, &snapshot_id) {
                 Ok((snap, _)) => {
-                    if snap.ticker.trim().eq_ignore_ascii_case(&canonical_ticker) {
+                    if snap.ticker.trim().eq_ignore_ascii_case(&canonical_ticker)
+                        && snap.captured_at_ms <= as_of_ms
+                    {
                         verified_snapshots.push(snap);
                     }
                 }
@@ -283,6 +291,7 @@ pub fn extract_verified_owner_earnings_per_share(
     for snap in &verified_snapshots {
         let source_sha256 = resolve_source_sha256(snap);
         let unit = resolve_unit(snap);
+        let disclosed_at_date = resolve_disclosed_at_date(snap);
         for period in &snap.report_summary.fiscal_periods {
             let Some((parsed_period, canonical_label)) = resolve_fiscal_period(period) else {
                 continue;
@@ -292,15 +301,22 @@ pub fn extract_verified_owner_earnings_per_share(
                 (Some(oe), Some(shares)) if shares > Decimal::ZERO => oe.checked_div(shares),
                 _ => None,
             };
-            let disclosed_at_date = resolve_disclosed_at_date(period, snap);
             let entries = by_period.entry(parsed_period).or_default();
-            if entries.iter().any(|e| e.snapshot_id == snap.snapshot_id) {
+            // Deduplicate equivalent financial disclosures independently of snapshot_id so
+            // quote-only or assumption-only snapshot recaptures retain a stable evidence ref.
+            if entries.iter().any(|e| {
+                e.snapshot_id == snap.snapshot_id
+                    || (e.source_sha256 == source_sha256
+                        && e.value == value
+                        && e.unit == unit
+                        && e.period_end == period.period_end)
+            }) {
                 continue;
             }
             entries.push(RawPeriodEntry {
                 fiscal_period: canonical_label,
                 period_end: period.period_end.clone(),
-                disclosed_at_date,
+                disclosed_at_date: disclosed_at_date.clone(),
                 snapshot_id: snap.snapshot_id.clone(),
                 captured_at_ms: snap.captured_at_ms,
                 source_sha256: source_sha256.clone(),
@@ -437,7 +453,8 @@ pub fn auto_check_operating_conditions_with_options(
     pause_plan_on_challenge: bool,
 ) -> Result<AutoCheckReport> {
     let canonical_ticker = Ticker::parse(ticker)?.into_inner();
-    let extracted = extract_verified_owner_earnings_per_share(paths, &canonical_ticker)?;
+    let extracted =
+        extract_verified_owner_earnings_per_share_as_of(paths, &canonical_ticker, now_ms)?;
     let conditions = list_operating_conditions(paths, &canonical_ticker)?;
     let understanding_rec = understanding::load_understanding(paths, &canonical_ticker)?;
     let active_understanding_version = understanding_rec
@@ -452,7 +469,7 @@ pub fn auto_check_operating_conditions_with_options(
     let fp_payload = serde_json::to_vec(&FingerprintInput {
         ticker: &canonical_ticker,
         conditions: &conditions,
-        verified_snapshot_ids: &extracted.verified_snapshot_ids,
+        period_disclosures: &extracted.period_disclosures,
         evaluated_observations: &extracted.evaluated_observations,
         active_understanding_version,
         active_understanding_eligible,
@@ -465,6 +482,8 @@ pub fn auto_check_operating_conditions_with_options(
         && prior_state.last_persisted_fingerprint == evaluation_fingerprint
         && prior_state.last_valuation_plan_version == current_plan_version
         && let Some(existing_report) = load_latest_operating_report(paths, &canonical_ticker)?
+        && let Ok(report_bytes) = serde_json::to_vec(&existing_report)
+        && prior_state.last_report_sha256.as_deref() == Some(sha256_hex(&report_bytes).as_str())
     {
         return Ok(AutoCheckReport {
             ticker: canonical_ticker,
@@ -491,6 +510,9 @@ pub fn auto_check_operating_conditions_with_options(
     if pause_plan_on_challenge {
         let post_plan_version = valuation_plan::load_valuation_history(paths, &canonical_ticker)?
             .map(|h| h.current_version);
+        let report_sha256 = sha256_hex(
+            &serde_json::to_vec(&monitor_report).context("serialize monitor report digest")?,
+        );
         save_auto_check_state(
             paths,
             &AutoCheckPersistedState {
@@ -499,6 +521,7 @@ pub fn auto_check_operating_conditions_with_options(
                 last_persisted_fingerprint: evaluation_fingerprint.clone(),
                 last_evaluated_at_ms: now_ms,
                 last_valuation_plan_version: post_plan_version,
+                last_report_sha256: Some(report_sha256),
                 verified_snapshot_ids: extracted.verified_snapshot_ids.clone(),
                 period_disclosures: extracted.period_disclosures.clone(),
             },
@@ -740,7 +763,8 @@ mod tests {
         )?;
 
         // Preview run (--no-pause-plan) must NOT pause the plan or mark persisted state.
-        let preview = auto_check_operating_conditions_with_options(&p, "QHMS", NOW_2025, false)?;
+        let check_now = snap.captured_at_ms;
+        let preview = auto_check_operating_conditions_with_options(&p, "QHMS", check_now, false)?;
         assert!(!preview.idempotent_noop);
         assert!(preview.monitor_report.paused_plan_version.is_none());
         assert_eq!(
@@ -756,7 +780,7 @@ mod tests {
 
         // First real run pauses plan v1 -> v2 and challenges `oe_floor`, while keeping
         // `renewal_rate` and `manual_footnote` at `NeedsManualVerification`.
-        let first = auto_check_operating_conditions(&p, "QHMS", NOW_2025)?;
+        let first = auto_check_operating_conditions(&p, "QHMS", check_now)?;
         assert!(!first.idempotent_noop);
         assert_eq!(first.verified_snapshot_ids, vec![snap.snapshot_id.clone()]);
         assert_eq!(first.monitor_report.paused_plan_version, Some(2));
@@ -792,7 +816,7 @@ mod tests {
 
         // Repeat real run against the exact same verified snapshot MUST be idempotent:
         // zero duplicate challenge records, zero plan version bump.
-        let second = auto_check_operating_conditions(&p, "QHMS", NOW_2025 + 60_000)?;
+        let second = auto_check_operating_conditions(&p, "QHMS", check_now + 60_000)?;
         assert!(second.idempotent_noop);
         assert_eq!(second.evaluation_fingerprint, first.evaluation_fingerprint);
         assert_eq!(second.monitor_report.paused_plan_version, Some(2));
@@ -804,6 +828,16 @@ mod tests {
             2
         );
 
+        // Interleaved manual `monitor check` overwrites the shared latest report; the next
+        // `auto_check` MUST detect the digest mismatch instead of returning the manual report.
+        let _manual = evaluate_operating_conditions(&p, "QHMS", &[], check_now + 90_000)?;
+        let after_manual = auto_check_operating_conditions(&p, "QHMS", check_now + 100_000)?;
+        assert!(!after_manual.idempotent_noop);
+        assert!(matches!(
+            after_manual.monitor_report.results[0].verdict,
+            OperatingConditionVerdict::PremiseChallenged { .. }
+        ));
+
         // Revoking judgment v1 flips active eligibility without incrementing `version`;
         // auto_check MUST invalidate the cached fingerprint and re-evaluate A1 stale links.
         understanding::revoke_understanding(
@@ -813,7 +847,7 @@ mod tests {
             understanding::JudgmentOrigin::HumanDirect,
             "Premise invalidated",
         )?;
-        let after_revoke = auto_check_operating_conditions(&p, "QHMS", NOW_2025 + 120_000)?;
+        let after_revoke = auto_check_operating_conditions(&p, "QHMS", check_now + 120_000)?;
         assert!(!after_revoke.idempotent_noop);
         assert_ne!(
             after_revoke.evaluation_fingerprint,
@@ -860,7 +894,7 @@ mod tests {
             &"b1".repeat(32),
             vec![annual_row("FY2024", "2024-12-31", 500, Some(340), 100)],
         )?;
-        let run1 = auto_check_operating_conditions(&p, "QHMS", NOW_2025)?;
+        let run1 = auto_check_operating_conditions(&p, "QHMS", orig.captured_at_ms)?;
         assert!(matches!(
             run1.monitor_report.results[0].verdict,
             OperatingConditionVerdict::Intact { observed_value, .. } if observed_value == Decimal::new(34, 1)
@@ -868,7 +902,7 @@ mod tests {
         assert!(run1.restated_periods.is_empty());
 
         // Ensure strictly later timestamp for the amended FY2024 snapshot (2.60/share -> Challenged).
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::thread::sleep(std::time::Duration::from_millis(5));
         let amended = capture_snapshot(
             &p,
             "QHMS",
@@ -876,8 +910,19 @@ mod tests {
             vec![annual_row("FY2024", "2024-12-31", 500, Some(260), 100)],
         )?;
         assert_ne!(orig.snapshot_id, amended.snapshot_id);
+        assert!(amended.captured_at_ms > orig.captured_at_ms);
 
-        let run2 = auto_check_operating_conditions(&p, "QHMS", NOW_2025 + 10_000)?;
+        // Point-in-time as-of check at `orig.captured_at_ms` MUST NOT leak the later amendment!
+        let as_of_orig =
+            auto_check_operating_conditions_with_options(&p, "QHMS", orig.captured_at_ms, false)?;
+        assert_eq!(as_of_orig.period_disclosures.len(), 1);
+        assert!(as_of_orig.restated_periods.is_empty());
+        assert!(matches!(
+            as_of_orig.monitor_report.results[0].verdict,
+            OperatingConditionVerdict::Intact { observed_value, .. } if observed_value == Decimal::new(34, 1)
+        ));
+
+        let run2 = auto_check_operating_conditions(&p, "QHMS", amended.captured_at_ms)?;
         assert!(!run2.idempotent_noop);
         assert_eq!(run2.period_disclosures.len(), 2);
         assert!(!run2.period_disclosures[0].is_latest_for_period);
@@ -1000,6 +1045,94 @@ mod tests {
             r_missing.results[0].verdict,
             OperatingConditionVerdict::NeedsManualVerification { .. }
         ));
+
+        fs::remove_dir_all(p.repo_root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn price_or_assumption_only_snapshot_recapture_keeps_stable_evidence_ref_and_idempotency()
+    -> Result<()> {
+        let p = temp_workspace()?;
+        seed_waiting_plan(&p, "QHMS")?;
+        define_operating_condition(
+            &p,
+            OperatingCondition {
+                condition_id: "oe_floor".into(),
+                ticker: "QHMS".into(),
+                linked_judgment_version: None,
+                description: "Owner earnings per share >= 3.00".into(),
+                source_wording: None,
+                check_mode: ConditionCheckMode::AutoCheckable,
+                metric: OperatingMetricKind::OwnerEarningsPerShare,
+                op: ComparisonOp::LessThan,
+                threshold: Some(Decimal::from(3)),
+                disclosed_required: true,
+                created_at_ms: 0,
+            },
+        )?;
+
+        let snap1 = capture_snapshot(
+            &p,
+            "QHMS",
+            &"e1".repeat(32),
+            vec![annual_row("FY2024", "2024-12-31", 500, Some(250), 100)],
+        )?;
+        let run1 = auto_check_operating_conditions(&p, "QHMS", snap1.captured_at_ms)?;
+        assert!(!run1.idempotent_noop);
+        assert_eq!(run1.monitor_report.paused_plan_version, Some(2));
+
+        // Capture a second snapshot with different valuation assumptions (new snapshot_id),
+        // but identical SEC `source_sha256` and identical financial metrics.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut report2 = MungerReport {
+            schema_version: crate::calculator::REPORT_SCHEMA_VERSION,
+            computed_at_ms: store::now_ms(),
+            ticker: "QHMS".into(),
+            name: "QHMS Corp.".into(),
+            bucket: Bucket::Core,
+            source: DataSource::SecEdgar,
+            cik: None,
+            currency: "USD".into(),
+            circle: "Test".into(),
+            too_hard_reason: None,
+            assumptions: ValuationAssumptions {
+                multiple_low: Decimal::from(12),
+                multiple_high: Decimal::from(16),
+                target_return_pct: Decimal::from(12),
+                expected_growth_pct: Decimal::from(5),
+                strike_price_override: None,
+            },
+            price: None,
+            raw_sha256: Some("e1".repeat(32)),
+            latest_filing_end: Some("2024-12-31".into()),
+            annual_rows: vec![annual_row("FY2024", "2024-12-31", 500, Some(250), 100)],
+            ttm_row: None,
+            latest_ytd: None,
+            roic_5y_avg_pct: None,
+            roic_5y_stddev_pct: None,
+            gross_margin_5y_avg_pct: None,
+            gross_margin_5y_stddev_pct: None,
+            share_change_3y_pct: None,
+            share_change_5y_pct: None,
+            net_debt: None,
+            net_debt_to_owner_earnings: None,
+            fy_valuation: None,
+            ttm_valuation: None,
+            warnings: Vec::new(),
+            status: StrikeZoneStatus::Wait,
+            provenance_summary: Vec::new(),
+        };
+        report2.assumptions.multiple_high = Decimal::from(20);
+        let snap2 = evidence_snapshot::capture_evidence_snapshot(&p, &report2)?;
+        assert_ne!(snap1.snapshot_id, snap2.snapshot_id);
+
+        let run2 = auto_check_operating_conditions(&p, "QHMS", snap2.captured_at_ms)?;
+        assert!(run2.idempotent_noop);
+        assert!(run2.restated_periods.is_empty());
+        assert_eq!(run2.period_disclosures.len(), 1);
+        assert_eq!(run2.period_disclosures[0].snapshot_id, snap1.snapshot_id);
+        assert_eq!(run2.evaluated_observations[0].source_ref, snap1.snapshot_id);
 
         fs::remove_dir_all(p.repo_root)?;
         Ok(())
