@@ -489,6 +489,7 @@ fn render_feed_body(mut card: View, store: AppStore, feed: &DiscoveryFeed, l: Ui
                 .discovery
                 .load_workspace_notes(store.paths.get_untracked());
         }
+        card = card.child(render_discovery_action_status(store));
         for cand in &feed.candidates {
             card = card.child(render_candidate_row(store, cand, feed.demo_mode, l));
         }
@@ -743,9 +744,16 @@ fn render_candidate_row(
                     }),
                 )
                 .child(action_button(
-                    l.t("保存稍后研究", "Save Deferral"),
+                    if store.discovery.defer_saving.get() {
+                        l.t("保存中…", "Saving…")
+                    } else {
+                        l.t("保存稍后研究", "Save Deferral")
+                    },
                     true,
                     move || {
+                        if store.discovery.defer_saving.get_untracked() {
+                            return;
+                        }
                         let reason = store.discovery.defer_reason_draft.get_untracked();
                         store.discovery.submit_deferral(
                             store.paths.get_untracked(),
@@ -774,6 +782,46 @@ fn render_candidate_row(
     }
 
     row
+}
+
+fn render_discovery_action_status(store: AppStore) -> View {
+    view().w_full().child(dynamic(move || {
+        if let Some(err) = store.discovery.action_error.get() {
+            return view()
+                .w_full()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded_sm()
+                .bg(rgb(CORAL_BG))
+                .border_1()
+                .border_color(rgb(CORAL_BORDER))
+                .child(
+                    text(err)
+                        .font_family(FONT_UI)
+                        .text_size(px(TEXT_XS))
+                        .text_color(rgb(CORAL_FG)),
+                )
+                .into_element();
+        }
+        if let Some(notice) = store.discovery.action_notice.get() {
+            return view()
+                .w_full()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded_sm()
+                .bg(rgb(EMERALD_BG))
+                .border_1()
+                .border_color(rgb(EMERALD_BORDER))
+                .child(
+                    text(notice)
+                        .font_family(FONT_UI)
+                        .text_size(px(TEXT_XS))
+                        .text_color(rgb(EMERALD_FG)),
+                )
+                .into_element();
+        }
+        view().into_element()
+    }))
 }
 
 fn render_primary_excerpt_panel(store: AppStore, active_demo_mode: bool, l: UiLang) -> View {
