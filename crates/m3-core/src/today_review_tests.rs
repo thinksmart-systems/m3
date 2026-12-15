@@ -592,7 +592,7 @@ fn audit_rejects_wrong_ticker_or_fabricated_key_and_pauses_plan_on_reject() -> R
     //    pause ran) recovers cleanly on retry without losing the rejection audit record.
     let crash_paths = temp_ws("audit-02-crash-recover");
     let _ = seed_qinghe_plan(&crash_paths)?;
-    let crash_key = "plan_due:QINGHE:valuation_plan:price_reached:jv0:pv1";
+    let crash_key = "plan_due:QINGHE:willing_price:ep1:jv0:pv1";
     let mut partial = TodayReviewLedger::default();
     let rec = ReviewResolutionRecord {
         item_key: crash_key.to_owned(),
@@ -600,6 +600,7 @@ fn audit_rejects_wrong_ticker_or_fabricated_key_and_pauses_plan_on_reject() -> R
         resolution: ReviewResolution::Reject,
         note: "crash before pause".to_owned(),
         resolved_at_ms: now,
+        observed_price: Some(Decimal::from(39)),
     };
     partial
         .resolutions
@@ -634,5 +635,474 @@ fn audit_rejects_wrong_ticker_or_fabricated_key_and_pauses_plan_on_reject() -> R
     let _ = fs::remove_dir_all(&crash_paths.repo_root);
 
     let _ = fs::remove_dir_all(&paths.repo_root);
+    Ok(())
+}
+
+fn seed_confirmed_qhms_and_plan(paths: &WorkspacePaths) -> Result<()> {
+    let confirmed = understanding::confirm_understanding(
+        paths,
+        &understanding::ConfirmUnderstandingRequest {
+            ticker: "QHMS".to_owned(),
+            expected_version: 0,
+            origin: understanding::JudgmentOrigin::HumanDirect,
+            understanding: understanding::UnderstandingLevel::Understood,
+            willing_to_own: understanding::OwnershipWillingness::Yes,
+            notes: understanding::SixQuestionNotes {
+                how_it_makes_money: "Membership fees + curated private-label staples".to_owned(),
+                why_customers_stay: "High member renewal and scale purchasing".to_owned(),
+                why_competitors_cant_replace: "Direct sourcing scale".to_owned(),
+                where_cash_goes: "Disciplined store openings".to_owned(),
+                management_trust: "Long-term operator".to_owned(),
+                falsification_facts: vec![
+                    "Old-member renewal drops 2 consecutive periods".to_owned(),
+                ],
+                ..understanding::SixQuestionNotes::default()
+            },
+            change_summary: "Initial confirmed understanding".to_owned(),
+            evidence_snapshot_id: None,
+        },
+    )?;
+    assert_eq!(confirmed.current_version, 1);
+
+    let plan = valuation_plan::save_valuation_plan(
+        paths,
+        &SaveValuationPlanRequest {
+            ticker: "QHMS".to_owned(),
+            expected_version: 0,
+            scenarios: vec![ValuationScenarioInput {
+                label: "conservative".to_owned(),
+                per_share_owner_earnings: Some(Decimal::from(3)),
+                multiple: Some(Decimal::from(15)),
+                assumptions_source: "FY2025 10-K".to_owned(),
+                maintenance_capex_note: None,
+            }],
+            waiting_plan: OwnerWaitingPlan {
+                willing_price: Some(Decimal::from(40)),
+                alert_price: Some(Decimal::from(42)),
+                waiting_reason: "Wait for 40, alert at 42".to_owned(),
+                linked_judgment_version: Some(confirmed.current_version),
+                ..OwnerWaitingPlan::default()
+            },
+            formula_description: None,
+        },
+    )?;
+    assert_eq!(plan.version, 1);
+    Ok(())
+}
+
+#[test]
+fn audit_04_price_reentry_draft_isolation_and_independent_alert_price() -> Result<()> {
+    let paths = temp_ws("audit-04-price-episodes");
+    seed_confirmed_qhms_and_plan(&paths)?;
+    let now = 2_000_000_000_000u64;
+
+    let queue_at_price =
+        |price: i64, ts: u64, filings: Vec<ReviewFilingSignal>| -> Result<TodayReviewQueue> {
+            let mut prices = BTreeMap::new();
+            prices.insert("QHMS".to_owned(), Decimal::from(price));
+            build_today_review_queue(
+                &paths,
+                &TodayReviewInput {
+                    now_ms: ts,
+                    scoped_tickers: vec!["QHMS".to_owned()],
+                    current_prices: prices,
+                    corpus_filings: filings,
+                    ..TodayReviewInput::default()
+                },
+            )
+        };
+
+    // 1. Bug C: price 41 (between willing 40 and alert 42) surfaces an independent `alert_price`
+    //    item without conflating it with `willing_price`.
+    let q_alert = queue_at_price(41, now, Vec::new())?;
+    let alert_item = q_alert
+        .pending_items
+        .iter()
+        .find(|i| i.category == ReviewCategory::PlanDueOrPriceReached)
+        .context("expected independent alert_price item at 41")?;
+    assert_eq!(alert_item.source_id, "alert_price");
+    assert_eq!(alert_item.source_revision, "ep1");
+    assert_eq!(alert_item.item_key, "plan_due:QHMS:alert_price:ep1:jv1:pv1");
+    assert_eq!(
+        alert_item
+            .price_vs_willing
+            .as_ref()
+            .map(|p| p.trigger_state.as_str()),
+        Some("alert_reached")
+    );
+    assert!(alert_item.headline.contains("41 <= 42"));
+    let _ = resolve_today_review_item_in_queue(
+        &paths,
+        &q_alert,
+        &alert_item.item_key,
+        "QHMS",
+        ReviewResolution::Maintain,
+        "noted early alert at 41",
+    )?;
+
+    // 2. Bug A: first drop to 39 opens willing_price episode 1; resolving Maintain preserves
+    //    observed_price = 39 in audit history.
+    let q_39 = queue_at_price(39, now + 1_000, Vec::new())?;
+    let item_39 = q_39
+        .pending_items
+        .iter()
+        .find(|i| i.source_id == "willing_price")
+        .context("expected willing_price ep1 at 39")?;
+    assert_eq!(item_39.source_revision, "ep1");
+    assert_eq!(item_39.item_key, "plan_due:QHMS:willing_price:ep1:jv1:pv1");
+    assert_eq!(
+        item_39.price_vs_willing.as_ref().map(|p| p.current_price),
+        Some(Decimal::from(39))
+    );
+    let rec_39 = resolve_today_review_item_in_queue(
+        &paths,
+        &q_39,
+        &item_39.item_key,
+        "QHMS",
+        ReviewResolution::Maintain,
+        "hold at 39",
+    )?;
+    assert_eq!(rec_39.observed_price, Some(Decimal::from(39)));
+
+    // Repeated sync at 39 stays resolved (deduplicated).
+    let q_39_repeat = queue_at_price(39, now + 2_000, Vec::new())?;
+    assert!(
+        q_39_repeat
+            .pending_items
+            .iter()
+            .all(|i| i.category != ReviewCategory::PlanDueOrPriceReached)
+    );
+    assert!(
+        q_39_repeat
+            .resolved_items
+            .iter()
+            .any(|i| i.item_key == item_39.item_key)
+    );
+
+    // Price rises to 45 (above willing 40 and alert 42) -> closes active episodes.
+    let q_45 = queue_at_price(45, now + 3_000, Vec::new())?;
+    assert!(
+        q_45.pending_items
+            .iter()
+            .all(|i| i.category != ReviewCategory::PlanDueOrPriceReached)
+    );
+    let mid_ledger = load_today_review_ledger(&paths)?;
+    let ep_after_45 = mid_ledger
+        .price_episodes
+        .get("QHMS:pv1:willing_price")
+        .context("expected durable willing_price episode state")?;
+    assert_eq!(ep_after_45.episode_seq, 1);
+    assert!(!ep_after_45.currently_triggered);
+    assert_eq!(ep_after_45.last_observed_price, Decimal::from(45));
+
+    // Price drops again to 38 -> opens NEW episode 2 (`ep2`) with observed price 38,
+    // NEVER silently reusing the resolved 39 decision!
+    let q_38 = queue_at_price(38, now + 4_000, Vec::new())?;
+    let item_38 = q_38
+        .pending_items
+        .iter()
+        .find(|i| i.source_id == "willing_price")
+        .context("expected fresh willing_price ep2 at 38")?;
+    assert_eq!(item_38.source_revision, "ep2");
+    assert_eq!(item_38.item_key, "plan_due:QHMS:willing_price:ep2:jv1:pv1");
+    assert_ne!(item_38.item_key, item_39.item_key);
+    assert_eq!(
+        item_38.price_vs_willing.as_ref().map(|p| p.current_price),
+        Some(Decimal::from(38))
+    );
+
+    let rec_38 = resolve_today_review_item_in_queue(
+        &paths,
+        &q_38,
+        &item_38.item_key,
+        "QHMS",
+        ReviewResolution::Maintain,
+        "re-evaluated at 38",
+    )?;
+    assert_eq!(rec_38.observed_price, Some(Decimal::from(38)));
+    // Prior 39 resolution audit remains untouched with observed_price = 39.
+    let audit_ledger = load_today_review_ledger(&paths)?;
+    assert_eq!(
+        audit_ledger
+            .resolutions
+            .get(&item_39.item_key)
+            .and_then(|r| r.observed_price),
+        Some(Decimal::from(39))
+    );
+
+    // 3. Bug B: saving an unconfirmed understanding draft advances `record.current_version`
+    //    but MUST NOT change `judgment_version` or re-trigger resolved price/operating items!
+    let op_filing = vec![ReviewFilingSignal {
+        ticker: "QHMS".to_owned(),
+        source_id: "10-Q-2026Q1".to_owned(),
+        source_revision: "rev1".to_owned(),
+        headline: "CapEx guidance slightly higher".to_owned(),
+        new_evidence: "Store remodels up 5%".to_owned(),
+        prior_assumption: Some("Flat maintenance CapEx".to_owned()),
+        undermines_assumption: true,
+        missing_fields: Vec::new(),
+        global_rank: Some(1),
+        published_at_ms: now + 4_500,
+    }];
+    let q_op = queue_at_price(38, now + 5_000, op_filing.clone())?;
+    let op_item = q_op
+        .pending_items
+        .iter()
+        .find(|i| i.category == ReviewCategory::OperatingChange)
+        .context("expected operating change item")?;
+    assert_eq!(op_item.judgment_version, 1);
+    let _ = resolve_today_review_item_in_queue(
+        &paths,
+        &q_op,
+        &op_item.item_key,
+        "QHMS",
+        ReviewResolution::Maintain,
+        "within tolerance",
+    )?;
+
+    let draft = understanding::save_understanding_draft(
+        &paths,
+        &understanding::DraftUnderstandingRequest {
+            ticker: "QHMS".to_owned(),
+            expected_version: 1,
+            origin: understanding::JudgmentOrigin::HumanDirect,
+            understanding: understanding::UnderstandingLevel::Understood,
+            willing_to_own: understanding::OwnershipWillingness::Yes,
+            notes: understanding::SixQuestionNotes {
+                how_it_makes_money: "Draft refinement while reading Q1".to_owned(),
+                ..understanding::SixQuestionNotes::default()
+            },
+            change_summary: "Unconfirmed working draft".to_owned(),
+        },
+    )?;
+    assert_eq!(draft.current_version, 2);
+
+    let q_after_draft = queue_at_price(38, now + 6_000, op_filing)?;
+    assert!(
+        q_after_draft
+            .pending_items
+            .iter()
+            .all(|i| i.category != ReviewCategory::PlanDueOrPriceReached),
+        "unconfirmed draft edit must NOT re-trigger resolved price alert"
+    );
+    assert!(
+        q_after_draft
+            .pending_items
+            .iter()
+            .all(|i| i.category != ReviewCategory::OperatingChange),
+        "unconfirmed draft edit must NOT re-trigger resolved operating change"
+    );
+    assert!(
+        q_after_draft
+            .resolved_items
+            .iter()
+            .any(|i| i.item_key == item_38.item_key)
+    );
+
+    // 4. Bug C re-entry: after 45 closed alert_price ep1, returning to 41 opens alert_price ep2.
+    let q_alert_2 = queue_at_price(41, now + 7_000, Vec::new())?;
+    let alert_item_2 = q_alert_2
+        .pending_items
+        .iter()
+        .find(|i| i.source_id == "alert_price")
+        .context("expected fresh alert_price ep2 at 41 after crossing 45")?;
+    assert_eq!(alert_item_2.source_revision, "ep2");
+    assert_eq!(
+        alert_item_2.item_key,
+        "plan_due:QHMS:alert_price:ep2:jv1:pv1"
+    );
+
+    let _ = fs::remove_dir_all(&paths.repo_root);
+    Ok(())
+}
+
+#[test]
+fn audit_04_revocation_advances_jv_and_legacy_ep1_resolution_migrates() -> Result<()> {
+    let now = 2_000_000_000_000u64;
+
+    // 1. Revoking understanding advances committed judgment version (must NOT fall back to jv0
+    //    and silently match a pre-confirmation jv0:pv0 filing resolution).
+    let rev_paths = temp_ws("audit-04-revoke-jv");
+    let filing = vec![ReviewFilingSignal {
+        ticker: "ACME".to_owned(),
+        source_id: "10-K-2026".to_owned(),
+        source_revision: "rev1".to_owned(),
+        headline: "Margin pressure in core segment".to_owned(),
+        new_evidence: "Gross margin fell 200bps".to_owned(),
+        prior_assumption: Some("Stable margins".to_owned()),
+        undermines_assumption: true,
+        missing_fields: Vec::new(),
+        global_rank: Some(1),
+        published_at_ms: now,
+    }];
+    let q0 = build_today_review_queue(
+        &rev_paths,
+        &TodayReviewInput {
+            now_ms: now,
+            scoped_tickers: vec!["ACME".to_owned()],
+            corpus_filings: filing.clone(),
+            ..TodayReviewInput::default()
+        },
+    )?;
+    let f0 = q0
+        .pending_items
+        .iter()
+        .find(|i| i.category == ReviewCategory::OperatingChange)
+        .context("expected pre-confirmation filing at jv0")?;
+    assert_eq!(f0.judgment_version, 0);
+    let _ = resolve_today_review_item_in_queue(
+        &rev_paths,
+        &q0,
+        &f0.item_key,
+        "ACME",
+        ReviewResolution::Maintain,
+        "acknowledged pre-confirmation",
+    )?;
+    let _ = understanding::confirm_understanding(
+        &rev_paths,
+        &understanding::ConfirmUnderstandingRequest {
+            ticker: "ACME".to_owned(),
+            expected_version: 0,
+            origin: understanding::JudgmentOrigin::HumanDirect,
+            understanding: understanding::UnderstandingLevel::Understood,
+            willing_to_own: understanding::OwnershipWillingness::Yes,
+            notes: understanding::SixQuestionNotes {
+                how_it_makes_money: "Widgets".to_owned(),
+                why_customers_stay: "Switching costs".to_owned(),
+                why_competitors_cant_replace: "Scale".to_owned(),
+                where_cash_goes: "Buybacks".to_owned(),
+                management_trust: "Aligned".to_owned(),
+                falsification_facts: vec!["Gross margin < 30%".to_owned()],
+                ..understanding::SixQuestionNotes::default()
+            },
+            change_summary: "Initial confirm".to_owned(),
+            evidence_snapshot_id: None,
+        },
+    )?;
+    let revoked = understanding::revoke_understanding(
+        &rev_paths,
+        "ACME",
+        1,
+        understanding::JudgmentOrigin::HumanDirect,
+        "No longer confident in margin durability",
+    )?;
+    assert_eq!(revoked.current_version, 2);
+
+    let q_revoked = build_today_review_queue(
+        &rev_paths,
+        &TodayReviewInput {
+            now_ms: now + 1_000,
+            scoped_tickers: vec!["ACME".to_owned()],
+            corpus_filings: filing,
+            ..TodayReviewInput::default()
+        },
+    )?;
+    let f_revoked = q_revoked
+        .pending_items
+        .iter()
+        .find(|i| i.category == ReviewCategory::OperatingChange)
+        .context("expected filing to stay pending after revocation instead of matching jv0")?;
+    assert_eq!(f_revoked.judgment_version, 2);
+    assert_ne!(f_revoked.item_key, f0.item_key);
+    let _ = fs::remove_dir_all(&rev_paths.repo_root);
+
+    // 2. Pre-upgrade legacy `valuation_plan:price_reached` resolution stays resolved for ep1
+    //    while price remains below willing, but recovery (45) + re-entry (38) opens fresh ep2!
+    let mig_paths = temp_ws("audit-04-legacy-ep1");
+    seed_confirmed_qhms_and_plan(&mig_paths)?;
+    let legacy_key = "plan_due:QHMS:valuation_plan:price_reached:jv1:pv1";
+    let mut legacy_ledger = TodayReviewLedger::default();
+    let legacy_rec = ReviewResolutionRecord {
+        item_key: legacy_key.to_owned(),
+        ticker: "QHMS".to_owned(),
+        resolution: ReviewResolution::Maintain,
+        note: "resolved before upgrade".to_owned(),
+        resolved_at_ms: now,
+        observed_price: None,
+    };
+    legacy_ledger
+        .resolutions
+        .insert(legacy_key.to_owned(), legacy_rec.clone());
+    legacy_ledger.resolution_history.push(legacy_rec);
+    write_json_atomic(&today_reviews_path(&mig_paths), &legacy_ledger)?;
+
+    let run_mig = |price: i64, ts: u64| -> Result<TodayReviewQueue> {
+        let mut prices = BTreeMap::new();
+        prices.insert("QHMS".to_owned(), Decimal::from(price));
+        build_today_review_queue(
+            &mig_paths,
+            &TodayReviewInput {
+                now_ms: ts,
+                scoped_tickers: vec!["QHMS".to_owned()],
+                current_prices: prices,
+                ..TodayReviewInput::default()
+            },
+        )
+    };
+    let q_mig_39 = run_mig(39, now + 1_000)?;
+    assert!(
+        q_mig_39
+            .pending_items
+            .iter()
+            .all(|i| i.category != ReviewCategory::PlanDueOrPriceReached),
+        "legacy price_reached resolution must carry into ep1 without spurious re-trigger"
+    );
+    assert!(
+        q_mig_39
+            .resolved_items
+            .iter()
+            .any(|i| i.item_key == "plan_due:QHMS:willing_price:ep1:jv1:pv1")
+    );
+
+    let _ = run_mig(45, now + 2_000)?;
+    let q_mig_38 = run_mig(38, now + 3_000)?;
+    let fresh_ep2 = q_mig_38
+        .pending_items
+        .iter()
+        .find(|i| i.source_id == "willing_price")
+        .context("expected fresh pending ep2 after 45 -> 38 re-entry")?;
+    assert_eq!(fresh_ep2.source_revision, "ep2");
+    assert_eq!(
+        fresh_ep2.item_key,
+        "plan_due:QHMS:willing_price:ep2:jv1:pv1"
+    );
+
+    let _ = fs::remove_dir_all(&mig_paths.repo_root);
+
+    // 3. Upgraded workspace with legacy `price_reached` resolution where the FIRST post-upgrade
+    //    observation is recovery (45 > 40) MUST record closed ep1 so a subsequent drop (38)
+    //    opens fresh pending ep2 rather than silently inheriting the legacy resolution!
+    let rec_first_paths = temp_ws("audit-04-legacy-recovery-first");
+    seed_confirmed_qhms_and_plan(&rec_first_paths)?;
+    write_json_atomic(&today_reviews_path(&rec_first_paths), &legacy_ledger)?;
+    let run_rec_first = |price: i64, ts: u64| -> Result<TodayReviewQueue> {
+        let mut prices = BTreeMap::new();
+        prices.insert("QHMS".to_owned(), Decimal::from(price));
+        build_today_review_queue(
+            &rec_first_paths,
+            &TodayReviewInput {
+                now_ms: ts,
+                scoped_tickers: vec!["QHMS".to_owned()],
+                current_prices: prices,
+                ..TodayReviewInput::default()
+            },
+        )
+    };
+    let _ = run_rec_first(45, now + 1_000)?;
+    let q_reentry = run_rec_first(38, now + 2_000)?;
+    let reentry_item = q_reentry
+        .pending_items
+        .iter()
+        .find(|i| i.source_id == "willing_price")
+        .context(
+            "expected fresh pending ep2 when recovery 45 was first post-upgrade observation",
+        )?;
+    assert_eq!(reentry_item.source_revision, "ep2");
+    assert_eq!(
+        reentry_item.item_key,
+        "plan_due:QHMS:willing_price:ep2:jv1:pv1"
+    );
+    let _ = fs::remove_dir_all(&rec_first_paths.repo_root);
+
     Ok(())
 }

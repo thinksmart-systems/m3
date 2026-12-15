@@ -24,11 +24,19 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::domain_types::Ticker;
-use crate::model::{SyncStatusFile, parse_decimal_token};
+use crate::model::SyncStatusFile;
 use crate::store::{self, WorkspacePaths, now_ms, read_json, write_json_atomic};
 use crate::understanding;
 use crate::valuation_plan::{
     self, SaveValuationPlanRequest, ValuationPlanVersion, ValuationScenarioInput, WaitingTrigger,
+};
+
+#[path = "today_review_episodes.rs"]
+mod episodes;
+pub use episodes::PriceEpisodeState;
+use episodes::{
+    PriceEpisodeObservation, apply_price_episode_observations, build_plan_trigger_item,
+    confirmed_judgment_version, serde_decimal_str, serde_opt_decimal_str,
 };
 
 /// Current schema version for persisted `workbench/today_reviews.json`.
@@ -37,21 +45,6 @@ pub const TODAY_REVIEWS_SCHEMA_VERSION: u32 = 1;
 pub const TODAY_REVIEWS_FILENAME: &str = "today_reviews.json";
 
 static TODAY_REVIEWS_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
-
-mod serde_decimal_str {
-    use super::parse_decimal_token;
-    use rust_decimal::Decimal;
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(val: &Decimal, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&val.normalize().to_string())
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Decimal, D::Error> {
-        let raw = String::deserialize(d)?;
-        parse_decimal_token(&raw).map_err(serde::de::Error::custom)
-    }
-}
 
 /// Priority-ordered review category for the P4 "Today" queue.
 ///
@@ -116,6 +109,13 @@ pub struct ReviewResolutionRecord {
     #[serde(default)]
     pub note: String,
     pub resolved_at_ms: u64,
+    /// Observed market price at the time of resolution for price-triggered items.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_opt_decimal_str"
+    )]
+    pub observed_price: Option<Decimal>,
 }
 
 /// Durable write-ahead intent ensuring an interrupted `Reject` plan-pause can be safely replayed.
@@ -138,6 +138,9 @@ pub struct TodayReviewLedger {
     /// Recoverable write-ahead intents for linked valuation plan pauses.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_plan_pauses: BTreeMap<String, PendingPlanPause>,
+    /// Durable per-`(ticker, plan_version, trigger_kind)` price-crossing episode state.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub price_episodes: BTreeMap<String, PriceEpisodeState>,
 }
 
 impl Default for TodayReviewLedger {
@@ -147,6 +150,7 @@ impl Default for TodayReviewLedger {
             resolutions: BTreeMap::new(),
             resolution_history: Vec::new(),
             pending_plan_pauses: BTreeMap::new(),
+            price_episodes: BTreeMap::new(),
         }
     }
 }
@@ -489,6 +493,7 @@ pub fn resolve_today_review_item_in_queue(
             resolution,
             note: trimmed_note.to_owned(),
             resolved_at_ms: now_ms(),
+            observed_price: target.price_vs_willing.as_ref().map(|p| p.current_price),
         };
         ledger
             .resolutions
@@ -717,6 +722,35 @@ fn source_gap_reason(src: &SourceCoverageStatus, current_ms: u64) -> Option<Stri
     None
 }
 
+fn sync_price_episodes(
+    paths: &WorkspacePaths,
+    observations: &[PriceEpisodeObservation],
+    current_ms: u64,
+) -> Result<TodayReviewLedger> {
+    let ledger = load_today_review_ledger(paths)?;
+    if observations.is_empty() {
+        return Ok(ledger);
+    }
+    let mut probe = ledger.price_episodes.clone();
+    if !apply_price_episode_observations(&mut probe, &ledger.resolutions, observations, current_ms)
+    {
+        return Ok(ledger);
+    }
+    with_today_reviews_lock(paths, || {
+        let mut latest = load_today_review_ledger(paths)?;
+        let resolutions_snapshot = latest.resolutions.clone();
+        if apply_price_episode_observations(
+            &mut latest.price_episodes,
+            &resolutions_snapshot,
+            observations,
+            current_ms,
+        ) {
+            write_json_atomic(&today_reviews_path(paths), &latest)?;
+        }
+        Ok(latest)
+    })
+}
+
 /// Evaluates all scoped filings, coverage gaps, valuation plans, open P2 research questions,
 /// and discovery candidates into a deduplicated, priority-ordered [`TodayReviewQueue`].
 pub fn build_today_review_queue(
@@ -728,7 +762,6 @@ pub fn build_today_review_queue(
     } else {
         input.now_ms
     };
-    let ledger = load_today_review_ledger(paths)?;
     let scoped_tickers = resolve_scoped_tickers(paths, &input.scoped_tickers);
 
     // Load per-ticker P2 understanding & P3 valuation plan versions once.
@@ -743,6 +776,49 @@ pub fn build_today_review_queue(
         }
     }
 
+    // Evaluate verified prices & update durable price-crossing episodes before reading resolutions.
+    let mut evaluated_triggers: BTreeMap<String, (Option<Decimal>, Option<WaitingTrigger>)> =
+        BTreeMap::new();
+    let mut episode_observations: Vec<PriceEpisodeObservation> = Vec::new();
+    for (ticker, history) in &valuation_by_ticker {
+        let Some(latest) = history.versions.last() else {
+            continue;
+        };
+        let price_opt = input.current_prices.get(ticker).copied().or_else(|| {
+            store::load_cached_price(paths, ticker)
+                .filter(|p| crate::market::validate_quote_session(p, current_ms).is_ok())
+                .map(|p| p.price)
+        });
+        let trigger_opt = match price_opt {
+            Some(price) => {
+                let trig = valuation_plan::evaluate_plan_trigger_checked(
+                    paths, ticker, latest, price, current_ms,
+                )?;
+                let (willing_active, alert_active) = match &trig {
+                    WaitingTrigger::Triggered { .. } => (Some(true), None),
+                    WaitingTrigger::AlertReached { .. } => (Some(false), Some(true)),
+                    WaitingTrigger::Waiting { .. } => (Some(false), Some(false)),
+                    WaitingTrigger::PausedNeedsReview { .. }
+                    | WaitingTrigger::Expired { .. }
+                    | WaitingTrigger::NoWillingPrice => (None, None),
+                };
+                if willing_active.is_some() || alert_active.is_some() {
+                    episode_observations.push(PriceEpisodeObservation {
+                        ticker: ticker.clone(),
+                        plan_version: latest.version,
+                        willing_active,
+                        alert_active,
+                        current_price: price,
+                    });
+                }
+                Some(trig)
+            }
+            None => None,
+        };
+        evaluated_triggers.insert(ticker.clone(), (price_opt, trigger_opt));
+    }
+    let ledger = sync_price_episodes(paths, &episode_observations, current_ms)?;
+
     let mut dedup_items: BTreeMap<String, TodayReviewItem> = BTreeMap::new();
     let mut open_operating_change_tickers: BTreeSet<String> = BTreeSet::new();
 
@@ -755,10 +831,7 @@ pub fn build_today_review_queue(
     );
     for filing in scoped_filings {
         let ticker = filing.ticker.trim().to_ascii_uppercase();
-        let jv = understanding_by_ticker
-            .get(&ticker)
-            .map(|u| u.current_version)
-            .unwrap_or(0);
+        let jv = confirmed_judgment_version(understanding_by_ticker.get(&ticker));
         let pv = valuation_by_ticker
             .get(&ticker)
             .map(|v| v.current_version)
@@ -872,23 +945,19 @@ pub fn build_today_review_queue(
         }
     }
 
-    // 3. Valuation waiting plans (expired, paused for review, or price reached willing price).
+    // 3. Valuation waiting plans (expired, paused for review, alert price, or willing price).
     for (ticker, history) in &valuation_by_ticker {
         let Some(latest) = history.versions.last() else {
             continue;
         };
-        let jv = understanding_by_ticker
-            .get(ticker)
-            .map(|u| u.current_version)
-            .unwrap_or(0);
+        let jv = confirmed_judgment_version(understanding_by_ticker.get(ticker));
         let pv = latest.version;
         let has_open_operating_change = open_operating_change_tickers.contains(ticker);
 
-        let price_opt = input.current_prices.get(ticker).copied().or_else(|| {
-            store::load_cached_price(paths, ticker)
-                .filter(|p| crate::market::validate_quote_session(p, current_ms).is_ok())
-                .map(|p| p.price)
-        });
+        let (price_opt, trigger_opt) = evaluated_triggers
+            .get(ticker)
+            .cloned()
+            .unwrap_or((None, None));
 
         let Some(price) = price_opt else {
             if let Some(wp) = latest.waiting_plan.willing_price {
@@ -965,119 +1034,19 @@ pub fn build_today_review_queue(
             continue;
         };
 
-        let trigger = valuation_plan::evaluate_plan_trigger(latest, price, current_ms)?;
-        let (should_emit, rev_tag, headline, price_summary, paused) = match trigger {
-            WaitingTrigger::Triggered {
-                willing_price,
-                current_price,
-                ..
-            } => {
-                let paused = has_open_operating_change || latest.waiting_plan.needs_review;
-                let headline = if paused {
-                    format!(
-                        "{ticker} reached {} (willing {}), PAUSED pending operating-change review",
-                        current_price.normalize(),
-                        willing_price.normalize()
-                    )
-                } else {
-                    format!(
-                        "{ticker} reached {} (at or below willing {})",
-                        current_price.normalize(),
-                        willing_price.normalize()
-                    )
-                };
-                (
-                    true,
-                    if paused {
-                        "price_reached_paused"
-                    } else {
-                        "price_reached"
-                    },
-                    headline,
-                    Some(PriceVsWillingSummary {
-                        current_price,
-                        willing_price,
-                        trigger_state: if paused {
-                            "paused_needs_review".to_owned()
-                        } else {
-                            "triggered".to_owned()
-                        },
-                    }),
-                    paused,
-                )
-            }
-            WaitingTrigger::PausedNeedsReview {
-                willing_price,
-                current_price,
-            } => (
-                true,
-                "paused_needs_review",
-                format!(
-                    "{ticker} plan paused for review (price {}, prior willing {})",
-                    current_price.normalize(),
-                    willing_price.normalize()
-                ),
-                Some(PriceVsWillingSummary {
-                    current_price,
-                    willing_price,
-                    trigger_state: "paused_needs_review".to_owned(),
-                }),
-                true,
-            ),
-            WaitingTrigger::Expired {
-                willing_price,
-                expires_at_ms,
-            } => (
-                true,
-                "expired",
-                format!(
-                    "{ticker} waiting plan expired (expires_at_ms={expires_at_ms}, willing {})",
-                    willing_price.normalize()
-                ),
-                Some(PriceVsWillingSummary {
-                    current_price: price,
-                    willing_price,
-                    trigger_state: "expired".to_owned(),
-                }),
-                has_open_operating_change || latest.waiting_plan.needs_review,
-            ),
-            WaitingTrigger::NoWillingPrice
-            | WaitingTrigger::AlertReached { .. }
-            | WaitingTrigger::Waiting { .. } => (false, "", String::new(), None, false),
+        let Some(trigger) = trigger_opt else {
+            continue;
         };
-
-        if should_emit {
-            let item_key = build_item_key("plan_due", ticker, "valuation_plan", rev_tag, jv, pv);
-            let resolution = ledger.resolutions.get(&item_key).cloned();
-            dedup_items.entry(item_key.clone()).or_insert(TodayReviewItem {
-                item_key,
-                category: ReviewCategory::PlanDueOrPriceReached,
-                ticker: ticker.clone(),
-                source_id: "valuation_plan".to_owned(),
-                source_revision: rev_tag.to_owned(),
-                judgment_version: jv,
-                plan_version: pv,
-                condition_outcome: if paused {
-                    ConditionCheckOutcome::NeedsVerification {
-                        missing_items: vec![
-                            "Re-confirm understanding and valuation premises before paper allocation"
-                                .to_owned(),
-                        ],
-                    }
-                } else {
-                    ConditionCheckOutcome::Triggered
-                },
-                headline,
-                prior_assumption: if latest.waiting_plan.waiting_reason.is_empty() {
-                    None
-                } else {
-                    Some(latest.waiting_plan.waiting_reason.clone())
-                },
-                new_evidence: Some(format!("current_price={}", price.normalize())),
-                price_vs_willing: price_summary,
-                plan_paused_for_review: paused,
-                resolution,
-            });
+        if let Some(item) = build_plan_trigger_item(
+            ticker,
+            latest,
+            trigger,
+            price,
+            jv,
+            has_open_operating_change,
+            &ledger,
+        ) {
+            dedup_items.entry(item.item_key.clone()).or_insert(item);
         }
     }
 
@@ -1150,7 +1119,12 @@ pub fn build_today_review_queue(
     let mut pending_items = Vec::new();
     let mut resolved_items = Vec::new();
     for item in dedup_items.into_values() {
-        if item.resolution.is_some() && !ledger.pending_plan_pauses.contains_key(&item.item_key) {
+        let has_pending_pause = ledger.pending_plan_pauses.contains_key(&item.item_key)
+            || item
+                .resolution
+                .as_ref()
+                .is_some_and(|r| ledger.pending_plan_pauses.contains_key(&r.item_key));
+        if item.resolution.is_some() && !has_pending_pause {
             resolved_items.push(item);
         } else {
             pending_items.push(item);
