@@ -518,8 +518,18 @@ fn render_review_item_card(store: AppStore, item: &TodayReviewItem, l: UiLang) -
             },
         ));
 
+    actions = actions
+        .child(action_button(l.t("维持", "Maintain"), false, move || {
+            dispatch_resolution(store, &key_m, &tick_m, ReviewResolution::Maintain, "");
+        }))
+        .child(action_button(l.t("修订", "Revise"), false, move || {
+            store.m2.start_today_revision(&item_for_revise);
+            store.open_company(&item_for_revise.ticker, CompanyViewTab::FinancialsMemo);
+        }));
+
     if shows_recheck_action(item.category) {
         actions = actions.child(action_button(l.t("补查", "Recheck"), false, move || {
+            store.start_sync();
             let paths = store.paths.get_untracked();
             store.m2.refresh_today_review_guarded(
                 paths,
@@ -527,18 +537,7 @@ fn render_review_item_card(store: AppStore, item: &TodayReviewItem, l: UiLang) -
                 store.inbox_catching_up.get_untracked(),
             );
         }));
-    } else {
-        actions = actions
-            .child(action_button(l.t("维持", "Maintain"), false, move || {
-                dispatch_resolution(store, &key_m, &tick_m, ReviewResolution::Maintain, "");
-            }))
-            .child(action_button(l.t("修订", "Revise"), false, move || {
-                store.m2.start_today_revision(&item_for_revise);
-                store.open_company(&item_for_revise.ticker, CompanyViewTab::FinancialsMemo);
-            }));
-    }
-
-    if allows_investment_reject(item.category) {
+    } else if allows_investment_reject(item.category) {
         actions = actions.child(action_button(l.t("否决", "Reject"), false, move || {
             dispatch_resolution(store, &key_x, &tick_x, ReviewResolution::Reject, "");
         }));

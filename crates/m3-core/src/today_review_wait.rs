@@ -334,9 +334,18 @@ pub(super) fn evaluate_active_waits(
         let Ok(parsed) = parse_item_key(&rec.item_key) else {
             continue;
         };
+        let is_gap_kind = matches!(
+            parsed.kind.as_str(),
+            "data_gap" | "coverage_gap" | "price_gap"
+        );
+        let reopen_kind = if is_gap_kind {
+            parsed.kind.as_str()
+        } else {
+            "operating_change"
+        };
         let wait_tag = wait_identity_tag(&rec.item_key);
-        let until_prefix = format!("operating_change:{}:wait_until_", rec.ticker);
-        let filing_prefix = format!("operating_change:{}:wait_filing_{wait_tag}_", rec.ticker);
+        let until_prefix = format!("{reopen_kind}:{}:wait_until_", rec.ticker);
+        let filing_prefix = format!("{reopen_kind}:{}:wait_filing_{wait_tag}_", rec.ticker);
 
         // If any reopened item for this originating wait has already been resolved in the durable
         // ledger, the wait is permanently consumed (never re-alerts even if the triggering filing
@@ -399,7 +408,7 @@ pub(super) fn evaluate_active_waits(
             }
             Some((source_id, source_rev, evidence)) => {
                 let reopen_key = build_item_key(
-                    "operating_change",
+                    reopen_kind,
                     &rec.ticker,
                     &source_id,
                     &source_rev,
@@ -408,17 +417,30 @@ pub(super) fn evaluate_active_waits(
                 );
                 let resolution = ledger.resolutions.get(&reopen_key).cloned();
                 let already_handled = resolution.is_some();
+                let (reopen_category, reopen_outcome) = if is_gap_kind {
+                    (
+                        ReviewCategory::DataGapOrStale,
+                        ConditionCheckOutcome::NeedsVerification {
+                            missing_items: vec![evidence.clone()],
+                        },
+                    )
+                } else {
+                    (
+                        ReviewCategory::OperatingChange,
+                        ConditionCheckOutcome::Triggered,
+                    )
+                };
                 dedup_items
                     .entry(reopen_key.clone())
                     .or_insert(TodayReviewItem {
                         item_key: reopen_key.clone(),
-                        category: ReviewCategory::OperatingChange,
+                        category: reopen_category,
                         ticker: rec.ticker.clone(),
                         source_id,
                         source_revision: source_rev,
                         judgment_version: parsed.judgment_version,
                         plan_version: parsed.plan_version,
-                        condition_outcome: ConditionCheckOutcome::Triggered,
+                        condition_outcome: reopen_outcome,
                         headline: format!(
                             "{} wait condition met ({})",
                             rec.ticker,
