@@ -743,6 +743,11 @@ pub fn save_valuation_plan(
             waiting_plan.needs_review,
         )?;
     }
+    let mut bound_evidence = crate::understanding_evidence::carry_judgment_evidence_to_plan(
+        paths,
+        ticker.as_str(),
+        &mut waiting_plan,
+    )?;
     if let Some(id) = waiting_plan.evidence_snapshot_id.as_deref() {
         let verified = crate::evidence_snapshot::verify_evidence_snapshot(paths, id)
             .with_context(|| format!("verify explicit evidence_snapshot_id `{id}`"))?;
@@ -755,7 +760,11 @@ pub fn save_valuation_plan(
     } else if let Some(snap) =
         crate::evidence_snapshot::capture_evidence_snapshot_for_ticker(paths, ticker.as_str())?
     {
-        waiting_plan.evidence_snapshot_id = Some(snap.snapshot_id);
+        waiting_plan.evidence_snapshot_id = Some(snap.snapshot_id.clone());
+        if let Some(ref mut ev) = bound_evidence {
+            ev.evidence_snapshot_id = Some(snap.snapshot_id);
+            ev.has_primary_evidence = true;
+        }
     }
 
     let formula_description = req
@@ -787,11 +796,6 @@ pub fn save_valuation_plan(
             .current_version
             .checked_add(1)
             .context("valuation plan version overflow")?;
-        let bound_evidence = crate::understanding_evidence::carry_judgment_evidence_to_plan(
-            paths,
-            ticker.as_str(),
-            &mut waiting_plan,
-        )?;
         let version = ValuationPlanVersion {
             version: next_version,
             created_at_ms: now_ms(),

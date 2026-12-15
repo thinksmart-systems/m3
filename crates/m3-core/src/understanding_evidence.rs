@@ -479,7 +479,14 @@ mod tests {
         .unwrap();
         assert_eq!(rec_v1.current_version, 1);
 
-        // 3. Save P3 ValuationPlan v1 linked to P2 v1 — must carry v1 snapshot + excerpt ref!
+        // 3. Even if a newer FY2025 computed report is written on disk before P3 is saved,
+        //    saving P3 ValuationPlan v1 linked to P2 v1 MUST carry P2 v1's FY2024 snapshot
+        //    rather than auto-capturing the newer FY2025 report!
+        crate::store::write_json_atomic(
+            &paths.computed_report_path("COST"),
+            &sample_report("COST", cik, "2025-08-31"),
+        )
+        .unwrap();
         let plan_v1 = valuation_plan::save_valuation_plan(
             &paths,
             &SaveValuationPlanRequest {
