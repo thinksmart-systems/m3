@@ -11,7 +11,6 @@ apps/m3-nsh/src/views/inbox.rs 3138
 apps/m3-nsh/src/views/industry.rs 3044
 apps/m3-nsh/src/views/settings.rs 2563
 apps/m3-nsh/src/views/universe.rs 3908
-crates/m3-cli/src/lib.rs 5539
 crates/m3-cli/src/mcp.rs 3613
 crates/m3-core/src/alan_interrogator.rs 2176
 crates/m3-core/src/calculator.rs 1839
