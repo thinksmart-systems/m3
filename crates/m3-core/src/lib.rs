@@ -29,6 +29,7 @@ pub mod feynman;
 pub mod i18n;
 pub mod industry;
 pub mod industry_research;
+pub mod journal_valuation;
 #[cfg(kani)]
 mod kani_proofs;
 pub mod lake;

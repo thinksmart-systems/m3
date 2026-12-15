@@ -121,6 +121,7 @@ pub struct AppStore {
     // ── Circle Overview / Baskets / Journal / Budget ─────────────────────────
     pub reports: Signal<Vec<MungerReport>>,
     pub journal: Signal<DecisionJournal>,
+    pub(crate) journal_quotes: Signal<Vec<PriceSnapshot>>,
     pub budget_config: Signal<BudgetConfig>,
     pub budget_report: Signal<Option<BudgetStatusReport>>,
     pub baskets_view_mode: Signal<BasketsViewMode>,
@@ -300,12 +301,32 @@ pub struct AppStore {
     message_seq: Stored<u64>,
 }
 
+pub(crate) fn journal_intent_label(l: UiLang) -> &'static str {
+    l.t("决策意向（未成交）", "Decision Intent (Not Executed)")
+}
+
+// Reports drop stale prices and non-watchlist holdings. Preserve raw quotes for evaluation.
+fn load_journal_snapshot(paths: &WorkspacePaths) -> Option<(DecisionJournal, Vec<PriceSnapshot>)> {
+    let journal = store::load_journal(paths).ok()?;
+    let quotes = journal
+        .positions
+        .iter()
+        .filter_map(|pos| {
+            let path = paths.price_path(&pos.ticker.to_ascii_uppercase());
+            store::read_json::<PriceSnapshot>(&path)
+                .ok()
+                .filter(|q| q.symbol.eq_ignore_ascii_case(&pos.ticker))
+        })
+        .collect();
+    Some((journal, quotes))
+}
+
 struct PrimaryStartupSnapshot {
     repo_root: std::path::PathBuf,
     benchmark_symbol: Option<String>,
     reports_res: Result<Vec<MungerReport>, String>,
     budget_config: BudgetConfig,
-    journal: Option<DecisionJournal>,
+    journal: Option<(DecisionJournal, Vec<PriceSnapshot>)>,
     benchmark: Option<PriceSnapshot>,
     sync_status: Option<SyncStatusFile>,
     selected_ticker: String,
@@ -370,7 +391,7 @@ fn load_primary_startup_snapshot(
         .unwrap_or_default();
 
     let budget_config = budget::load_budget_config(paths).unwrap_or_default();
-    let journal = store::load_journal(paths).ok();
+    let journal = load_journal_snapshot(paths);
     let benchmark = store::load_cached_price(paths, &bench_sym);
     let sync_status = store::read_json(&paths.sync_status_path()).ok();
 
@@ -567,6 +588,7 @@ impl AppStore {
             landing_onboarding_step: signal(OnboardingStep::WelcomeConcepts),
             reports: signal_with(Vec::new(), SignalEquals::Never),
             journal: signal_with(default_journal, SignalEquals::Never),
+            journal_quotes: signal_with(Vec::new(), SignalEquals::Never),
             budget_config: signal_with(initial_budget.clone(), SignalEquals::Never),
             budget_report: signal_with(None, SignalEquals::Never),
             baskets_view_mode: signal(BasketsViewMode::List),
@@ -786,7 +808,8 @@ impl AppStore {
         self.settings_monthly_tokens_draft
             .set(snap.budget_config.monthly_token_limit.to_string());
         self.budget_config.set(snap.budget_config);
-        if let Some(j) = snap.journal {
+        if let Some((j, quotes)) = snap.journal {
+            self.journal_quotes.set(quotes);
             self.journal.set(j);
         }
         self.benchmark.set(snap.benchmark);
@@ -1010,7 +1033,8 @@ impl AppStore {
         self.settings_monthly_tokens_draft
             .set(cfg.monthly_token_limit.to_string());
         self.budget_config.set(cfg);
-        if let Ok(j) = store::load_journal(&paths) {
+        if let Some((j, quotes)) = load_journal_snapshot(&paths) {
+            self.journal_quotes.set(quotes);
             self.journal.set(j);
         }
         let bench_sym = self.benchmark_symbol.get_untracked();
@@ -3920,53 +3944,35 @@ impl AppStore {
 
     pub fn submit_journal_entry(self) {
         let l = self.lang.get_untracked();
-        let ticker = self
-            .journal_draft_ticker
-            .get_untracked()
-            .trim()
-            .to_ascii_uppercase();
+        let ticker = self.journal_draft_ticker.get_untracked();
         let action = self.journal_draft_action.get_untracked();
-        let shares_raw = self.journal_draft_shares.get_untracked();
-        let note = self.journal_draft_note.get_untracked().trim().to_owned();
-        let falsif = self
-            .journal_draft_falsification
-            .get_untracked()
-            .trim()
-            .to_owned();
+        let note = self.journal_draft_note.get_untracked();
+        let note = note.trim();
+        let falsif = self.journal_draft_falsification.get_untracked();
+        let falsif = falsif.trim();
+        let invalid = |message: &str| self.journal_form_error.set(Some(message.to_owned()));
 
-        if ticker.is_empty() {
-            self.journal_form_error.set(Some(
-                l.t(
-                    "请输入股票代码（如 AAPL / COST）",
-                    "Enter a ticker symbol (e.g., AAPL / COST).",
-                )
-                .to_owned(),
+        if ticker.trim().is_empty() {
+            return invalid(l.t(
+                "请输入股票代码（如 AAPL / COST）",
+                "Enter a ticker symbol (e.g., AAPL / COST).",
             ));
-            return;
         }
         if note.is_empty() {
-            self.journal_form_error.set(Some(
-                l.t(
-                    "请填写判断依据，便于日后对照复盘",
-                    "Write your rationale before freezing this decision.",
-                )
-                .to_owned(),
+            return invalid(l.t(
+                "请填写判断依据，便于日后对照复盘",
+                "Write your rationale before freezing this decision.",
             ));
-            return;
         }
         let shares_opt = if matches!(action, JournalAction::PaperBuy | JournalAction::PaperSell) {
-            let trimmed_shares = shares_raw.trim();
-            match trimmed_shares.parse::<Decimal>() {
+            let shares = self.journal_draft_shares.get_untracked();
+            match shares.trim().parse::<Decimal>() {
                 Ok(v) if v > Decimal::ZERO => Some(v),
                 _ => {
-                    self.journal_form_error.set(Some(
-                        l.t(
-                            "模拟买入 / 卖出需填写大于 0 的股数",
-                            "Paper Buy / Sell requires shares > 0.",
-                        )
-                        .to_owned(),
+                    return invalid(l.t(
+                        "模拟买入 / 卖出需填写大于 0 的股数",
+                        "Paper Buy / Sell requires shares > 0.",
                     ));
-                    return;
                 }
             }
         } else {
@@ -3974,10 +3980,11 @@ impl AppStore {
         };
 
         let paths = self.paths.get_untracked();
-        let falsif_opt = (!falsif.is_empty()).then_some(falsif.as_str());
-        match store::record_journal_entry(&paths, &ticker, action, &note, shares_opt, falsif_opt) {
+        let falsif_opt = (!falsif.is_empty()).then_some(falsif);
+        match store::record_journal_entry(&paths, &ticker, action, note, shares_opt, falsif_opt) {
             Ok(entry) => {
-                if let Ok(updated_journal) = store::load_journal(&paths) {
+                if let Some((updated_journal, quotes)) = load_journal_snapshot(&paths) {
+                    self.journal_quotes.set(quotes);
                     self.journal.set(updated_journal);
                 }
                 self.journal_draft_ticker.set(String::new());
@@ -3985,20 +3992,13 @@ impl AppStore {
                 self.journal_draft_shares.set(String::new());
                 self.journal_draft_note.set(String::new());
                 self.journal_draft_falsification.set(String::new());
-                self.journal_form_error.set(None);
-                self.journal_form_open.set(false);
-                self.set_info_notice(match l {
-                    UiLang::Zh => format!(
-                        "已冻结决策记录：{} ({})",
-                        entry.ticker,
-                        entry.action.label()
-                    ),
-                    UiLang::En => format!(
-                        "Decision recorded: {} ({})",
-                        entry.ticker,
-                        entry.action.label()
-                    ),
-                });
+                self.close_journal_form();
+                self.set_info_notice(format!(
+                    "{} · {} ({})",
+                    journal_intent_label(l),
+                    entry.ticker,
+                    entry.action.label()
+                ));
             }
             Err(err) => {
                 self.journal_form_error.set(Some(format!("{err:#}")));
