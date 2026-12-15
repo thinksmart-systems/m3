@@ -160,7 +160,7 @@ pnpm --dir website install && pnpm --dir website build
 
 ## 文档导航
 
-- [演进路线图](./ROADMAP.md) · [更新日志](./CHANGELOG.md)
+- [核心设计原则](./docs/design-principles.md) · [演进路线图](./ROADMAP.md) · [更新日志](./CHANGELOG.md)
 - [MCP 服务手册（`40` 工具）](./docs/mcp-server.md) · [Agent 与 CLI 数据契约](./docs/agent-interface.md)
 - [系统架构说明](./docs/architecture.md) · [芒格价值研究路径](./docs/munger-workflow.md)
 - [预登记短线策略复盘（已放弃实验档案）](./docs/research)

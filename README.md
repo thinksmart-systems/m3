@@ -160,7 +160,7 @@ The [roadmap and acceptance criteria](./ROADMAP.md) follow one company from disc
 
 ## Documentation
 
-- [Roadmap](./ROADMAP.md) · [Changelog](./CHANGELOG.md)
+- [Design principles (中文)](./docs/design-principles.md) · [Roadmap](./ROADMAP.md) · [Changelog](./CHANGELOG.md)
 - [MCP Server Reference (`40` Tools)](./docs/mcp-server.md) · [Agent & CLI Contract](./docs/agent-interface.md)
 - [System Architecture](./docs/architecture.md) · [Munger Human-Agent Workflow](./docs/munger-workflow.md)
 - [Pre-Registered Strategy Reviews (Abandoned Short-Horizon Experiments)](./docs/research)

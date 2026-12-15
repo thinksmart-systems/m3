@@ -12,6 +12,7 @@
 
 M3 是芒格价值研究工作台。桌面使用 Longbridge NSH `0.9.0` 与 `nsh-ui-sdk`（`apps/m3-nsh`），确定性内核位于 `crates/m3-core`，CLI 和 MCP 位于 `crates/m3-cli`。
 
+- 涉及产品取舍或研究能力变更时，按[核心设计原则](docs/design-principles.md)说明要改善的判断、失败时的退路和复查依据。
 - 先读 [README.md](README.md)、[ROADMAP.md](ROADMAP.md)、[CONTEXT.md](CONTEXT.md)、[docs/architecture.md](docs/architecture.md) 与 [docs/munger-workflow.md](docs/munger-workflow.md)。
 - 区分已核验的一手财报事实（`data/munger/`）、AI 跨学科草稿（`dossier.draft_source`）、用户确认的判断（`dossier.human_judgment`）与决策账本记录（`workbench/journal.json`）。
 - 原量化原型 `spikes/nautilus-trend/` 与 `docs/research/*` 作为**已归档的否定证据**完整保留，不再继续开发、修改或启动 `m3-paper`。
