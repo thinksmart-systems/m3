@@ -2,9 +2,43 @@
 //! Local premise checks. Observations are supplied for each check, never inferred from a plan.
 use crate::{
     Ticker, WorkspacePaths,
-    model::{serde_decimal, serde_decimal_opt},
+    model::{parse_decimal_token, serde_decimal_opt},
     store, valuation_plan,
 };
+
+mod serde_decimal_str {
+    use super::parse_decimal_token;
+    use rust_decimal::Decimal;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(val: &Decimal, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&val.normalize().to_string())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Decimal, D::Error> {
+        let raw = String::deserialize(d)?;
+        parse_decimal_token(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+mod serde_opt_decimal_str {
+    use super::parse_decimal_token;
+    use rust_decimal::Decimal;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(val: &Option<Decimal>, s: S) -> Result<S::Ok, S::Error> {
+        match val {
+            Some(v) => s.serialize_some(&v.normalize().to_string()),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Decimal>, D::Error> {
+        let raw = Option::<String>::deserialize(d)?;
+        raw.map(|token| parse_decimal_token(&token).map_err(serde::de::Error::custom))
+            .transpose()
+    }
+}
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, NaiveDate};
 use rust_decimal::Decimal;
@@ -102,20 +136,20 @@ pub struct MetricObservation {
     pub source_ref: String,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OperatingConditionVerdict {
     PremiseChallenged {
         prior_assumption: String,
-        #[serde(with = "serde_decimal")]
+        #[serde(with = "serde_decimal_str")]
         observed_value: Decimal,
-        #[serde(with = "serde_decimal_opt")]
+        #[serde(default, with = "serde_opt_decimal_str")]
         threshold: Option<Decimal>,
         evidence_ref: String,
         source_sha256: String,
     },
     Intact {
-        #[serde(with = "serde_decimal")]
+        #[serde(with = "serde_decimal_str")]
         observed_value: Decimal,
         evidence_ref: String,
     },
@@ -125,19 +159,38 @@ pub enum OperatingConditionVerdict {
     },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OperatingConditionResult {
     pub condition_id: String,
     pub verdict: OperatingConditionVerdict,
 }
 
-#[derive(Debug, Serialize)]
+/// Append-only persisted record of a `PremiseChallenged` verdict so historical challenges
+/// are never erased by later checks (including empty or missing-data checks).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChallengedVerdictRecord {
+    pub condition_id: String,
+    pub checked_at_ms: u64,
+    pub verdict: OperatingConditionVerdict,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OperatingMonitorReport {
     pub ticker: String,
     pub checked_at_ms: u64,
     pub results: Vec<OperatingConditionResult>,
     /// Current paused version, including an existing pause on repeat checks.
     pub paused_plan_version: Option<u64>,
+    /// Currently active (not yet cleared by a subsequent `Intact` check) challenged verdicts
+    /// keyed by `condition_id`. Preserved across `NeedsManualVerification` (missing-data) checks.
+    #[serde(default)]
+    pub active_challenges: BTreeMap<String, ChallengedVerdictRecord>,
+    /// Append-only audit history of all `PremiseChallenged` verdicts ever recorded for this ticker.
+    #[serde(default)]
+    pub challenged_history: Vec<ChallengedVerdictRecord>,
 }
 
 fn guarded(path: &Path, directory: bool) -> Result<bool> {
@@ -164,6 +217,112 @@ fn directory(paths: &WorkspacePaths) -> Result<PathBuf> {
     let dir = paths.workbench_dir.join("operating_conditions");
     guarded(&dir, true)?;
     Ok(dir)
+}
+
+fn reports_directory(paths: &WorkspacePaths) -> Result<PathBuf> {
+    let dir = directory(paths)?.join("reports");
+    guarded(&dir, true)?;
+    Ok(dir)
+}
+
+/// Loads the latest persisted [`OperatingMonitorReport`] for `ticker`, if any.
+pub fn load_latest_operating_report(
+    paths: &WorkspacePaths,
+    ticker: &str,
+) -> Result<Option<OperatingMonitorReport>> {
+    let ticker = Ticker::parse(ticker)?;
+    let path = reports_directory(paths)?.join(format!("{ticker}.json"));
+    if !guarded(&path, false)? {
+        return Ok(None);
+    }
+    let report: OperatingMonitorReport = store::read_json(&path)?;
+    ensure!(
+        report.ticker == ticker.as_str(),
+        "operating report ticker mismatch"
+    );
+    Ok(Some(report))
+}
+
+fn persist_latest_operating_report(
+    paths: &WorkspacePaths,
+    report: &mut OperatingMonitorReport,
+) -> Result<()> {
+    let dir = directory(paths)?;
+    fs::create_dir_all(&dir)?;
+    let lock_path = dir.join(".store.lock");
+    guarded(&lock_path, false)?;
+    let lock = fs::File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)?;
+    lock.lock()?;
+    let reports_dir = reports_directory(paths)?;
+    fs::create_dir_all(&reports_dir)?;
+    let path = reports_dir.join(format!("{}.json", report.ticker));
+    let (mut active_challenges, mut history) = if guarded(&path, false)? {
+        let prior: OperatingMonitorReport = store::read_json(&path)?;
+        ensure!(
+            prior.ticker == report.ticker,
+            "operating report ticker mismatch"
+        );
+        let mut active = prior.active_challenges;
+        let mut carried = prior.challenged_history;
+        for res in prior.results {
+            if matches!(
+                res.verdict,
+                OperatingConditionVerdict::PremiseChallenged { .. }
+            ) {
+                let rec = ChallengedVerdictRecord {
+                    condition_id: res.condition_id.clone(),
+                    checked_at_ms: prior.checked_at_ms,
+                    verdict: res.verdict.clone(),
+                };
+                active
+                    .entry(res.condition_id.clone())
+                    .or_insert(rec.clone());
+                if !carried
+                    .iter()
+                    .any(|h| h.condition_id == res.condition_id && h.verdict == res.verdict)
+                {
+                    carried.push(rec);
+                }
+            }
+        }
+        (active, carried)
+    } else {
+        (BTreeMap::new(), Vec::new())
+    };
+    for res in &report.results {
+        match &res.verdict {
+            OperatingConditionVerdict::PremiseChallenged { .. } => {
+                let rec = ChallengedVerdictRecord {
+                    condition_id: res.condition_id.clone(),
+                    checked_at_ms: report.checked_at_ms,
+                    verdict: res.verdict.clone(),
+                };
+                active_challenges.insert(res.condition_id.clone(), rec.clone());
+                if !history
+                    .iter()
+                    .any(|h| h.condition_id == res.condition_id && h.verdict == res.verdict)
+                {
+                    history.push(rec);
+                }
+            }
+            OperatingConditionVerdict::Intact { .. } => {
+                // Clear active signal once primary-source evidence confirms the premise is intact,
+                // while preserving the immutable `challenged_history` audit trail.
+                active_challenges.remove(&res.condition_id);
+            }
+            OperatingConditionVerdict::NeedsManualVerification { .. } => {
+                // Missing/incomplete observations NEVER clear an existing active challenge.
+            }
+        }
+    }
+    report.active_challenges = active_challenges;
+    report.challenged_history = history;
+    store::write_json_atomic(&path, report)?;
+    Ok(())
 }
 
 pub fn list_operating_conditions(
@@ -390,7 +549,14 @@ pub fn evaluate_operating_conditions_with_options(
     let mut challenged = Vec::new();
     for condition in conditions {
         let verdict = evaluate(&condition, all.get(&condition.metric));
-        if matches!(verdict, OperatingConditionVerdict::PremiseChallenged { .. }) {
+        if matches!(verdict, OperatingConditionVerdict::PremiseChallenged { .. })
+            && !crate::today_review::is_operating_challenge_resolved(
+                paths,
+                &ticker,
+                &condition.condition_id,
+                &verdict,
+            )?
+        {
             challenged.push(condition.condition_id.clone());
         }
         results.push(OperatingConditionResult {
@@ -405,12 +571,18 @@ pub fn evaluate_operating_conditions_with_options(
     } else {
         None
     };
-    Ok(OperatingMonitorReport {
+    let mut report = OperatingMonitorReport {
         ticker,
         checked_at_ms: now_ms,
         results,
         paused_plan_version,
-    })
+        active_challenges: BTreeMap::new(),
+        challenged_history: Vec::new(),
+    };
+    if pause_plan_on_challenge {
+        persist_latest_operating_report(paths, &mut report)?;
+    }
+    Ok(report)
 }
 
 #[cfg(test)]

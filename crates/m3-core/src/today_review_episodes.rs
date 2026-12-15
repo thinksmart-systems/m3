@@ -3,15 +3,19 @@
 //! Decouples price-crossing re-entry episodes (`39 -> 45 -> 38`) from unconfirmed understanding
 //! draft edits and tracks `willing_price` vs `alert_price` episodes independently.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use anyhow::Result;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::model::parse_decimal_token;
+use crate::operating_monitor::{self, OperatingConditionVerdict};
+use crate::store::WorkspacePaths;
 use crate::today_review::{
-    ConditionCheckOutcome, PriceVsWillingSummary, ReviewCategory, ReviewResolutionRecord,
-    TodayReviewItem, TodayReviewLedger, build_item_key,
+    ConditionCheckOutcome, PriceVsWillingSummary, ReviewCategory, ReviewFilingSignal,
+    ReviewResolutionRecord, TodayReviewItem, TodayReviewLedger, build_item_key,
 };
 use crate::understanding::{CompanyUnderstandingRecord, JudgmentStatus};
 use crate::valuation_plan::{ValuationPlanVersion, WaitingTrigger};
@@ -458,4 +462,197 @@ pub(crate) fn build_plan_trigger_item(
         plan_paused_for_review: paused,
         resolution,
     })
+}
+
+/// Collision-free encoding of `condition_id` into a canonical `item_key` `source_id` segment
+/// (escapes `%` and `:` bijectively so e.g. `renewal:drop` and `renewal_drop` never collide).
+fn encode_condition_source_id(condition_id: &str) -> String {
+    let mut out = String::with_capacity(condition_id.len());
+    for ch in condition_id.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            ':' => out.push_str("%3A"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Deterministic `source_revision` fingerprint over all material fields of a `PremiseChallenged`
+/// verdict so distinct observations from the same source document never collide.
+pub(crate) fn operating_challenge_revision(verdict: &OperatingConditionVerdict) -> Option<String> {
+    let OperatingConditionVerdict::PremiseChallenged {
+        prior_assumption,
+        observed_value,
+        threshold,
+        evidence_ref,
+        source_sha256,
+    } = verdict
+    else {
+        return None;
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(source_sha256.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(observed_value.normalize().to_string().as_bytes());
+    hasher.update(b"\0");
+    if let Some(t) = threshold {
+        hasher.update(t.normalize().to_string().as_bytes());
+    }
+    hasher.update(b"\0");
+    hasher.update(evidence_ref.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(prior_assumption.as_bytes());
+    let digest = hasher.finalize();
+    let mut fp_hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut fp_hex, "{byte:02x}");
+    }
+    Some(format!("verdict_{fp_hex}"))
+}
+
+/// Returns true when the exact `(ticker, condition_id, verdict_fingerprint)` operating challenge
+/// already has a completed (non-pending-pause) owner resolution in `workbench/today_reviews.json`.
+pub(crate) fn is_operating_challenge_resolved(
+    paths: &WorkspacePaths,
+    ticker: &str,
+    condition_id: &str,
+    verdict: &OperatingConditionVerdict,
+) -> Result<bool> {
+    let Some(source_revision) = operating_challenge_revision(verdict) else {
+        return Ok(false);
+    };
+    let ledger = crate::today_review::load_today_review_ledger(paths)?;
+    let source_id = encode_condition_source_id(condition_id);
+    let prefix = format!(
+        "operating_change:{}:{}:{}:jv",
+        ticker.trim().to_ascii_uppercase(),
+        source_id.trim(),
+        source_revision.trim()
+    );
+    Ok(ledger
+        .resolutions
+        .keys()
+        .any(|k| k.starts_with(&prefix) && !ledger.pending_plan_pauses.contains_key(k)))
+}
+
+fn challenged_verdict_to_signal(
+    ticker: &str,
+    condition_id: &str,
+    checked_at_ms: u64,
+    verdict: &OperatingConditionVerdict,
+) -> Option<ReviewFilingSignal> {
+    let OperatingConditionVerdict::PremiseChallenged {
+        prior_assumption,
+        observed_value,
+        threshold,
+        evidence_ref,
+        source_sha256,
+    } = verdict
+    else {
+        return None;
+    };
+    let source_id = encode_condition_source_id(condition_id);
+    let sha_prefix: String = source_sha256.chars().take(16).collect();
+    let source_revision = operating_challenge_revision(verdict)?;
+    let evidence = match threshold {
+        Some(t) => format!(
+            "observed={} vs threshold={} ({evidence_ref}; sha256={sha_prefix})",
+            observed_value.normalize(),
+            t.normalize()
+        ),
+        None => format!(
+            "observed={} ({evidence_ref}; sha256={sha_prefix})",
+            observed_value.normalize()
+        ),
+    };
+    Some(ReviewFilingSignal {
+        ticker: ticker.to_owned(),
+        source_id,
+        source_revision,
+        headline: format!(
+            "{ticker} operating premise challenged ({condition_id}): {prior_assumption}"
+        ),
+        new_evidence: evidence,
+        prior_assumption: Some(prior_assumption.clone()),
+        undermines_assumption: true,
+        missing_fields: Vec::new(),
+        global_rank: None,
+        published_at_ms: checked_at_ms,
+    })
+}
+
+/// Returns true when the exact `(ticker, source_id, source_revision)` operating challenge was
+/// already resolved by the owner on an earlier `(jv, pv)` before the owner revised their
+/// judgment or valuation plan, so revising a plan does not re-trigger and re-pause in a loop.
+fn already_resolved_on_prior_version(
+    ledger: &TodayReviewLedger,
+    ticker: &str,
+    source_id: &str,
+    source_revision: &str,
+    current_jv: u64,
+    current_pv: u64,
+) -> bool {
+    let prefix = format!(
+        "operating_change:{}:{}:{}:jv",
+        ticker.trim().to_ascii_uppercase(),
+        source_id.trim(),
+        source_revision.trim()
+    );
+    let current_key = build_item_key(
+        "operating_change",
+        ticker,
+        source_id,
+        source_revision,
+        current_jv,
+        current_pv,
+    );
+    if ledger.resolutions.contains_key(&current_key) {
+        return false;
+    }
+    ledger
+        .resolutions
+        .keys()
+        .any(|k| k.starts_with(&prefix) && !ledger.pending_plan_pauses.contains_key(k))
+}
+
+/// Loads active `PremiseChallenged` verdicts (`active_challenges`, which survive subsequent
+/// missing-data checks while clearing on `Intact`, separate from immutable `challenged_history`)
+/// for all scoped tickers and projects them into deterministic `OperatingChange` review signals.
+pub(crate) fn load_operating_monitor_signals(
+    paths: &WorkspacePaths,
+    scoped_tickers: &BTreeSet<String>,
+) -> Result<Vec<ReviewFilingSignal>> {
+    let ledger = crate::today_review::load_today_review_ledger(paths)?;
+    let mut signals = Vec::new();
+    for ticker in scoped_tickers {
+        let Some(report) = operating_monitor::load_latest_operating_report(paths, ticker)? else {
+            continue;
+        };
+        let current_jv = confirmed_judgment_version(
+            crate::understanding::load_understanding(paths, ticker)?.as_ref(),
+        );
+        let current_pv = crate::valuation_plan::load_valuation_history(paths, ticker)?
+            .map(|h| h.current_version)
+            .unwrap_or(0);
+        for record in report.active_challenges.values() {
+            if let Some(sig) = challenged_verdict_to_signal(
+                ticker,
+                &record.condition_id,
+                record.checked_at_ms,
+                &record.verdict,
+            ) && !already_resolved_on_prior_version(
+                &ledger,
+                ticker,
+                &sig.source_id,
+                &sig.source_revision,
+                current_jv,
+                current_pv,
+            ) {
+                signals.push(sig);
+            }
+        }
+    }
+    Ok(signals)
 }
