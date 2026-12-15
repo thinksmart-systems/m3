@@ -530,6 +530,64 @@ fn audit_rejects_wrong_ticker_or_fabricated_key_and_pauses_plan_on_reject() -> R
     let trigger = valuation_plan::evaluate_plan_trigger(latest, Decimal::from(39), now)?;
     assert!(matches!(trigger, WaitingTrigger::PausedNeedsReview { .. }));
 
+    // 4. Stale rejection targeting an older plan version must fail with version conflict and not
+    //    pause a newer plan version saved concurrently.
+    let stale_paths = temp_ws("audit-02-stale-reject");
+    let v1 = seed_qinghe_plan(&stale_paths)?;
+    let mut stale_prices = BTreeMap::new();
+    stale_prices.insert("QINGHE".to_owned(), Decimal::from(39));
+    let stale_q = build_today_review_queue(
+        &stale_paths,
+        &TodayReviewInput {
+            now_ms: now,
+            scoped_tickers: vec!["QINGHE".to_owned()],
+            current_prices: stale_prices,
+            ..TodayReviewInput::default()
+        },
+    )?;
+    let stale_item = stale_q
+        .pending_items
+        .iter()
+        .find(|i| i.category == ReviewCategory::PlanDueOrPriceReached)
+        .context("expected stale plan item")?;
+    // Concurrently save plan v2 (still active, needs_review = false).
+    let _ = valuation_plan::save_valuation_plan(
+        &stale_paths,
+        &SaveValuationPlanRequest {
+            ticker: "QINGHE".to_owned(),
+            expected_version: 1,
+            scenarios: v1.scenarios.iter().map(|s| s.input.clone()).collect(),
+            waiting_plan: OwnerWaitingPlan {
+                willing_price: Some(Decimal::from(38)),
+                ..v1.waiting_plan.clone()
+            },
+            formula_description: None,
+        },
+    )?;
+    assert!(
+        resolve_today_review_item_in_queue(
+            &stale_paths,
+            &stale_q,
+            &stale_item.item_key,
+            "QINGHE",
+            ReviewResolution::Reject,
+            "stale v1 reject",
+        )
+        .is_err()
+    );
+    let current_v2 = valuation_plan::load_valuation_history(&stale_paths, "QINGHE")?
+        .context("expected v2 history")?;
+    assert_eq!(current_v2.current_version, 2);
+    assert!(
+        !current_v2
+            .versions
+            .last()
+            .context("expected v2")?
+            .waiting_plan
+            .needs_review
+    );
+    let _ = fs::remove_dir_all(&stale_paths.repo_root);
+
     let _ = fs::remove_dir_all(&paths.repo_root);
     Ok(())
 }

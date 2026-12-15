@@ -503,13 +503,19 @@ pub fn resolve_today_review_item_in_queue(
                 target.category,
                 ReviewCategory::OperatingChange | ReviewCategory::PlanDueOrPriceReached
             )
+            && target.plan_version > 0
         {
             let pause_reason = if trimmed_note.is_empty() {
                 format!("Owner rejected review item: {}", target.headline)
             } else {
                 format!("Owner rejected review item: {trimmed_note}")
             };
-            let _ = pause_valuation_plan_for_review(paths, parsed_ticker.as_str(), &pause_reason)?;
+            let _ = pause_valuation_plan_for_review_at_version(
+                paths,
+                parsed_ticker.as_str(),
+                target.plan_version,
+                &pause_reason,
+            )?;
         }
 
         let record = ReviewResolutionRecord {
@@ -568,6 +574,32 @@ pub fn build_item_key(
     )
 }
 
+/// Flags an active valuation waiting plan with `needs_review = true` only when the persisted
+/// `current_version` equals `expected_version`, preventing a stale review from pausing a newer plan.
+pub fn pause_valuation_plan_for_review_at_version(
+    paths: &WorkspacePaths,
+    ticker: &str,
+    expected_version: u64,
+    reason: &str,
+) -> Result<Option<ValuationPlanVersion>> {
+    let parsed = Ticker::parse(ticker).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let Some(history) = valuation_plan::load_valuation_history(paths, parsed.as_str())? else {
+        bail!(
+            "valuation plan version conflict for {}: expected v{}, but no valuation plan exists",
+            parsed.as_str(),
+            expected_version
+        );
+    };
+    ensure!(
+        history.current_version == expected_version,
+        "valuation plan version conflict for {}: review targets plan v{}, but current plan is v{}",
+        parsed.as_str(),
+        expected_version,
+        history.current_version
+    );
+    pause_valuation_plan_inner(paths, parsed.as_str(), &history, expected_version, reason)
+}
+
 /// Flags an active valuation waiting plan with `needs_review = true` by appending a new immutable
 /// version, pausing it for new paper allocation while preserving all prior versions verbatim.
 pub fn pause_valuation_plan_for_review(
@@ -579,6 +611,22 @@ pub fn pause_valuation_plan_for_review(
     let Some(history) = valuation_plan::load_valuation_history(paths, parsed.as_str())? else {
         return Ok(None);
     };
+    pause_valuation_plan_inner(
+        paths,
+        parsed.as_str(),
+        &history,
+        history.current_version,
+        reason,
+    )
+}
+
+fn pause_valuation_plan_inner(
+    paths: &WorkspacePaths,
+    canonical_ticker: &str,
+    history: &valuation_plan::CompanyValuationHistory,
+    expected_version: u64,
+    reason: &str,
+) -> Result<Option<ValuationPlanVersion>> {
     let Some(latest) = history.versions.last() else {
         return Ok(None);
     };
@@ -603,8 +651,8 @@ pub fn pause_valuation_plan_for_review(
     }
 
     let req = SaveValuationPlanRequest {
-        ticker: parsed.as_str().to_owned(),
-        expected_version: history.current_version,
+        ticker: canonical_ticker.to_owned(),
+        expected_version,
         scenarios,
         waiting_plan,
         formula_description: Some(latest.formula_description.clone()),
