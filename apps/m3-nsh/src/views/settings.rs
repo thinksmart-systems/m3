@@ -12,6 +12,7 @@ use crate::platform_desktop::{
 };
 use crate::stores::{AppStore, SettingsTab, WorkspaceTab};
 use crate::theme::*;
+use crate::views::backup_restore_panel;
 use m3_core::alan_connection::AlanConnectionProvider;
 use m3_core::app_config;
 use m3_core::budget::BudgetConfig;
@@ -78,7 +79,8 @@ fn render_settings_tab_body(store: AppStore, ver_for_body: String) -> View {
             .flex_col()
             .gap(px(20.0))
             .child(render_datalake_card(store))
-            .child(render_storage_card(store)),
+            .child(render_storage_card(store))
+            .child(backup_restore_panel::render_backup_restore_card(store)),
     }))
 }
 
@@ -2307,15 +2309,11 @@ fn render_storage_card(store: AppStore) -> View {
                     let cat_kind = cat.category;
                     if cat.bytes > 0 || is_cleaning_this {
                         setting_chip(
-                            if is_cleaning_this {
-                                l.t("清理中…", "Cleaning…")
-                            } else {
-                                l.t("清理", "Clean")
-                            },
+                            backup_restore_panel::preview_cleanup_label(is_cleaning_this, l),
                             is_cleaning_this,
                             false,
                             Some((CORAL_FG, CORAL_BG, CORAL_BORDER)),
-                            move || store.clean_storage_category(cat_kind),
+                            move || backup_restore_panel::preview_cleanup(store, cat_kind),
                         )
                     } else {
                         view().w(px(48.0))

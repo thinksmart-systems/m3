@@ -1,6 +1,7 @@
 //! View modules for each M3 workspace tab and company overlay.
 
 pub mod agent;
+pub mod backup_restore_panel;
 pub mod baskets;
 pub mod chart;
 pub mod company;
