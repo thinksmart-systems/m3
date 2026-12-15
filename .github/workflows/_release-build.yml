@@ -40,7 +40,7 @@ on:
         required: false
         default: ""
       alan_bundle_version:
-        description: "Alan CLI asset version without leading 'v' (defaults to the script pin)"
+        description: "Pin an Alan CLI version without leading 'v' (defaults to the newest beta CLI)"
         type: string
         required: false
         default: ""
@@ -61,6 +61,8 @@ jobs:
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     timeout-minutes: 90
     env:
       ALAN_BUNDLE_TAG: ${{ inputs.alan_bundle_tag }}
@@ -137,6 +139,7 @@ jobs:
       - name: Build, Developer-ID sign, notarize, and package (macOS)
         if: steps.apple_sign.outputs.enabled == 'true'
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           MACOS_CERT_P12_PASSWORD: ${{ secrets.MACOS_CERT_P12_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -224,6 +227,7 @@ jobs:
       - name: Build and package (ad-hoc signed macOS)
         if: steps.apple_sign.outputs.enabled != 'true'
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           M3_TARGET: ${{ matrix.target }}
           M3_RELEASE_VERSION: ${{ inputs.version }}
           M3_BUILD_VERSION: ${{ inputs.version }}

@@ -30,11 +30,15 @@ sha256_file() {
 # Exercise the release defaults even if a developer has local overrides set.
 unset ALAN_BUNDLE_BIN ALAN_BUNDLE_TAG ALAN_BUNDLE_VERSION ALAN_BUNDLE_TARGET ALAN_BUNDLE_SHA256
 export ALAN_BUNDLE_BASE_URL="file://$TMP_DIR/releases"
+export ALAN_BUNDLE_METADATA_URL="file://$TMP_DIR/beta.json"
+export GH_TOKEN=offline-test GITHUB_TOKEN=offline-test
+TARGET=aarch64-apple-darwin
 OUT="$TMP_DIR/M3.app/Contents/Resources/bin/alan"
 FAKE_BIN="$TMP_DIR/fake-alan"
 cat > "$FAKE_BIN" <<'EOF'
 #!/bin/sh
 [ "$*" = "host serve --help" ] || exit 2
+[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ] || exit 3
 echo "Usage: alan host serve --app-id --definition --no-auto-mount --ephemeral --mount"
 EOF
 chmod 755 "$FAKE_BIN"
@@ -55,11 +59,11 @@ reject() {
 }
 
 make_release() {
-  local tag="$1" version="$2" target="aarch64-apple-darwin"
-  local dir="$TMP_DIR/releases/$tag" asset="alan-$version-$target.tar.gz"
+  local tag="$1" version="$2"
+  local dir="$TMP_DIR/releases/$tag" asset="alan-$version-$TARGET.tar.gz"
   mkdir -p "$dir"
   cat > "$TMP_DIR/payload/manifest.json" <<EOF
-{"product":"alan-cli","version":"$version","target":"$target","binaries":["alan"]}
+{"product":"alan-cli","version":"$version","target":"$TARGET","binaries":["alan"]}
 EOF
   COPYFILE_DISABLE=1 tar -C "$TMP_DIR/payload" -czf "$dir/$asset" ./manifest.json ./alan
   digest="$(sha256_file "$dir/$asset")"
@@ -76,26 +80,62 @@ sed 's/ --mount"/ --mounts"/' "$FAKE_BIN" > "$TMP_DIR/incomplete"
 chmod 755 "$TMP_DIR/incomplete"
 ALAN_BUNDLE_BIN="$TMP_DIR/incomplete" reject "missing --mount"
 
-echo "2. Checking default beta asset, sidecar and pinned SHA-256..."
+echo "2. Resolving the newest beta CLI and its exact sidecar..."
 mkdir "$TMP_DIR/payload"
 cp "$FAKE_BIN" "$TMP_DIR/payload/alan"
-make_release beta 0.1.12-beta.20261215.180
+latest=0.1.13-beta.20261215.185
+previous=0.1.13-beta.20261215.184
+archive="alan-$latest-$TARGET.tar.gz"
+make_release beta "$latest"
+cat > "$TMP_DIR/beta.json" <<EOF
+{"assets":[
+  {"name":"alan-0.1.13-beta.20261215.182-$TARGET.tar.gz"},
+  {"name":"$archive"},
+  {"name":"$archive.sha256"},
+  {"name":"alan-host-$latest-$TARGET.tar.gz"},
+  {"name":"alan-host-$latest-$TARGET.tar.gz.sha256"},
+  {"name":"alan-0.1.12-beta.20261215.999-$TARGET.tar.gz"},
+  {"name":"alan-0.1.13-beta.20261215.99-$TARGET.tar.gz"},
+  {"name":"alan-9.0.0-x86_64-apple-darwin.tar.gz"},
+  {"name":"alan-$previous-$TARGET.tar.gz"},
+  {"name":"alan-$previous-$TARGET.tar.gz.sha256"}
+]}
+EOF
+# Only the expected asset exists on disk. The default and explicit beta must agree.
 stage
+ALAN_BUNDLE_TAG=beta stage
 BAD_SHA="0000000000000000000000000000000000000000000000000000000000000000"
 printf '%s\n' "$BAD_SHA" > "$sidecar"
 reject "SHA-256 mismatch"
-ALAN_BUNDLE_SHA256="$digest" stage
-ALAN_BUNDLE_SHA256="$BAD_SHA" reject "SHA-256 mismatch"
+ALAN_BUNDLE_SHA256="$digest" reject "SHA-256 mismatch"
 printf '%s  other.tar.gz\n' "$digest" > "$sidecar"
 reject "sidecar references"
 
-echo "3. Checking stable version and independent release tag override..."
+echo "3. Rejecting incompatible or incomplete beta updates without falling back..."
+cp "$TMP_DIR/incomplete" "$TMP_DIR/payload/alan"
+make_release beta "$latest"
+reject "missing --mount"
+cp "$FAKE_BIN" "$TMP_DIR/payload/alan"
+make_release beta "$previous"
+grep -Fv "\"$archive.sha256\"" "$TMP_DIR/beta.json" > "$TMP_DIR/incomplete.json"
+ALAN_BUNDLE_METADATA_URL="file://$TMP_DIR/incomplete.json" reject "missing $archive.sha256"
+printf '{"assets":[{"name":"alan-host-%s-%s.tar.gz"}]}\n' "$latest" "$TARGET" > "$TMP_DIR/beta.json"
+reject "no Alan CLI archive"
+
+echo "4. Checking explicit beta pins, stable versions and independent tag overrides..."
+rm "$TMP_DIR/beta.json"
+ALAN_BUNDLE_VERSION="$previous" stage
+rm "$sidecar"
+ALAN_BUNDLE_VERSION="$previous" ALAN_BUNDLE_SHA256="$digest" stage
+ALAN_BUNDLE_VERSION="$previous" ALAN_BUNDLE_SHA256="$BAD_SHA" reject "SHA-256 mismatch"
+ALAN_BUNDLE_VERSION="host-$latest" reject "invalid Alan release version"
+ALAN_BUNDLE_TAG=candidate reject "ALAN_BUNDLE_VERSION is required"
 make_release v0.1.12 0.1.12
 ALAN_BUNDLE_VERSION=0.1.12 stage
 mv "$TMP_DIR/releases/v0.1.12" "$TMP_DIR/releases/candidate"
 ALAN_BUNDLE_TAG=candidate ALAN_BUNDLE_VERSION=0.1.12 stage
 
-echo "4. Rejecting checksum-valid legacy CLI and unsafe archives..."
+echo "5. Rejecting checksum-valid legacy CLI and unsafe archives..."
 printf '#!/bin/sh\necho "unrecognized subcommand serve" >&2\nexit 2\n' > "$TMP_DIR/payload/alan"
 make_release v0.1.11 0.1.11
 ALAN_BUNDLE_VERSION=0.1.11 reject "alan host serve --help"
@@ -104,7 +144,7 @@ ln -s /bin/sh "$TMP_DIR/payload/alan"
 make_release v0.1.12 0.1.12
 ALAN_BUNDLE_VERSION=0.1.12 reject "forbidden symlink/hardlink"
 
-echo "5. Testing generate-release-manifest.py bundled alan archive verification..."
+echo "6. Testing generate-release-manifest.py bundled alan archive verification..."
 make_m3_archive() {
   local dir="$1"
   local include_alan="$2"
