@@ -1,0 +1,469 @@
+//! P4 "Today" daily review queue panel rendered inside Today (`WorkspaceTab::Inbox`).
+//!
+//! Renders `m3_core::today_review::TodayReviewQueue` calmly in Zh/En:
+//! - Honest quiet-state banner (`AllQuietVerified` vs `CoverageIncomplete` vs `HasPendingItems`),
+//! - Strictly priority-ordered review cards (`OperatingChange` before `PlanDueOrPriceReached`,
+//!   with paused-plan warning),
+//! - Direct owner resolution actions (`Maintain`, `Revise`, `Reject`, `WaitNextFiling`) persisted
+//!   off-thread to protected `workbench/today_reviews.json`.
+
+use crate::components::{action_button, badge_pill, obsidian_card};
+use crate::stores::AppStore;
+use crate::theme::*;
+use m3_core::i18n::UiLang;
+use m3_core::today_review::{
+    ConditionCheckOutcome, ReviewCategory, ReviewResolution, TodayQuietState, TodayReviewItem,
+    TodayReviewQueue,
+};
+use nsh_core::prelude::*;
+
+/// Stacks the P4 Today review panel above the P1 discovery panel in the empty Today view.
+pub fn today_with_discovery(store: AppStore) -> View {
+    view()
+        .flex()
+        .flex_col()
+        .gap(px(16.0))
+        .child(today_review_panel(store))
+        .child(crate::views::discovery_panel::discovery_panel(store))
+}
+
+/// Stacks the P4 Today review panel above P1 discovery and the empty-inbox filter state.
+pub fn today_with_discovery_and_empty_filter(store: AppStore, empty_filter_state: View) -> View {
+    view()
+        .p(px(16.0))
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(today_review_panel(store))
+        .child(crate::views::discovery_panel::discovery_panel(store))
+        .child(empty_filter_state)
+}
+
+/// Returns the stream list container pre-populated with the P4 Today review panel header.
+pub fn today_list_header(store: AppStore) -> View {
+    view().flex().flex_col().child(
+        view()
+            .p(px(16.0))
+            .pb(px(8.0))
+            .child(today_review_panel(store)),
+    )
+}
+
+/// Renders the P4 "Today" daily review queue card inside Today (`inbox.rs`).
+pub fn today_review_panel(store: AppStore) -> View {
+    let l = store.lang.get();
+    let queue = store.m2.today_review.get();
+    let loading = store.m2.today_review_loading.get();
+    let err = store.m2.today_review_error.get();
+
+    let mut card = obsidian_card().p(px(16.0)).flex().flex_col().gap(px(12.0));
+
+    let state_badge = match queue.as_ref().map(|q| &q.quiet_state) {
+        Some(TodayQuietState::AllQuietVerified { .. }) => badge_pill(
+            l.t("已核验平静", "All Quiet Verified"),
+            EMERALD_FG,
+            EMERALD_BG,
+            EMERALD_BORDER,
+        ),
+        Some(TodayQuietState::CoverageIncomplete { .. }) => badge_pill(
+            l.t("资料未追平", "Coverage Incomplete"),
+            GOLD_FG,
+            GOLD_BG,
+            GOLD_BORDER,
+        ),
+        Some(TodayQuietState::HasPendingItems { pending_count }) => badge_pill(
+            format!("{} {pending_count}", l.t("待复查", "Pending")),
+            CORAL_FG,
+            CORAL_BG,
+            CORAL_BORDER,
+        ),
+        None if loading => badge_pill(l.t("复查中…", "Checking…"), SKY_FG, SKY_BG, SKY_BORDER),
+        None => badge_pill(
+            l.t("日常复查", "Daily Review"),
+            INK_SECONDARY,
+            BG_WELL,
+            BORDER_SUBTLE,
+        ),
+    };
+
+    card = card.child(
+        view()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                view()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        text(l.t("今天 · 日常复查队列", "Today · Daily Review Queue"))
+                            .font_family(FONT_UI)
+                            .text_size(px(TEXT_SM))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(INK_HERO)),
+                    )
+                    .child(state_badge),
+            )
+            .child(action_button(l.t("刷新", "Refresh"), false, move || {
+                let paths = store.paths.get_untracked();
+                let u_sync = store.universe_syncing.get_untracked();
+                let l1_sync = store.inbox_catching_up.get_untracked();
+                store
+                    .m2
+                    .refresh_today_review_guarded(paths, u_sync, l1_sync);
+            })),
+    );
+
+    if let Some(error_msg) = err {
+        card = card.child(
+            text(error_msg)
+                .font_family(FONT_UI)
+                .text_size(px(TEXT_XS))
+                .text_color(rgb(CORAL_FG)),
+        );
+    }
+
+    let Some(queue) = queue else {
+        card = card.child(
+            text(l.t(
+                "按「经营变化 → 资料缺口 → 计划到期/触达愿付价 → 未完成疑点 → 新发现」顺序展示；资料未追平时不会宣称平静。",
+                "Ordered strictly: Operating Change → Data Gap → Plan Due / Price Reached → Open Question → Discovery. Never claims All Quiet when sources are incomplete.",
+            ))
+            .font_family(FONT_UI)
+            .text_size(px(TEXT_XS))
+            .text_color(rgb(INK_MUTED)),
+        );
+        return card;
+    };
+
+    render_queue_body(card, store, &queue, l)
+}
+
+fn render_queue_body(mut card: View, store: AppStore, queue: &TodayReviewQueue, l: UiLang) -> View {
+    // Honest quiet-state banner
+    card = card.child(render_quiet_banner(&queue.quiet_state, l));
+
+    // Priority-ordered pending review cards
+    for item in &queue.pending_items {
+        card = card.child(render_review_item_card(store, item, l));
+    }
+
+    // Compact audit footer for resolved items
+    if !queue.resolved_items.is_empty() {
+        card = card.child(
+            text(format!(
+                "{}: {} {}",
+                l.t("已留痕处理", "Resolved & Logged"),
+                queue.resolved_items.len(),
+                l.t(
+                    "条（持久保存在 workbench/today_reviews.json）",
+                    "items (persisted in workbench/today_reviews.json)"
+                )
+            ))
+            .font_family(FONT_UI)
+            .text_size(px(TEXT_XS))
+            .text_color(rgb(INK_MUTED)),
+        );
+    }
+
+    card
+}
+
+fn render_quiet_banner(state: &TodayQuietState, l: UiLang) -> View {
+    match state {
+        TodayQuietState::AllQuietVerified {
+            checked_sources, ..
+        } => {
+            let sources = checked_sources.join(", ");
+            view()
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(rgb(EMERALD_BG))
+                .border_1()
+                .border_color(rgb(EMERALD_BORDER))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    text(l.t("暂无需要你决定的变化", "All Quiet — No Decisions Needed"))
+                        .font_family(FONT_UI)
+                        .text_size(px(TEXT_XS))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(EMERALD_FG)),
+                )
+                .child(
+                    text(format!(
+                        "{}: {sources}",
+                        l.t("已核验来源", "Verified sources")
+                    ))
+                    .font_family(FONT_MONO_NUM)
+                    .text_size(px(TEXT_XS))
+                    .text_color(rgb(INK_SECONDARY)),
+                )
+        }
+        TodayQuietState::CoverageIncomplete {
+            missing_or_stale_sources,
+        } => {
+            let mut box_view = view()
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(rgb(GOLD_BG))
+                .border_1()
+                .border_color(rgb(GOLD_BORDER))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    text(l.t(
+                        "资料尚未追平，暂不能宣称平静（以下来源缺失或过期）：",
+                        "Coverage incomplete — cannot claim All Quiet (missing or stale sources):",
+                    ))
+                    .font_family(FONT_UI)
+                    .text_size(px(TEXT_XS))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(GOLD_FG)),
+                );
+            for src in missing_or_stale_sources {
+                box_view = box_view.child(
+                    text(format!("• {src}"))
+                        .font_family(FONT_UI)
+                        .text_size(px(TEXT_XS))
+                        .text_color(rgb(INK_PRIMARY)),
+                );
+            }
+            box_view
+        }
+        TodayQuietState::HasPendingItems { pending_count } => view()
+            .p(px(10.0))
+            .rounded(px(8.0))
+            .bg(rgb(BG_WELL))
+            .border_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .child(
+                text(format!(
+                    "{}: {pending_count} {}",
+                    l.t("今日待复查事项", "Pending Today"),
+                    l.t(
+                        "条（经营变化始终排在价格提醒之前）",
+                        "items (operating changes always precede price triggers)"
+                    )
+                ))
+                .font_family(FONT_UI)
+                .text_size(px(TEXT_XS))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(INK_PRIMARY)),
+            ),
+    }
+}
+
+fn category_badge(category: ReviewCategory, l: UiLang) -> View {
+    match category {
+        ReviewCategory::OperatingChange => badge_pill(
+            l.t("经营变化（优先）", "Operating Change"),
+            CORAL_FG,
+            CORAL_BG,
+            CORAL_BORDER,
+        ),
+        ReviewCategory::DataGapOrStale => badge_pill(
+            l.t("资料缺口 / 待核查", "Data Gap / Stale"),
+            GOLD_FG,
+            GOLD_BG,
+            GOLD_BORDER,
+        ),
+        ReviewCategory::PlanDueOrPriceReached => badge_pill(
+            l.t("计划到期 / 触达愿付价", "Plan Due / Price"),
+            SKY_FG,
+            SKY_BG,
+            SKY_BORDER,
+        ),
+        ReviewCategory::OpenResearchQuestion => badge_pill(
+            l.t("未完成疑点", "Open Question"),
+            GOLD_FG,
+            GOLD_BG,
+            GOLD_BORDER,
+        ),
+        ReviewCategory::NewDiscovery => badge_pill(
+            l.t("新发现", "New Discovery"),
+            EMERALD_FG,
+            EMERALD_BG,
+            EMERALD_BORDER,
+        ),
+    }
+}
+
+fn render_review_item_card(store: AppStore, item: &TodayReviewItem, l: UiLang) -> View {
+    let border_col = match item.category {
+        ReviewCategory::OperatingChange => CORAL_BORDER,
+        ReviewCategory::DataGapOrStale => GOLD_BORDER,
+        _ => BORDER_SUBTLE,
+    };
+
+    let mut row = view()
+        .p(px(12.0))
+        .rounded(px(8.0))
+        .bg(rgb(BG_SURFACE))
+        .border_1()
+        .border_color(rgb(border_col))
+        .flex()
+        .flex_col()
+        .gap(px(6.0));
+
+    // Top metadata line: category badge + ticker + optional paused-plan warning
+    let mut header = view()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(category_badge(item.category, l))
+        .child(
+            text(item.ticker.clone())
+                .font_family(FONT_MONO_NUM)
+                .text_size(px(TEXT_XS))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(INK_HERO)),
+        );
+
+    if item.plan_paused_for_review {
+        header = header.child(badge_pill(
+            l.t("旧计划已暂停新增模拟投入", "Plan Paused for Review"),
+            CORAL_FG,
+            CORAL_BG,
+            CORAL_BORDER,
+        ));
+    }
+
+    row = row.child(header).child(
+        text(item.headline.clone())
+            .font_family(FONT_UI)
+            .text_size(px(TEXT_SM))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(INK_HERO)),
+    );
+
+    if let Some(ref prior) = item.prior_assumption
+        && !prior.trim().is_empty()
+    {
+        row = row.child(
+            text(format!("{}: {prior}", l.t("原假设", "Prior assumption")))
+                .font_family(FONT_UI)
+                .text_size(px(TEXT_XS))
+                .text_color(rgb(INK_SECONDARY)),
+        );
+    }
+
+    if let Some(ref ev) = item.new_evidence
+        && !ev.trim().is_empty()
+    {
+        row = row.child(
+            text(format!("{}: {ev}", l.t("新证据", "New evidence")))
+                .font_family(FONT_UI)
+                .text_size(px(TEXT_XS))
+                .text_color(rgb(INK_PRIMARY)),
+        );
+    }
+
+    if let Some(ref pvw) = item.price_vs_willing {
+        row = row.child(
+            text(format!(
+                "{}: {} vs {}: {} ({})",
+                l.t("现价", "Price"),
+                pvw.current_price.normalize(),
+                l.t("本人愿付价", "Willing"),
+                pvw.willing_price.normalize(),
+                pvw.trigger_state
+            ))
+            .font_family(FONT_MONO_NUM)
+            .text_size(px(TEXT_XS))
+            .text_color(rgb(SKY_FG)),
+        );
+    }
+
+    if let ConditionCheckOutcome::NeedsVerification { ref missing_items } = item.condition_outcome
+        && !missing_items.is_empty()
+    {
+        row = row.child(
+            text(format!(
+                "{}: {}",
+                l.t("待核查项", "Needs verification"),
+                missing_items.join("; ")
+            ))
+            .font_family(FONT_UI)
+            .text_size(px(TEXT_XS))
+            .text_color(rgb(GOLD_FG)),
+        );
+    }
+
+    // Owner resolution buttons (Maintain / Revise / Reject / WaitNextFiling)
+    let key_m = item.item_key.clone();
+    let tick_m = item.ticker.clone();
+    let key_r = item.item_key.clone();
+    let tick_r = item.ticker.clone();
+    let key_x = item.item_key.clone();
+    let tick_x = item.ticker.clone();
+    let key_w = item.item_key.clone();
+    let tick_w = item.ticker.clone();
+    let wait_reason = l
+        .t(
+            "等待下一份财报或补充披露后再复查",
+            "Wait for next filing or supplemental disclosure",
+        )
+        .to_owned();
+
+    row = row.child(
+        view()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .pt(px(4.0))
+            .child(action_button(l.t("维持", "Maintain"), false, move || {
+                dispatch_resolution(store, &key_m, &tick_m, ReviewResolution::Maintain, "");
+            }))
+            .child(action_button(l.t("修订", "Revise"), false, move || {
+                dispatch_resolution(store, &key_r, &tick_r, ReviewResolution::Revise, "");
+            }))
+            .child(action_button(l.t("否决", "Reject"), false, move || {
+                dispatch_resolution(store, &key_x, &tick_x, ReviewResolution::Reject, "");
+            }))
+            .child(action_button(
+                l.t("等下次披露", "Wait Next Filing"),
+                false,
+                move || {
+                    dispatch_resolution(
+                        store,
+                        &key_w,
+                        &tick_w,
+                        ReviewResolution::WaitNextFiling {
+                            reason: wait_reason.clone(),
+                        },
+                        &wait_reason,
+                    );
+                },
+            )),
+    );
+
+    row
+}
+
+fn dispatch_resolution(
+    store: AppStore,
+    item_key: &str,
+    ticker: &str,
+    resolution: ReviewResolution,
+    note: &str,
+) {
+    let paths = store.paths.get_untracked();
+    store.m2.resolve_today_item(
+        paths,
+        item_key.to_owned(),
+        ticker.to_owned(),
+        resolution,
+        note.to_owned(),
+        store.universe_syncing,
+        store.inbox_catching_up,
+    );
+}

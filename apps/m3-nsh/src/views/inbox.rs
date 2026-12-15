@@ -1229,7 +1229,6 @@ fn render_stream_view(store: AppStore, l: UiLang) -> View {
     let st = store.inbox_state.get();
     let triages = store.signal_triages.get();
     let noise_expanded = store.inbox_noise_expanded.get();
-
     if !store.startup_hydrated.get() && signals.is_empty() {
         return view().flex_1().min_h(px(0.0)).bg(rgb(BG_VIEWPORT));
     }
@@ -1240,7 +1239,9 @@ fn render_stream_view(store: AppStore, l: UiLang) -> View {
             content = content.child(onboarding_card(store));
         }
         content = content
-            .child(crate::views::discovery_panel::discovery_panel(store))
+            .child(crate::views::today_review_panel::today_with_discovery(
+                store,
+            ))
             .child(render_inbox_empty_lake_state(store, l));
         return view()
             .flex_1()
@@ -1253,14 +1254,13 @@ fn render_stream_view(store: AppStore, l: UiLang) -> View {
         .iter()
         .map(|tr| (tr.signal_id.as_str(), tr))
         .collect();
-
     let visible = filter_inbox_signals(&signals, st.filter);
     let active =
         resolve_active_inbox_signal(&visible, st.selected_signal_id.as_deref(), st.cursor_index);
 
     let list_inner = if visible.is_empty() {
         let empty_view = render_inbox_empty_filter_state(store, st.filter, l);
-        crate::views::discovery_panel::discovery_with_empty_filter(store, empty_view)
+        crate::views::today_review_panel::today_with_discovery_and_empty_filter(store, empty_view)
     } else {
         let active_id = active.map(|(_, a)| a.signal_id.clone());
         let mut alerts_material: Vec<(usize, &SignalInboxRow, &SignalTriageRecord)> = Vec::new();
@@ -1286,7 +1286,7 @@ fn render_stream_view(store: AppStore, l: UiLang) -> View {
             TriageVerdict::Noise => 2u8,
         });
 
-        let mut list_col = view().flex().flex_col();
+        let mut list_col = crate::views::today_review_panel::today_list_header(store);
 
         // 1. 证伪警报 & 能力圈实质异动
         if !alerts_material.is_empty() {

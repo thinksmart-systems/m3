@@ -7,6 +7,7 @@
 use crate::stores::async_bridge::{can_open_duckdb_read_only, run_blocking_result};
 use m3_core::discovery::{self, DiscoveryFeed, DiscoveryOptions};
 use m3_core::store::WorkspacePaths;
+use m3_core::today_review::{self, ReviewResolution, TodayReviewQueue};
 use m3_core::understanding::{self, CompanyUnderstandingRecord};
 use m3_core::valuation_plan::{self, CompanyValuationHistory};
 use nsh_core::prelude::*;
@@ -36,6 +37,13 @@ pub struct M2Store {
     pub valuation_loading: Signal<bool>,
     pub valuation_error: Signal<Option<String>>,
     valuation_gen: Signal<u64>,
+
+    // ── P4: "Today" Daily Review Queue (workspace-scoped) ────────────────────
+    pub today_review: Signal<Option<TodayReviewQueue>>,
+    pub today_review_loading: Signal<bool>,
+    pub today_review_error: Signal<Option<String>>,
+    today_review_gen: Signal<u64>,
+    workspace_epoch: Signal<u64>,
 }
 
 impl Default for M2Store {
@@ -66,20 +74,27 @@ impl M2Store {
             valuation_loading: signal(false),
             valuation_error: signal(None),
             valuation_gen: signal(0),
+
+            today_review: signal_with(None, SignalEquals::Never),
+            today_review_loading: signal(false),
+            today_review_error: signal(None),
+            today_review_gen: signal(0),
+            workspace_epoch: signal(0),
         }
     }
 
-    /// Runs initial read-only P1 discovery and, if a company is already selected at startup,
-    /// loads its P2 understanding and P3 valuation plan off-thread.
+    /// Runs initial read-only P1 discovery, P4 Today review queue, and, if a company is already
+    /// selected at startup, loads its P2 understanding and P3 valuation plan off-thread.
     pub fn hydrate_startup(self, paths: WorkspacePaths, initial_ticker: String) {
         self.refresh_discovery(paths.clone(), false, None);
+        self.refresh_today_review(paths.clone());
         if !initial_ticker.trim().is_empty() {
             self.load_company_m2_state(paths, &initial_ticker);
         }
     }
 
-    /// Resets workspace-scoped P1 discovery and P2/P3 company state when switching workspaces,
-    /// invalidating any in-flight reads from the previous workspace before reloading.
+    /// Resets workspace-scoped P1 discovery, P4 Today review, and P2/P3 company state when
+    /// switching workspaces, invalidating any in-flight reads from the previous workspace.
     pub fn reset_for_workspace(self, paths: WorkspacePaths, initial_ticker: String) {
         self.discovery_gen
             .set(self.discovery_gen.get_untracked().wrapping_add(1));
@@ -87,6 +102,15 @@ impl M2Store {
         self.discovery_error.set(None);
         self.discovery_loading.set(false);
         self.discovery_excluded.set(Vec::new());
+
+        self.today_review_gen
+            .set(self.today_review_gen.get_untracked().wrapping_add(1));
+        self.workspace_epoch
+            .set(self.workspace_epoch.get_untracked().wrapping_add(1));
+        self.today_review.set(None);
+        self.today_review_error.set(None);
+        self.today_review_loading.set(false);
+
         self.clear_company_m2_state();
         self.hydrate_startup(paths, initial_ticker);
     }
@@ -107,7 +131,8 @@ impl M2Store {
             self.discovery_loading.set(false);
             return;
         }
-        self.refresh_discovery(paths, universe_syncing, offline_reason);
+        self.refresh_discovery(paths.clone(), universe_syncing, offline_reason);
+        self.refresh_today_review_guarded(paths, universe_syncing, inbox_catching_up);
     }
 
     /// Loads the read-only P1 discovery feed off-thread without creating or mutating any
@@ -287,5 +312,97 @@ impl M2Store {
         self.valuation_history.set(None);
         self.valuation_loading.set(false);
         self.valuation_error.set(None);
+    }
+
+    /// Coordinates P4 Today review reads with exclusive DuckDB writers (`universe_syncing` /
+    /// `inbox_catching_up`) so read-only DuckDB opens never collide with an active writer.
+    pub fn refresh_today_review_guarded(
+        self,
+        paths: WorkspacePaths,
+        universe_syncing: bool,
+        inbox_catching_up: bool,
+    ) {
+        if !can_open_duckdb_read_only(universe_syncing, inbox_catching_up) {
+            self.today_review_loading.set(false);
+            return;
+        }
+        self.refresh_today_review(paths);
+    }
+
+    /// Loads the P4 Today daily review queue off-thread with generation guarding.
+    pub fn refresh_today_review(self, paths: WorkspacePaths) {
+        let next_gen = self.today_review_gen.get_untracked().wrapping_add(1);
+        self.today_review_gen.set(next_gen);
+        self.today_review_loading.set(true);
+        self.today_review_error.set(None);
+
+        run_blocking_result(
+            move || {
+                today_review::build_today_review_from_workspace(&paths, 0)
+                    .map_err(|err| format!("{err:#}"))
+            },
+            move |res| {
+                if self.today_review_gen.get_untracked() != next_gen {
+                    return;
+                }
+                self.today_review_loading.set(false);
+                match res {
+                    Ok(queue) => {
+                        self.today_review.set(Some(queue));
+                        self.today_review_error.set(None);
+                    }
+                    Err(err) => {
+                        self.today_review_error.set(Some(err));
+                    }
+                }
+            },
+        );
+    }
+
+    /// Persists an owner resolution (`Maintain`, `Revise`, `Reject`, `WaitNextFiling`) for a P4
+    /// Today review item off-thread and refreshes the queue on success.
+    ///
+    /// Guarded by `workspace_epoch` (not `today_review_gen`) so overlapping resolutions or
+    /// refreshes within the same workspace never drop a write completion or error. Reads live
+    /// `universe_syncing` / `inbox_catching_up` signals inside the completion callback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_today_item(
+        self,
+        paths: WorkspacePaths,
+        item_key: String,
+        ticker: String,
+        resolution: ReviewResolution,
+        note: String,
+        universe_syncing: Signal<bool>,
+        inbox_catching_up: Signal<bool>,
+    ) {
+        let expected_epoch = self.workspace_epoch.get_untracked();
+        let refresh_paths = paths.clone();
+        run_blocking_result(
+            move || {
+                today_review::resolve_today_review_item(
+                    &paths, &item_key, &ticker, resolution, &note,
+                )
+                .map_err(|err| format!("{err:#}"))
+            },
+            move |res| {
+                if self.workspace_epoch.get_untracked() != expected_epoch {
+                    return;
+                }
+                match res {
+                    Ok(_) => {
+                        self.today_review_error.set(None);
+                        self.refresh_today_review_guarded(
+                            refresh_paths,
+                            universe_syncing.get_untracked(),
+                            inbox_catching_up.get_untracked(),
+                        );
+                    }
+                    Err(err) => {
+                        self.today_review_error.set(Some(err));
+                    }
+                }
+            },
+        );
     }
 }
