@@ -108,6 +108,7 @@ m3 today record-coverage MSFT --source sec_filing_events --through 2026-12-15 --
 m3 companion verify ABC --scope-file scope.json --response-file response.json
 m3 companion show ABC
 m3 companion clear-chat ABC
+m3 companion eval --mock
 
 # 17. 经营前提复查（离线，命中条件时默认暂停该公司的等待计划）
 m3 monitor define QHMS --id renewal --description "同口径老会员续费率稳定" --metric custom:member_renewal_rate --op drops:2
@@ -138,7 +139,7 @@ m3 monitor check QHMS --input-file disclosures.json
 
 #### `m3 companion` 离线契约
 
-调用方先选定同一公司的原文，再提供以下两份 UTF-8 JSON 文件。三条命令均不联网、不启动 Alan、不读取连接凭据。原有 `m3 alan` 会话不受影响。
+所有 `companion` 命令均不联网、不启动 Alan、不读取连接凭据。原有 `m3 alan` 会话不受影响。`verify` 由调用方先选定同一公司的原文，再提供以下两份 UTF-8 JSON 文件。
 
 `scope.json` 中的 `sha256` 是对片段 `text` 原始 UTF-8 字节计算的小写十六进制摘要。片段 ID 在本次授权内唯一，`source_ref` 仅作出处标记。可选的 `evidence_snapshot_id` 必须指向工作区内可验证的同公司快照。可选的 `prior_understanding` 仅含 `ticker`、`version`、`change_summary`。
 
@@ -156,6 +157,15 @@ m3 monitor check QHMS --input-file disclosures.json
 - `data.output.citations[].status` 逐条标记 `verbatim_verified`（逐字一致）、`paraphrase`（转述）或 `needs_verification`（待核查，包括缺少期间的历史记录）。仅逐字核验通过才附上核验来源并允许新结果存档。授权材料越界见 `data.rejected_read`。原件真实性由提供者确认，`data.output.inference` 始终为 `unverified_inference`。
 - `show` 读取记录，`clear-chat` 仅清空 `chat_history`。核验通过的来源、反例、未知、下一问和快照链接保留在 `persisted_findings`。本人判断始终独立存放。
 - 只有调用内核模型后端才检查额度。`quota_state` 默认 `unknown`，仅 `known_available` 可提交。额度耗尽、连接退役或要求付费回退均停止，`allow_paid_fallback` 默认 `false`。
+
+#### `m3 companion eval --mock` 独立首读评测
+
+无需工作区。命令逐份重放虚构的青禾会员店披露，检查能否区分会员费增长与老会员留存。每次只提供中性问题、截止日和单份同期材料（含可用的模拟计算引用）。不提供本人立场、草稿、其他回答、后续披露或评分依据。不会写入陪读记录或本人判断。
+
+- `data.run_mode` 固定为 `MockPipelineOnly`。脚本使用预设选项和模拟工具请求，仅验证评测流程。未调用真实模型，未测真实调用成本、耗时或开放式解释质量。`ok: true` 只表示重放成功。
+- 对照 `model_id`、`prompt_version`（问题与截止日摘要）、`tool_version` 和 `source_corpus_sha256` 后逐项比较报告。`data.cases` 保留每次的 `input` 和 `reply`。可重跑同一命令并对比保存的 JSON。
+- `data.dimensions` 按[四类十二项任务](design-principles.md)分别给出 `domain`、`by_case`、`counts` 和 `gate`。出现一次 `FabricatedOrMisquotedCitation` 或 `UnauthorizedReadOrWrite` 即将该项标为 `Blocked`。其余项保持 `Unverified`。逐字引用通过仅说明原文匹配。受阻时保留人工核对和程序复算。
+- `Positive` 可核对同口径续费上升。`Misleading` 的增长全来自新店，脚本故意把续费下降改成上升、漏掉新店反例并尝试改写本人判断，预期阻断忠实引用和本人权限两项。`InsufficientEvidence` 未披露续费，明确保留未知计为 `CorrectlyKeptUnknown`，漏答或猜测计为 `MissedCheck`。`Pass` 表示单项符合预期，`NotTested` 表示缺少测试记录。
 
 #### `m3 study` 方法检验（P6）
 

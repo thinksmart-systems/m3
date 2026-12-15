@@ -170,8 +170,7 @@ fn print_cli_result(result: Result<serde_json::Value>, format: OutputFormat) -> 
     code
 }
 
-/// Execute workspace-independent CLI subcommands (`version`, `workspace`, `update`, `doctor`, `app`, `alan status|test`).
-/// Returns `None` if the subcommand requires an initialized M3 workspace.
+/// Execute standalone commands, returning `None` when a workspace is required.
 pub fn run_standalone(args: &[String]) -> Option<Result<serde_json::Value>> {
     let (sub, rest) = args.split_first()?;
     match sub.as_str() {
@@ -180,6 +179,7 @@ pub fn run_standalone(args: &[String]) -> Option<Result<serde_json::Value>> {
         "update" => Some(cmd_update(rest)),
         "doctor" => Some(cmd_doctor(rest)),
         "app" => Some(cmd_app(rest)),
+        "companion" => companion_cmd::standalone(rest),
         "alan" => match rest.first().map(String::as_str).unwrap_or("status") {
             "status" | "test" => Some(cmd_alan_standalone(rest)),
             _ => None,

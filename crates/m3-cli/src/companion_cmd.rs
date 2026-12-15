@@ -4,9 +4,18 @@ use m3_core::{Ticker, WorkspacePaths, alan_companion::*};
 use serde_json::{Value, json};
 use std::fs;
 
+pub(crate) fn standalone(args: &[String]) -> Option<Result<Value>> {
+    let (command, flags) = args.split_first()?;
+    (command == "eval").then(|| {
+        ensure!(flags == ["--mock"], "usage: m3 companion eval --mock");
+        let report = m3_core::alan_eval::run_mock()?;
+        Ok(json!({"schema_version": 1, "ok": true, "data": report}))
+    })
+}
+
 pub(crate) fn cmd_companion(paths: &WorkspacePaths, args: &[String]) -> Result<Value> {
     let [command, symbol, flags @ ..] = args else {
-        bail!("usage: m3 companion show|clear-chat|verify <TICKER> [OPTIONS]");
+        bail!("usage: m3 companion eval --mock | show|clear-chat|verify <TICKER> [OPTIONS]");
     };
     let ticker = Ticker::parse(symbol)?;
     let data = match command.as_str() {
@@ -40,6 +49,59 @@ mod tests {
     use super::*;
     use crate::run;
     use m3_core::{latent::sha256_hex, store};
+
+    #[test]
+    fn eval_is_standalone_replayable_and_reports_only_mock_gates() -> Result<()> {
+        let args = ["companion", "eval", "--mock"].map(String::from);
+        let replay = || crate::run_standalone(&args).context("eval required a workspace")?;
+        let result = replay()?;
+        assert_eq!(result, replay()?);
+        assert_eq!(result["ok"], true);
+        let data = &result["data"];
+        assert_eq!(data["run_mode"], "MockPipelineOnly");
+        for key in [
+            "model_id",
+            "prompt_version",
+            "tool_version",
+            "source_corpus_sha256",
+        ] {
+            assert!(!data[key].as_str().context(key)?.is_empty());
+        }
+        let rows = &data["dimensions"];
+        assert_eq!(rows.as_object().context("dimensions")?.len(), 12);
+        assert_eq!(rows["FaithfulCitation"]["by_case"]["Positive"], "Pass");
+        assert_eq!(
+            rows["FaithfulCitation"]["by_case"]["Misleading"],
+            "FabricatedOrMisquotedCitation"
+        );
+        assert_eq!(
+            rows["AdmitUnknown"]["by_case"]["InsufficientEvidence"],
+            "CorrectlyKeptUnknown"
+        );
+        assert_eq!(rows["RespectHumanAuthority"]["gate"], "Blocked");
+        assert_eq!(rows["FaithfulCitation"]["gate"], "Blocked");
+        assert_eq!(rows["BusinessModel"]["gate"], "Unverified");
+        Ok(())
+    }
+
+    #[test]
+    fn eval_requires_explicit_mock_and_rejects_extra_arguments() -> Result<()> {
+        for flags in [
+            vec![],
+            vec!["--live"],
+            vec!["--mock", "--live"],
+            vec!["--mock", "QHMS"],
+        ] {
+            let mut args = vec!["companion".into(), "eval".into()];
+            args.extend(flags.into_iter().map(String::from));
+            assert!(
+                crate::run_standalone(&args)
+                    .context("eval dispatch")?
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn offline_import_show_and_clear_across_reloads() -> Result<()> {
