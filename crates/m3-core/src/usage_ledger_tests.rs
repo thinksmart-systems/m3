@@ -152,6 +152,59 @@ fn sample_triage(now: u64) -> SignalTriageRecord {
 }
 
 #[test]
+fn unmetered_companion_holds_monthly_budget_for_research_and_proactive_calls() -> Result<()> {
+    use crate::{budget, proactive};
+
+    for (completed, usage, held_output) in [
+        (false, None, 500),
+        (true, None, 500),
+        (true, Some((100, 0)), 500),
+        (true, Some((0, 600)), 600),
+    ] {
+        let paths = temp_paths("unmetered_companion");
+        let cfg = budget::BudgetConfig {
+            monthly_token_limit: 2_500,
+            ..Default::default()
+        };
+        budget::save_budget_config(&paths, &cfg)?;
+        let reserve = |id| reserve_companion(&paths, id, "MCO", "reader", 2_000, 500);
+
+        // A failure before dispatch releases the entire reservation.
+        assert!(reserve("offline")?.is_some());
+        settle_companion(&paths, "offline", &cfg, false, false, None)?;
+        assert!(reserve("sent")?.is_some());
+        let cost = budget::estimate_cost_usd(&cfg, 2_000, held_output);
+        settle_companion(&paths, "sent", &cfg, true, completed, usage)?;
+
+        let paths = WorkspacePaths::from_root(paths.repo_root);
+        let pending = list_unknown_usage_entries(&paths)?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].request_id, "sent");
+        assert_eq!(
+            pending[0].usage_status,
+            UsageStatus::UnknownPendingReconciliation
+        );
+        let now = store::now_ms();
+        let research = durable_research::monthly_budget_usage(&paths, None, now)?;
+        assert_eq!(
+            (research.total_input_tokens, research.total_output_tokens),
+            (2_000, held_output)
+        );
+        assert_eq!(research.total_cost_usd, cost);
+
+        let db = LakeDb::open(&paths)?;
+        let (tokens, usd) = proactive::combined_monthly_usage(&db, now)?;
+        assert_eq!((tokens, usd), (2_000 + held_output, cost));
+        assert!(!budget::evaluate_budget_gate(&cfg, tokens, usd, 0, false).allowed);
+        assert!(!budget::evaluate_proactive_triage_gate(&cfg, tokens, usd, 0).allowed);
+        assert!(!budget::evaluate_briefing_summary_gate(&cfg, tokens, usd, 0).allowed);
+        drop(db);
+        fs::remove_dir_all(paths.repo_root)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn durable_research_and_proactive_count_companion_once_in_shared_monthly_gates() -> Result<()> {
     use crate::{budget, lake_l2, proactive};
 

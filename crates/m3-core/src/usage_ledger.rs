@@ -768,13 +768,29 @@ pub(crate) fn settle_companion(
         } else {
             UsageLifecycleState::Failed
         };
-        (row.input_tokens, row.output_tokens) = usage.unwrap_or_default();
-        row.cost_usd = crate::budget::estimate_cost_usd(cfg, row.input_tokens, row.output_tokens);
-        row.usage_status = if dispatched && (row.input_tokens == 0 || row.output_tokens == 0) {
-            UsageStatus::UnknownPendingReconciliation
+        if dispatched && usage.is_none_or(|(input, output)| input == 0 || output == 0) {
+            // Shared budget gates read numeric totals. Keep the hold until
+            // reconciliation, increasing it if partial telemetry exceeds a bound.
+            row.usage_status = UsageStatus::UnknownPendingReconciliation;
+            row.note = Some(
+                "Incomplete provider usage. Reservation retained pending reconciliation.".into(),
+            );
+            if let Some((input, output)) = usage {
+                row.input_tokens = row.input_tokens.max(input);
+                row.output_tokens = row.output_tokens.max(output);
+                row.cost_usd = row.cost_usd.max(crate::budget::estimate_cost_usd(
+                    cfg,
+                    row.input_tokens,
+                    row.output_tokens,
+                ));
+            }
         } else {
-            UsageStatus::Settled
-        };
+            let (input, output) = usage.unwrap_or_default();
+            row.input_tokens = input;
+            row.output_tokens = output;
+            row.cost_usd = crate::budget::estimate_cost_usd(cfg, input, output);
+            row.usage_status = UsageStatus::Settled;
+        }
         save_ledger_map(paths, &map)
     })
 }
