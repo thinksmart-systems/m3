@@ -385,13 +385,20 @@ impl M2Store {
         let next_gen = self.today_review_gen.get_untracked().wrapping_add(1);
         self.today_review_gen.set(next_gen);
         let company_paths = paths.clone();
+        let quote_ticker = self.valuation_ticker.get_untracked();
+        let valuation_gen = self.valuation_gen.get_untracked();
         self.today_review_loading.set(true);
         self.today_review_error.set(None);
 
         run_blocking_result(
             move || {
-                today_review::build_today_review_from_workspace(&paths, 0)
-                    .map_err(|err| format!("{err:#}"))
+                let queue = today_review::build_today_review_from_workspace(&paths, 0)
+                    .map_err(|err| format!("{err:#}"))?;
+                let quote = quote_ticker.map(|ticker| {
+                    let quote = PlanQuote::load(&paths, &ticker);
+                    (ticker, quote)
+                });
+                Ok((queue, quote))
             },
             move |res| {
                 if self.today_review_gen.get_untracked() != next_gen {
@@ -399,7 +406,7 @@ impl M2Store {
                 }
                 self.today_review_loading.set(false);
                 match res {
-                    Ok(queue) => {
+                    Ok((queue, quote)) => {
                         // Today can append a pause version (operating change or rejection).
                         if let Some(ticker) = self.valuation_ticker.get_untracked()
                             && let Some(status) = queue.plan_statuses.get(&ticker)
@@ -409,6 +416,12 @@ impl M2Store {
                                 .is_none_or(|h| h.current_version < status.plan_version)
                         {
                             self.load_company_m2_state(company_paths, &ticker);
+                        } else if let Some((ticker, quote)) = quote
+                            && self.valuation_gen.get_untracked() == valuation_gen
+                            && self.valuation_ticker.get_untracked().as_ref() == Some(&ticker)
+                        {
+                            // A price crossing alone must not reset either editor's backing records.
+                            self.valuation_quote.set(quote);
                         }
                         self.today_review.set(Some(queue));
                         self.today_review_error.set(None);
