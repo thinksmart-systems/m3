@@ -1,14 +1,6 @@
-//! Deterministic valuation scenarios, owner willing price, and waiting plans (`m3-core::valuation_plan`).
-//!
-//! Strictly separates:
-//! - Reported/estimated per-share owner earnings and multiples (`ValuationScenarioInput`),
-//! - Pure `rust_decimal::Decimal` reference calculations (`ScenarioCalculation::Computed` vs
-//!   explicit `MissingInput`, never zero-filling or asking an LLM to guess),
-//! - Owner-supplied `willing_price`, `alert_price`, and `waiting_reason` (`OwnerWaitingPlan`,
-//!   never auto-filled from scenario reference values), and
-//! - Immutable, append-only `CompanyValuationHistory` persisted atomically under protected
-//!   `workbench/valuation_plans/<TICKER>.json` so historical decisions can always be recomputed
-//!   from their original inputs.
+//! Deterministic `Decimal` valuation scenarios, owner waiting plans, and immutable history (`m3-core::valuation_plan`).
+//! Persisted atomically under protected `workbench/valuation_plans/<TICKER>.json`; never zero-fills
+//! missing inputs or auto-fills owner-supplied `willing_price`/`alert_price` from scenario values.
 
 use crate::domain_types::Ticker;
 use crate::i18n::UiLang;
@@ -113,6 +105,8 @@ pub struct ValuationPlanVersion {
     pub formula_description: String,
     pub scenarios: Vec<ValuationScenarioResult>,
     pub waiting_plan: OwnerWaitingPlan,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_evidence: Option<crate::understanding_evidence::PlanBoundEvidence>,
 }
 
 /// Append-only history of all valuation plan versions for a single company.
@@ -663,6 +657,7 @@ pub fn pause_valuation_plan_for_review(
             formula_description: latest.formula_description,
             scenarios: latest.scenarios,
             waiting_plan,
+            bound_evidence: latest.bound_evidence,
         };
         history.current_version = next_version;
         history.versions.push(version.clone());
@@ -792,12 +787,18 @@ pub fn save_valuation_plan(
             .current_version
             .checked_add(1)
             .context("valuation plan version overflow")?;
+        let bound_evidence = crate::understanding_evidence::carry_judgment_evidence_to_plan(
+            paths,
+            ticker.as_str(),
+            &mut waiting_plan,
+        )?;
         let version = ValuationPlanVersion {
             version: next_version,
             created_at_ms: now_ms(),
             formula_description,
             scenarios,
             waiting_plan,
+            bound_evidence,
         };
         history.current_version = next_version;
         history.versions.push(version.clone());
@@ -1475,8 +1476,7 @@ mod tests {
         }
         fs::write(&val_path, "{corrupt json")?;
 
-        // Revocation must still succeed and return the committed v2 Revoked record rather than
-        // concealing the committed write behind the corrupt valuation file error.
+        // Revocation must still succeed and return committed v2 even if valuation file is corrupt.
         let revoked = understanding::revoke_understanding(
             &paths,
             "QHMS",
@@ -1489,7 +1489,6 @@ mod tests {
             revoked.history.last().map(|v| v.status),
             Some(JudgmentStatus::Revoked)
         );
-
         let _ = fs::remove_dir_all(&paths.repo_root);
         Ok(())
     }

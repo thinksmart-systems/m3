@@ -12,8 +12,8 @@ use anyhow::{Context, Result, bail, ensure};
 use m3_core::{
     store::WorkspacePaths,
     understanding::{
-        self, ConfirmUnderstandingRequest, DraftUnderstandingRequest, JudgmentOrigin,
-        OwnershipWillingness, SixQuestionNotes, UnderstandingLevel,
+        self, BoundPrimaryExcerpt, ConfirmUnderstandingRequest, DraftUnderstandingRequest,
+        JudgmentOrigin, OwnershipWillingness, SixQuestionNotes, UnderstandingLevel,
     },
 };
 use serde_json::json;
@@ -37,14 +37,25 @@ pub(crate) fn cmd_understanding(
 
 fn cmd_show(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value> {
     let mut ticker: Option<&str> = None;
-    for arg in args {
-        match arg.as_str() {
+    let mut requested_version: Option<u64> = None;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--version" => {
+                idx += 1;
+                let raw = args.get(idx).context("missing value for --version")?;
+                requested_version = Some(
+                    raw.parse::<u64>()
+                        .with_context(|| format!("invalid --version `{raw}`"))?,
+                );
+            }
             flag if flag.starts_with('-') => bail!("unknown understanding show flag: {flag}"),
             val if ticker.is_none() => ticker = Some(val),
             extra => bail!("unexpected extra argument for understanding show: {extra}"),
         }
+        idx += 1;
     }
-    let ticker = ticker.context("usage: m3 understanding show <TICKER>")?;
+    let ticker = ticker.context("usage: m3 understanding show <TICKER> [--version <N>]")?;
     let record = understanding::load_understanding(paths, ticker)?;
     let owner_eligible = record
         .as_ref()
@@ -53,6 +64,14 @@ fn cmd_show(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value
         .as_ref()
         .and_then(understanding::resume_next_question)
         .map(ToOwned::to_owned);
+    let latest_evidence_summary = record
+        .as_ref()
+        .and_then(|r| r.history.last())
+        .map(understanding::summarize_version_evidence);
+    let historical_evidence = match requested_version {
+        Some(v) => understanding::load_understanding_version_evidence(paths, ticker, v)?,
+        None => None,
+    };
     Ok(json!({
         "schema_version": 1,
         "ok": true,
@@ -60,6 +79,8 @@ fn cmd_show(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value
             "ticker": ticker.trim().to_ascii_uppercase(),
             "owner_eligible": owner_eligible,
             "resume_next_question": resume_next_question,
+            "evidence_summary": latest_evidence_summary,
+            "historical_evidence": historical_evidence,
             "record": record,
         }
     }))
@@ -74,6 +95,7 @@ struct ParsedWriteFlags {
     notes: SixQuestionNotes,
     change_summary: String,
     evidence_snapshot_id: Option<String>,
+    excerpt_file: Option<String>,
 }
 
 fn parse_write_flags(args: &[String], sub: &str) -> Result<ParsedWriteFlags> {
@@ -86,6 +108,7 @@ fn parse_write_flags(args: &[String], sub: &str) -> Result<ParsedWriteFlags> {
     let mut notes = SixQuestionNotes::default();
     let mut change_summary = String::new();
     let mut evidence_snapshot_id: Option<String> = None;
+    let mut excerpt_file: Option<String> = None;
 
     let mut idx = 0usize;
     while idx < args.len() {
@@ -215,6 +238,19 @@ fn parse_write_flags(args: &[String], sub: &str) -> Result<ParsedWriteFlags> {
                         .clone(),
                 );
             }
+            "--excerpt-file" => {
+                if sub == "draft" {
+                    bail!(
+                        "--excerpt-file is only allowed on `m3 understanding confirm`, not `draft`"
+                    );
+                }
+                idx += 1;
+                excerpt_file = Some(
+                    args.get(idx)
+                        .context("missing value for --excerpt-file")?
+                        .clone(),
+                );
+            }
             flag if flag.starts_with('-') => {
                 bail!("unknown understanding {sub} flag: {flag}");
             }
@@ -240,6 +276,7 @@ fn parse_write_flags(args: &[String], sub: &str) -> Result<ParsedWriteFlags> {
         notes,
         change_summary,
         evidence_snapshot_id,
+        excerpt_file,
     })
 }
 
@@ -304,6 +341,17 @@ fn cmd_confirm(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Va
     cmd_confirm_with_owner_gate(paths, args, interactive, None)
 }
 
+fn load_excerpts_from_file(path: &str) -> Result<Vec<BoundPrimaryExcerpt>> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read --excerpt-file `{path}`"))?;
+    if let Ok(list) = serde_json::from_str::<Vec<BoundPrimaryExcerpt>>(&raw) {
+        return Ok(list);
+    }
+    let single: BoundPrimaryExcerpt = serde_json::from_str(&raw)
+        .with_context(|| format!("failed to parse BoundPrimaryExcerpt JSON in `{path}`"))?;
+    Ok(vec![single])
+}
+
 fn cmd_confirm_with_owner_gate(
     paths: &WorkspacePaths,
     args: &[String],
@@ -317,7 +365,11 @@ fn cmd_confirm_with_owner_gate(
         is_interactive_tty,
         provided_input,
     )?;
-    let record = understanding::confirm_understanding(
+    let excerpts = match parsed.excerpt_file.as_deref() {
+        Some(path) => load_excerpts_from_file(path)?,
+        None => Vec::new(),
+    };
+    let record = understanding::confirm_understanding_with_excerpts(
         paths,
         &ConfirmUnderstandingRequest {
             ticker: parsed.ticker,
@@ -329,13 +381,19 @@ fn cmd_confirm_with_owner_gate(
             change_summary: parsed.change_summary,
             evidence_snapshot_id: parsed.evidence_snapshot_id,
         },
+        &excerpts,
     )?;
     let owner_eligible = understanding::is_owner_eligible(&record);
+    let evidence_summary = record
+        .history
+        .last()
+        .map(understanding::summarize_version_evidence);
     Ok(json!({
         "schema_version": 1,
         "ok": true,
         "data": {
             "owner_eligible": owner_eligible,
+            "evidence_summary": evidence_summary,
             "record": record,
         }
     }))

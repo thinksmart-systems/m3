@@ -11,6 +11,7 @@ use crate::components::{
 use crate::stores::async_bridge::run_blocking_result;
 use crate::stores::{AppStore, WorkspaceTab};
 use crate::theme::*;
+use crate::views::understanding_evidence_view as ev_view;
 use crate::views::valuation_panel::valuation_panel;
 use m3_core::i18n::UiLang;
 use m3_core::understanding::{
@@ -398,11 +399,9 @@ fn submit_understanding_confirm(store: AppStore, editor: UnderstandingEditorStat
         store.lang.get_untracked(),
     );
     let saved_root = paths.repo_root.clone();
+    let viewed = ev_view::viewed_excerpts_for_signoff(store, &req.ticker);
     run_blocking_result(
-        move || {
-            understanding::confirm_understanding_replacing(&paths, &req)
-                .map_err(|e| format!("{e:#}"))
-        },
+        move || ev_view::confirm_with_viewed_excerpts(&paths, &req, &viewed),
         move |res| {
             crate::views::today_review_panel::complete_revision_on_confirm(
                 store,
@@ -1197,7 +1196,8 @@ fn render_version_block(
                 .text_size(px(TEXT_XS))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(INK_HERO)),
-        );
+        )
+        .child(ev_view::render_version_evidence_section(ver, l));
 
     for (zh, en, val) in [
         (

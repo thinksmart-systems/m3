@@ -47,6 +47,7 @@ pub mod storage;
 pub mod store;
 pub mod today_review;
 pub mod understanding;
+pub mod understanding_evidence;
 pub mod universe;
 pub mod update;
 pub mod usage_ledger;
