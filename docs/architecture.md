@@ -1,6 +1,6 @@
 # M3 目标架构 · 从一份年报到下一次复查
 
-[路线图](../ROADMAP.md)定义交付顺序，[用户路径](munger-workflow.md)定义页面上应当发生什么。下文先列当前实现，再说明目标设计。设计中的记录是业务概念，尚未新增表、命令、接口或依赖。
+[核心设计原则](design-principles.md)说明怎样取舍，[路线图](../ROADMAP.md)定义交付顺序，[用户路径](munger-workflow.md)定义页面上应当发生什么。下文先列当前实现，再说明目标设计。设计中的记录是业务概念，尚未新增表、命令、接口或依赖。
 
 ## 现有实现与改造起点
 
@@ -62,20 +62,26 @@
 
 ### 保留原生体验，收窄每次研究的权限
 
-[Alan ADR-0064 第四节](https://github.com/thinksmart-systems/alan/blob/1fefeb32be3178a8ccb0abf35c7f397f77d7d3ea/docs/adr/0064-file-tree-native-alan-gui-direction.md#L104-L110)明确将 M3 列为专用应用。沿用 [EmbeddedAlan](../crates/m3-core/src/alan_interrogator.rs) 和应用自己的文件服务。Alan 管理智能体运行，M3 持有财务事实、研究记录和本人判断。遵循[嵌入合约](https://github.com/thinksmart-systems/alan/blob/1fefeb32be3178a8ccb0abf35c7f397f77d7d3ea/openspec/specs/embed-alan-runtime/spec.md)和[应用服务合约](https://github.com/thinksmart-systems/alan/blob/1fefeb32be3178a8ccb0abf35c7f397f77d7d3ea/openspec/specs/alan-app-service-integration/spec.md#L84-L122)。不另建通用智能体引擎。
+**当前接入**　[客户端](../crates/m3-core/src/alan_client.rs)通过 `alan-app-sdk` 启动独立的 `alan host serve`，将 [M3 文件服务](../crates/m3-core/src/m3_fs/mod.rs)挂载到 `/mnt/m3`。现有任务区分挂载和写入权限，文件服务仍可提供观察名单、决策日志和多家公司档案。只读挂载本身不能保证反方看不到本人判断。
+
+[单公司陪读](../crates/m3-core/src/alan_companion.rs)另有[离线核验入口](agent-interface.md)。它能检查引文是否逐字出现在给定片段中。片段本身是否来自真实原件、上下文能否支持推论、反方有没有受到本人立场影响，需分别验证。独立首读时还须排除可选的 `prior_understanding`，并检查问题措辞是否泄露立场。
+
+**目标约束**　Alan 管理研究任务，M3 持有财务事实、研究记录与本人判断。复用同一套 Alan 接入，按任务控制可见材料。
 
 - **输入**　创建临时隔离实例。将本次问题、固定版本的报告、获准原文片段和必要旧结论投影到只读 `/mnt/m3`。不挂整个资料库、主机目录、账户或密钥。后台分拣和反方核查无写工具、无联网搜索。互动陪读需要额外资料时先扩大明确授权的材料清单。文件权限与工具权限都要验证，提示词不能替代隔离。
-- **执行**　仅资料和工具权限完全一致的任务可共享实例。用 `open_session` 或 `spawn_child_session` 组织不同问题，不能因创建子会话就假定权限收窄或核验独立。模型负责解释和找反例，M3 确定性复算并核对来源。
-- **输出**　先订阅事件，再以 `submit_text_with_schema` 请求观点、证据编号、反例、未知和下一问。按实例、进程、请求关联用量、中断和结束。引文从原件位置取回，数字从计算记录渲染。格式错误、引用错公司、未找到原文一律待核查。禁止依据关键词猜结论。
+- **执行**　仅资料和工具权限完全一致的任务可共享实例。反方首轮使用单独的上下文和限定材料，排除旧结论、私人笔记、其他会话和未来披露。文件列表、直接读取与查询结果均须服从同一范围。保存首轮结果后再按授权对照双方意见。模型负责解释和找反例，M3 确定性复算并核对来源。
+- **输出**　先订阅事件，再请求观点、证据编号、反例、未知和下一问。按实例、进程、请求关联用量、中断和结束。引文从原件位置取回，数字从计算记录渲染。格式错误、引用错公司、未找到原文一律待核查。禁止依据关键词猜结论。
 - **恢复**　执行记录保存输入、结果和错误。结束后释放会话与实例。续研读取上次判断及其原始证据，再附新变化，聊天历史仅作辅助。首选本机无模型路径。远端模型调用前说明发送范围，仅使用明确选定的已有权益。无法确定费用时暂停调用。
 
-### P5 兼容性检查
+### P5 兼容性与能力检查
 
-[M3 依赖](../crates/m3-core/Cargo.toml)固定在 Alan v0.1.4。[v0.1.11 标签](https://github.com/thinksmart-systems/alan/blob/v0.1.11/crates/os-host/Cargo.toml)与设计核对的[主干快照 1fefeb32](https://github.com/thinksmart-systems/alan/blob/1fefeb32be3178a8ccb0abf35c7f397f77d7d3ea/crates/os-host/Cargo.toml)不同。更新本机命令行不会升级内嵌组件。实施时重新核对目标提交，所有 Alan 依赖统一固定到通过验证的版本。
+1. **接入可用性**　分别核对 [SDK 依赖](../crates/m3-core/Cargo.toml)、实际启动的 Host 和[随包分发的产物](../scripts/fetch-alan-bundle.sh)。在无系统 Alan 的环境验证随包启动、挂载、读取和退出。连接可见、编译成功和模拟应答都不能替代实机验证。不得复制凭据或更改共享默认值。
+2. **结果归属**　按请求核对事件、错误与用量。进程空闲不能证明研究完成。只有请求成功且内容核查通过才能展示已核验结果。验证取消、重启、跨公司隔离和原生阅读路径。桌面、CLI 和 MCP 均不能替本人确认，实施时核对兼容性与权限。现行行为见[接口契约](agent-interface.md)。
+3. **能力变化**　按[核心设计原则](design-principles.md)分别检验核对事实、解释生意、独立质疑和事后复盘。记录材料版本与截止时间、模型、Host 与 SDK、提示词、工具权限、输出和核查依据。这些条件发生可能影响研究行为的变化时，重跑相关案例，保留失败与版本差异。默认用固定材料和模拟响应测流程。真实模型能力须在本人明确选用的已有权益与预算内另验，未跑即标未验证。
 
-1. 适配已移除的 Magpie 功能与[连接迁移](https://github.com/thinksmart-systems/alan/blob/1fefeb32be3178a8ccb0abf35c7f397f77d7d3ea/crates/service-manager/src/connection_profile.rs#L269-L310)。通过 Alan 的正式接口选择连接，不复制凭据、不改用户共享默认值。模型列表可达不代表推理、工具或免费额度可用。
-2. 统一各入口对[事件类型](https://github.com/thinksmart-systems/alan/blob/1fefeb32be3178a8ccb0abf35c7f397f77d7d3ea/crates/os-host/src/embed_events/mod.rs#L65-L107)的处理。区分请求已解决、单次输入已完成、智能体空闲、控制命令已执行。只有关联输入成功且内容核查通过才能完成本次研究。
-3. 验证依赖解析、编译、模拟模型、跨公司隔离和原生端到端阅读。分开记录每项证据。现有 CLI 和 MCP 接口仍以[现行契约](agent-interface.md)为准。目标默认只读，额外权限仅能提交允许的建议，不能代替本人确认。改变公开行为时提供兼容与迁移说明。
+### 从分歧回到事实
+
+以公司、问题和判断版本关联原有记录。本人和 Alan 分别保留自己的解释与依据，复查只追加新事实、本人如何处理和仍待核对的问题。用户对回答的评价与后续事实分开保存。提炼出的新标准先进入 P6 检验，不能自动改写有效判断、提醒或模拟计划。删除会话或清理缓存后仍能沿原引用复查。无模型时允许只保留本人观点和后续事实。
 
 ## 检验和模拟
 
