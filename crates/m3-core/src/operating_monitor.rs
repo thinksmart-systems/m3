@@ -164,6 +164,10 @@ pub enum OperatingConditionVerdict {
 pub struct OperatingConditionResult {
     pub condition_id: String,
     pub verdict: OperatingConditionVerdict,
+    /// Populated when `linked_judgment_version` is no longer the active confirmed eligible
+    /// judgment (revoked or superseded); stale links never mutate or pause a newer plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_judgment_link_note: Option<String>,
 }
 
 /// Append-only persisted record of a `PremiseChallenged` verdict so historical challenges
@@ -301,7 +305,13 @@ fn persist_latest_operating_report(
                     checked_at_ms: report.checked_at_ms,
                     verdict: res.verdict.clone(),
                 };
-                active_challenges.insert(res.condition_id.clone(), rec.clone());
+                if res.stale_judgment_link_note.is_some() {
+                    // A condition bound to a revoked/superseded judgment must not keep an active
+                    // Today trigger alive to pause a newer plan, while preserving audit history.
+                    active_challenges.remove(&res.condition_id);
+                } else {
+                    active_challenges.insert(res.condition_id.clone(), rec.clone());
+                }
                 if !history
                     .iter()
                     .any(|h| h.condition_id == res.condition_id && h.verdict == res.verdict)
@@ -350,6 +360,55 @@ pub fn list_operating_conditions(
     Ok(conditions)
 }
 
+fn is_active_confirmed_eligible_judgment(
+    rec: &crate::understanding::CompanyUnderstandingRecord,
+    version: u64,
+) -> bool {
+    crate::understanding::is_owner_eligible(rec)
+        && rec.history.last().is_some_and(|v| v.version == version)
+}
+
+fn validate_linked_judgment_version(
+    paths: &WorkspacePaths,
+    ticker: &str,
+    linked_version: u64,
+) -> Result<()> {
+    let rec = crate::understanding::load_understanding(paths, ticker)?.with_context(|| {
+        format!(
+            "cannot link operating condition for {ticker} to judgment v{linked_version}: no understanding record exists"
+        )
+    })?;
+    let matched = rec
+        .history
+        .iter()
+        .find(|v| v.version == linked_version)
+        .with_context(|| {
+            format!(
+                "cannot link operating condition for {ticker} to non-existent judgment v{linked_version}"
+            )
+        })?;
+    ensure!(
+        matched.status == crate::understanding::JudgmentStatus::Confirmed,
+        "cannot link operating condition for {ticker} to judgment v{linked_version} with status `{}` (must be `confirmed`)",
+        matched.status
+    );
+    ensure!(
+        matched.origin == crate::understanding::JudgmentOrigin::HumanDirect
+            && matched.confirmed_at_ms.is_some(),
+        "cannot link operating condition for {ticker} to judgment v{linked_version}: requires human_direct confirmation"
+    );
+    ensure!(
+        matched.understanding == crate::understanding::UnderstandingLevel::Understood
+            && matched.willing_to_own == crate::understanding::OwnershipWillingness::Yes,
+        "cannot link operating condition for {ticker} to judgment v{linked_version}: requires understood + willing_to_own=yes"
+    );
+    ensure!(
+        is_active_confirmed_eligible_judgment(&rec, linked_version),
+        "cannot link operating condition for {ticker} to superseded or inactive judgment v{linked_version}"
+    );
+    Ok(())
+}
+
 /// Append a distinct condition under the store lock. IDs cannot overwrite existing assumptions.
 pub fn define_operating_condition(
     paths: &WorkspacePaths,
@@ -357,6 +416,9 @@ pub fn define_operating_condition(
 ) -> Result<OperatingCondition> {
     condition.ticker = Ticker::parse(&condition.ticker)?.into_inner();
     condition.validate()?;
+    if let Some(linked_ver) = condition.linked_judgment_version {
+        validate_linked_judgment_version(paths, &condition.ticker, linked_ver)?;
+    }
     let dir = directory(paths)?;
     fs::create_dir_all(&dir)?;
     let lock_path = dir.join(".store.lock");
@@ -544,12 +606,24 @@ pub fn evaluate_operating_conditions_with_options(
 ) -> Result<OperatingMonitorReport> {
     let ticker = Ticker::parse(ticker)?.into_inner();
     let conditions = list_operating_conditions(paths, &ticker)?;
+    let understanding_rec = crate::understanding::load_understanding(paths, &ticker)?;
     let all = observations_by_metric(&ticker, observations, now_ms)?;
     let mut results = Vec::new();
     let mut challenged = Vec::new();
     for condition in conditions {
         let verdict = evaluate(&condition, all.get(&condition.metric));
-        if matches!(verdict, OperatingConditionVerdict::PremiseChallenged { .. })
+        let stale_judgment_link_note = condition.linked_judgment_version.and_then(|ver| {
+            let still_active = understanding_rec
+                .as_ref()
+                .is_some_and(|rec| is_active_confirmed_eligible_judgment(rec, ver));
+            (!still_active).then(|| {
+                format!(
+                    "linked judgment v{ver} for {ticker} is no longer the active confirmed eligible judgment (revoked or superseded); skipped plan pause"
+                )
+            })
+        });
+        if stale_judgment_link_note.is_none()
+            && matches!(verdict, OperatingConditionVerdict::PremiseChallenged { .. })
             && !crate::today_review::is_operating_challenge_resolved(
                 paths,
                 &ticker,
@@ -562,6 +636,7 @@ pub fn evaluate_operating_conditions_with_options(
         results.push(OperatingConditionResult {
             condition_id: condition.condition_id,
             verdict,
+            stale_judgment_link_note,
         });
     }
     let paused_plan_version = if pause_plan_on_challenge && !challenged.is_empty() {
@@ -830,6 +905,176 @@ mod tests {
             fs::remove_file(dir.join(name))?;
         }
         assert_eq!(fs::read_to_string(outside)?, "[]");
+        fs::remove_dir_all(p.repo_root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a1_linked_judgment_binding_and_stale_link_protection() -> Result<()> {
+        use crate::understanding::{
+            ConfirmUnderstandingRequest, DraftUnderstandingRequest, JudgmentOrigin,
+            OwnershipWillingness, SixQuestionNotes, UnderstandingLevel, confirm_understanding,
+            revoke_understanding, save_understanding_draft,
+        };
+
+        let p = workspace()?;
+        let base_notes = || SixQuestionNotes {
+            how_it_makes_money: "Membership fees".into(),
+            why_customers_stay: "Low unit cost".into(),
+            why_competitors_cant_replace: "Scale".into(),
+            where_cash_goes: "Disciplined clubs".into(),
+            management_trust: "Aligned".into(),
+            falsification_facts: vec!["CapEx/OCF > 0.50".into()],
+            ..Default::default()
+        };
+
+        // 1. Non-existent linked_judgment_version (Some(999)) on workspace with NO understanding -> rejected!
+        let mut bogus = condition(CapexToOcf, GreaterThan, Some(50));
+        bogus.condition_id = "bogus_999".into();
+        bogus.linked_judgment_version = Some(999);
+        assert!(define_operating_condition(&p, bogus).is_err());
+
+        // 2a. Draft-only understanding -> rejected!
+        let draft = save_understanding_draft(
+            &p,
+            &DraftUnderstandingRequest {
+                ticker: "QHMS".into(),
+                expected_version: 0,
+                origin: JudgmentOrigin::HumanDirect,
+                understanding: UnderstandingLevel::Understood,
+                willing_to_own: OwnershipWillingness::Yes,
+                notes: base_notes(),
+                change_summary: "Unconfirmed draft".into(),
+            },
+        )?;
+        let mut draft_cond = condition(CapexToOcf, GreaterThan, Some(50));
+        draft_cond.condition_id = "draft_v1".into();
+        draft_cond.linked_judgment_version = Some(draft.current_version);
+        assert!(define_operating_condition(&p, draft_cond).is_err());
+
+        // 2b. Confirmed Understood + No (not owner-eligible) -> rejected!
+        let not_willing = confirm_understanding(
+            &p,
+            &ConfirmUnderstandingRequest {
+                ticker: "QHMS".into(),
+                expected_version: draft.current_version,
+                origin: JudgmentOrigin::HumanDirect,
+                understanding: UnderstandingLevel::Understood,
+                willing_to_own: OwnershipWillingness::No,
+                notes: base_notes(),
+                change_summary: "Understood but unwilling to own".into(),
+                evidence_snapshot_id: None,
+            },
+        )?;
+        let mut not_willing_cond = condition(CapexToOcf, GreaterThan, Some(50));
+        not_willing_cond.condition_id = "not_willing".into();
+        not_willing_cond.linked_judgment_version = Some(not_willing.current_version);
+        assert!(define_operating_condition(&p, not_willing_cond).is_err());
+
+        // 3. Valid confirmed Understood + Yes judgment -> succeeds!
+        let confirmed = confirm_understanding(
+            &p,
+            &ConfirmUnderstandingRequest {
+                ticker: "QHMS".into(),
+                expected_version: not_willing.current_version,
+                origin: JudgmentOrigin::HumanDirect,
+                understanding: UnderstandingLevel::Understood,
+                willing_to_own: OwnershipWillingness::Yes,
+                notes: base_notes(),
+                change_summary: "Confirmed owner-eligible".into(),
+                evidence_snapshot_id: None,
+            },
+        )?;
+        let eligible_ver = confirmed.current_version;
+        let mut linked = condition(CapexToOcf, GreaterThan, Some(50));
+        linked.condition_id = "linked_capex".into();
+        linked.linked_judgment_version = Some(eligible_ver);
+        let saved = define_operating_condition(&p, linked)?;
+        assert_eq!(saved.linked_judgment_version, Some(eligible_ver));
+
+        // 2c. Revoke that judgment -> trying to bind a new condition to the revoked OR superseded
+        //     version MUST be rejected!
+        let revoked = revoke_understanding(
+            &p,
+            "QHMS",
+            eligible_ver,
+            JudgmentOrigin::HumanDirect,
+            "Premise broken",
+        )?;
+        for bad_ver in [eligible_ver, revoked.current_version] {
+            let mut c = condition(Roic, LessThan, Some(10));
+            c.condition_id = format!("bad_ver_{bad_ver}");
+            c.linked_judgment_version = Some(bad_ver);
+            assert!(define_operating_condition(&p, c).is_err());
+        }
+
+        // 3b. Re-confirm a newer judgment v_new and save a fresh unpaused valuation plan:
+        //     evaluating the STALE condition bound to `eligible_ver` MUST note `stale_judgment_link_note`,
+        //     MUST NOT mutate/pause the newer plan, and MUST NOT activate `active_challenges`!
+        let reconfirmed = confirm_understanding(
+            &p,
+            &ConfirmUnderstandingRequest {
+                ticker: "QHMS".into(),
+                expected_version: revoked.current_version,
+                origin: JudgmentOrigin::HumanDirect,
+                understanding: UnderstandingLevel::Understood,
+                willing_to_own: OwnershipWillingness::Yes,
+                notes: base_notes(),
+                change_summary: "Re-confirmed under new thesis".into(),
+                evidence_snapshot_id: None,
+            },
+        )?;
+        let current_plan_ver = load_valuation_history(&p, "QHMS")?
+            .context("missing valuation history")?
+            .current_version;
+        let fresh_plan = save_valuation_plan(
+            &p,
+            &SaveValuationPlanRequest {
+                ticker: "QHMS".into(),
+                expected_version: current_plan_ver,
+                scenarios: vec![],
+                waiting_plan: OwnerWaitingPlan {
+                    willing_price: Some(Decimal::from(35)),
+                    linked_judgment_version: Some(reconfirmed.current_version),
+                    needs_review: false,
+                    ..Default::default()
+                },
+                formula_description: None,
+            },
+        )?;
+        assert!(!fresh_plan.waiting_plan.needs_review);
+
+        let report = evaluate_operating_conditions(
+            &p,
+            "QHMS",
+            &[MetricObservation {
+                ticker: "QHMS".into(),
+                metric: CapexToOcf,
+                fiscal_period: "FY2024".into(),
+                disclosed_at_date: "2024-12-31".into(),
+                value: Some(Decimal::from(80)),
+                source_sha256: "ab".repeat(32),
+                source_ref: "FY2024 10-K".into(),
+            }],
+            NOW,
+        )?;
+        assert_eq!(report.paused_plan_version, None);
+        assert!(report.active_challenges.is_empty());
+        assert_eq!(report.results.len(), 1);
+        assert!(report.results[0].stale_judgment_link_note.is_some());
+
+        let after_plan = load_valuation_history(&p, "QHMS")?
+            .context("missing valuation history after stale eval")?;
+        assert_eq!(after_plan.current_version, fresh_plan.version);
+        assert!(
+            !after_plan
+                .versions
+                .last()
+                .context("missing latest plan")?
+                .waiting_plan
+                .needs_review
+        );
+
         fs::remove_dir_all(p.repo_root)?;
         Ok(())
     }
