@@ -40,6 +40,9 @@ struct ValuationEditorState {
     waiting_reason: Signal<String>,
     preserved_expires_at_ms: Signal<Option<u64>>,
     preserved_needs_review: Signal<bool>,
+    preserved_cons_capex_note: Signal<Option<String>>,
+    preserved_base_capex_note: Signal<Option<String>>,
+    preserved_extra_scenarios: Signal<Vec<ValuationScenarioInput>>,
     submitting: Signal<bool>,
     form_error: Signal<Option<String>>,
 }
@@ -61,6 +64,9 @@ impl ValuationEditorState {
             waiting_reason: signal(String::new()),
             preserved_expires_at_ms: signal(None),
             preserved_needs_review: signal(false),
+            preserved_cons_capex_note: signal(None),
+            preserved_base_capex_note: signal(None),
+            preserved_extra_scenarios: signal_with(Vec::new(), SignalEquals::Never),
             submitting: signal(false),
             form_error: signal(None),
         }
@@ -89,6 +95,9 @@ impl ValuationEditorState {
         self.waiting_reason.set(String::new());
         self.preserved_expires_at_ms.set(None);
         self.preserved_needs_review.set(false);
+        self.preserved_cons_capex_note.set(None);
+        self.preserved_base_capex_note.set(None);
+        self.preserved_extra_scenarios.set(Vec::new());
         self.submitting.set(false);
         self.form_error.set(None);
     }
@@ -116,6 +125,9 @@ impl ValuationEditorState {
             self.waiting_reason.set(String::new());
             self.preserved_expires_at_ms.set(None);
             self.preserved_needs_review.set(false);
+            self.preserved_cons_capex_note.set(None);
+            self.preserved_base_capex_note.set(None);
+            self.preserved_extra_scenarios.set(Vec::new());
             return;
         };
 
@@ -142,10 +154,13 @@ impl ValuationEditorState {
                     .unwrap_or_default(),
             );
             self.cons_source.set(c.input.assumptions_source.clone());
+            self.preserved_cons_capex_note
+                .set(c.input.maintenance_capex_note.clone());
         } else {
             self.cons_oe.set(String::new());
             self.cons_mult.set(String::new());
             self.cons_source.set(String::new());
+            self.preserved_cons_capex_note.set(None);
         }
 
         if let Some(b) = base {
@@ -162,11 +177,25 @@ impl ValuationEditorState {
                     .unwrap_or_default(),
             );
             self.base_source.set(b.input.assumptions_source.clone());
+            self.preserved_base_capex_note
+                .set(b.input.maintenance_capex_note.clone());
         } else {
             self.base_oe.set(String::new());
             self.base_mult.set(String::new());
             self.base_source.set(String::new());
+            self.preserved_base_capex_note.set(None);
         }
+
+        let extras: Vec<ValuationScenarioInput> = latest
+            .scenarios
+            .iter()
+            .filter(|s| {
+                !s.input.label.eq_ignore_ascii_case("conservative")
+                    && !s.input.label.eq_ignore_ascii_case("base")
+            })
+            .map(|s| s.input.clone())
+            .collect();
+        self.preserved_extra_scenarios.set(extras);
 
         self.willing_price.set(
             latest
@@ -212,22 +241,25 @@ impl ValuationEditorState {
         let ticker = self.verify_bound_ticker(active_ticker)?;
 
         let mut scenarios = Vec::new();
-        if let Some(cons_input) = parse_optional_scenario_input(
+        if let Some(mut cons_input) = parse_optional_scenario_input(
             "conservative",
             &self.cons_oe.get_untracked(),
             &self.cons_mult.get_untracked(),
             &self.cons_source.get_untracked(),
         )? {
+            cons_input.maintenance_capex_note = self.preserved_cons_capex_note.get_untracked();
             scenarios.push(cons_input);
         }
-        if let Some(base_input) = parse_optional_scenario_input(
+        if let Some(mut base_input) = parse_optional_scenario_input(
             "base",
             &self.base_oe.get_untracked(),
             &self.base_mult.get_untracked(),
             &self.base_source.get_untracked(),
         )? {
+            base_input.maintenance_capex_note = self.preserved_base_capex_note.get_untracked();
             scenarios.push(base_input);
         }
+        scenarios.extend(self.preserved_extra_scenarios.get_untracked());
 
         // Owner willing_price is parsed STRICTLY from the dedicated owner input; never auto-filled.
         let willing_price =
@@ -1139,13 +1171,22 @@ mod tests {
             let v1_req = SaveValuationPlanRequest {
                 ticker: "MSFT".to_owned(),
                 expected_version: 0,
-                scenarios: vec![ValuationScenarioInput {
-                    label: "conservative".to_owned(),
-                    per_share_owner_earnings: Some(Decimal::from(12)),
-                    multiple: Some(Decimal::from(20)),
-                    assumptions_source: "10-K".to_owned(),
-                    maintenance_capex_note: None,
-                }],
+                scenarios: vec![
+                    ValuationScenarioInput {
+                        label: "conservative".to_owned(),
+                        per_share_owner_earnings: Some(Decimal::from(12)),
+                        multiple: Some(Decimal::from(20)),
+                        assumptions_source: "10-K".to_owned(),
+                        maintenance_capex_note: Some("Excludes AI datacenter expansion".to_owned()),
+                    },
+                    ValuationScenarioInput {
+                        label: "stress".to_owned(),
+                        per_share_owner_earnings: Some(Decimal::from(9)),
+                        multiple: Some(Decimal::from(14)),
+                        assumptions_source: "Downside stress test".to_owned(),
+                        maintenance_capex_note: Some("Recession CapEx floor".to_owned()),
+                    },
+                ],
                 waiting_plan: OwnerWaitingPlan {
                     willing_price: Some(Decimal::from(220)),
                     alert_price: None,
@@ -1175,6 +1216,16 @@ mod tests {
             assert_eq!(v2.version, 2);
             assert!(v2.waiting_plan.needs_review);
             assert_eq!(v2.waiting_plan.expires_at_ms, Some(1_900_000_000_000));
+            assert_eq!(v2.scenarios.len(), 2);
+            assert_eq!(
+                v2.scenarios[0].input.maintenance_capex_note.as_deref(),
+                Some("Excludes AI datacenter expansion")
+            );
+            assert_eq!(v2.scenarios[1].input.label, "stress");
+            assert_eq!(
+                v2.scenarios[1].input.maintenance_capex_note.as_deref(),
+                Some("Recession CapEx floor")
+            );
         });
 
         let _ = std::fs::remove_dir_all(&root);

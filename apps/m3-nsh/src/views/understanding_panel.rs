@@ -339,7 +339,10 @@ fn submit_understanding_draft(store: AppStore, editor: UnderstandingEditorState)
     let paths = store.paths.get_untracked();
     let l = store.lang.get_untracked();
     run_blocking_result(
-        move || understanding::save_understanding_draft(&paths, &req).map_err(|e| format!("{e:#}")),
+        move || {
+            understanding::save_understanding_draft_replacing(&paths, &req)
+                .map_err(|e| format!("{e:#}"))
+        },
         move |res| {
             finish_understanding_write(store, editor, &active_ticker, res, |updated| match l {
                 UiLang::Zh => format!(
@@ -377,7 +380,10 @@ fn submit_understanding_confirm(store: AppStore, editor: UnderstandingEditorStat
     let paths = store.paths.get_untracked();
     let l = store.lang.get_untracked();
     run_blocking_result(
-        move || understanding::confirm_understanding(&paths, &req).map_err(|e| format!("{e:#}")),
+        move || {
+            understanding::confirm_understanding_replacing(&paths, &req)
+                .map_err(|e| format!("{e:#}"))
+        },
         move |res| {
             finish_understanding_write(store, editor, &active_ticker, res, |updated| match l {
                 UiLang::Zh => format!(
@@ -1387,5 +1393,66 @@ mod tests {
             assert!(!editor.confirm_armed.get_untracked());
             assert!(editor.how_it_makes_money.get_untracked().is_empty());
         });
+    }
+
+    #[test]
+    fn understanding_editor_honors_cleared_draft_fields_on_draft_and_sign_off() {
+        let (root, paths) = temp_workspace("clear_draft_fields");
+        let paths_clone = paths.clone();
+
+        run_in_core(move || {
+            let editor = UnderstandingEditorState::new("AAPL");
+            editor.seed_from_record("AAPL", None);
+            editor.understanding.set(UnderstandingLevel::Understood);
+            editor.willing_to_own.set(OwnershipWillingness::Yes);
+            editor
+                .how_it_makes_money
+                .set("Ecosystem devices + services".to_owned());
+            editor
+                .falsification_facts
+                .set("Services growth < 5% / Gross margin < 40%".to_owned());
+            editor
+                .next_question
+                .set("Verify China supply chain concentration".to_owned());
+
+            let req1 = editor.build_draft_request("AAPL").expect("req1");
+            let v1 = understanding::save_understanding_draft_replacing(&paths_clone, &req1)
+                .expect("save v1");
+            assert_eq!(
+                v1.active_draft
+                    .as_ref()
+                    .expect("draft")
+                    .notes
+                    .falsification_facts
+                    .len(),
+                2
+            );
+
+            // Clear falsification_facts and next_question in the editor, then save draft v2.
+            editor.seed_from_record("AAPL", Some(&v1));
+            editor.falsification_facts.set(String::new());
+            editor.next_question.set(String::new());
+            let req2 = editor.build_draft_request("AAPL").expect("req2");
+            let v2 = understanding::save_understanding_draft_replacing(&paths_clone, &req2)
+                .expect("save v2");
+            let v2_draft = v2.active_draft.as_ref().expect("v2 draft");
+            assert!(v2_draft.notes.falsification_facts.is_empty());
+            assert_eq!(v2_draft.notes.next_question, None);
+
+            // Re-seed from v1-like populated draft, clear how_it_makes_money and falsification_facts,
+            // and confirm sign-off: persisted confirmed judgment MUST match the cleared form verbatim.
+            editor.seed_from_record("AAPL", Some(&v2));
+            editor.how_it_makes_money.set(String::new());
+            editor.confirm_armed.set(true);
+            let confirm_req = editor.build_confirm_request("AAPL").expect("confirm_req");
+            let v3 = understanding::confirm_understanding_replacing(&paths_clone, &confirm_req)
+                .expect("confirm v3");
+            let confirmed = v3.history.last().expect("confirmed");
+            assert!(confirmed.notes.how_it_makes_money.is_empty());
+            assert!(confirmed.notes.falsification_facts.is_empty());
+            assert_eq!(confirmed.notes.next_question, None);
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
