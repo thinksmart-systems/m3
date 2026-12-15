@@ -104,7 +104,7 @@ m3 today resolve <ITEM_KEY> --action maintain|revise|reject|wait --note "复查�
 m3 today record-coverage AAPL --source sec_filing_events --through 2026-12-15
 m3 today record-coverage MSFT --source sec_filing_events --through 2026-12-15 --status failed --reason "SEC 429 rate limited"
 
-# 16. P5 单公司陪读，离线核验与保存
+# 16. P5 单公司陪读，以下四条均离线
 m3 companion verify ABC --scope-file scope.json --response-file response.json
 m3 companion show ABC
 m3 companion clear-chat ABC
@@ -139,7 +139,7 @@ m3 monitor check QHMS --input-file disclosures.json
 
 #### `m3 companion` 离线契约
 
-所有 `companion` 命令均不联网、不启动 Alan、不读取连接凭据。原有 `m3 alan` 会话不受影响。`verify` 由调用方先选定同一公司的原文，再提供以下两份 UTF-8 JSON 文件。
+`verify`、`show`、`clear-chat` 和 `eval --mock` 均不联网、不启动 Alan、不读取连接凭据。原有 `m3 alan` 会话不受影响。`verify` 由调用方先选定同一公司的原文，再提供以下两份 UTF-8 JSON 文件。
 
 `scope.json` 中的 `sha256` 是对片段 `text` 原始 UTF-8 字节计算的小写十六进制摘要。片段 ID 在本次授权内唯一，`source_ref` 仅作出处标记。可选的 `evidence_snapshot_id` 必须指向工作区内可验证的同公司快照。可选的 `prior_understanding` 仅含 `ticker`、`version`、`change_summary`。
 
@@ -157,6 +157,25 @@ m3 monitor check QHMS --input-file disclosures.json
 - `data.output.citations[].status` 逐条标记 `verbatim_verified`（逐字一致）、`paraphrase`（转述）或 `needs_verification`（待核查，包括缺少期间的历史记录）。仅逐字核验通过才附上核验来源并允许新结果存档。授权材料越界见 `data.rejected_read`。原件真实性由提供者确认，`data.output.inference` 始终为 `unverified_inference`。
 - `show` 读取记录，`clear-chat` 仅清空 `chat_history`。核验通过的来源、反例、未知、下一问和快照链接保留在 `persisted_findings`。本人判断始终独立存放。
 - 只有调用内核模型后端才检查额度。`quota_state` 默认 `unknown`，仅 `known_available` 可提交。额度耗尽、连接退役或要求付费回退均停止，`allow_paid_fallback` 默认 `false`。
+
+#### `m3 companion run ABC --live --scope-file live.json` 独立首读（可能计费）
+
+仅在本人选定 Alan 账户、模型、额度和可发送的原文后运行。下面的账户与模型为占位符。调用方负责核对出处、披露日和片段内容。摘要只校验文本一致性。
+
+```json
+{
+  "ticker":"ABC", "as_of_date":"2026-03-01", "model":"reader",
+  "connection_policy":{"selected_profile":"chosen","quota_state":"known_available"},
+  "approved_excerpts":[{"ticker":"ABC","excerpt_id":"x","period":"FY2025","filing_date":"2026-02-01","source_ref":"Report","text":"New stores","sha256":"ff280aaccc8b678eaef5f1084e974e5cb38e6439fc83497e93f43e4ae14a9fdf"}],
+  "compare_with_human_judgment":false
+}
+```
+
+- 首读使用固定的中性问题，请 Alan 分析经营结果、最有力的其他解释及区分两者的证据。拒绝自填 `question`、`prior_understanding`、跨公司、缺少期间或披露日、晚于截止日的片段。可选的 `evidence_snapshot_id` 仅在本地核验和存档。
+- 每轮独立启动临时 Alan Host。M3 仅挂载只读的 `/mnt/m3/research.json`。通过指定账户和模型的 llmfs 接口发送同一份材料，工具列表为空，无会话回放或计费回退。原有工作台文件服务不参与。
+- `data.independent.status` 为 `completed` 时首读已保存。只有显式设置 `"compare_with_human_judgment":true` 和 `"judgment_version":1`（替换为本人当前确认版本）才允许第二轮对照。第二轮额外发送已保存的首读结果、该版本的理解程度、持有意愿和变更摘要，排除私人笔记。版本不符返回 `judgment_version_unavailable`。两轮分别核验引文，`show` 中的 `host` 记录截止日、请求 ID、轮次及对照关联。
+- 每轮调用前要求 `known_available` 及工作区 `workbench/budget.json` 中明确的 `monthly_budget_usd`、`per_run_budget_usd`、`monthly_token_limit`、`per_run_token_limit`，核对月度和每次的 USD、Token 限制。在 `research_store/usage_ledger.json` 预留，按返回用量与配置费率结算。预检按请求字节数加 256 估计输入，输出上限 2,048 Token。未结算或待核对用量阻断后续调用。Alan 还须为该账户报告可用余额或配额窗口。上游额度未知、不可用或已耗尽时停止。
+- 断连返回 `host_unavailable`，超时返回 `timed_out`。可在 `data.manual_reading` 人工阅读已通过范围检查的片段。对照失败保留首读，重新执行会发起新的首读。流程成功不代表模型能力通过评测，`live_verified` 保持 `false`。
 
 #### `m3 companion eval --mock` 独立首读评测
 

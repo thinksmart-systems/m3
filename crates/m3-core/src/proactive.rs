@@ -1582,16 +1582,16 @@ fn load_watchlist_bucket_map(paths: &WorkspacePaths) -> Result<HashMap<String, B
     Ok(map)
 }
 
-fn combined_monthly_usage(lake: &LakeDb, now_ms: u64) -> Result<(u64, Decimal)> {
-    let research = lake.monthly_budget_usage(now_ms)?;
+pub(crate) fn combined_monthly_usage(lake: &LakeDb, now_ms: u64) -> Result<(u64, Decimal)> {
+    let base = lake.monthly_budget_usage(now_ms)?;
     let (proactive_tokens, proactive_usd) =
         lake.monthly_proactive_usage(utc_month_start_ms(now_ms))?;
-    let total_tokens = research
+    let total_tokens = base
         .total_input_tokens
-        .saturating_add(research.total_output_tokens)
+        .saturating_add(base.total_output_tokens)
         .saturating_add(proactive_tokens);
-    let total_usd = (research.total_cost_usd + proactive_usd).normalize();
-    Ok((total_tokens, total_usd))
+    let total_usd = base.total_cost_usd.saturating_add(proactive_usd);
+    Ok((total_tokens, total_usd.normalize()))
 }
 
 /// Returns the UTC start-of-day timestamp in milliseconds for `now_ms`.

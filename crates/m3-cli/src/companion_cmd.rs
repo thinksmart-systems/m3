@@ -1,4 +1,4 @@
-//! Offline companion import and review. No Alan connection is opened here.
+//! Only the explicit run --live command may open an Alan connection.
 use anyhow::{Context, Result, bail, ensure};
 use m3_core::{Ticker, WorkspacePaths, alan_companion::*};
 use serde_json::{Value, json};
@@ -15,13 +15,31 @@ pub(crate) fn standalone(args: &[String]) -> Option<Result<Value>> {
 
 pub(crate) fn cmd_companion(paths: &WorkspacePaths, args: &[String]) -> Result<Value> {
     let [command, symbol, flags @ ..] = args else {
-        bail!("usage: m3 companion eval --mock | show|clear-chat|verify <TICKER> [OPTIONS]");
+        bail!("usage: m3 companion eval --mock | show|clear-chat|verify|run <TICKER> [OPTIONS]");
     };
     let ticker = Ticker::parse(symbol)?;
     let data = match command.as_str() {
         "show" if flags.is_empty() => json!(load_companion(paths, ticker.as_str())?),
         "clear-chat" if flags.is_empty() => {
             json!(clear_companion_chat_history(paths, ticker.as_str())?)
+        }
+        "run" => {
+            let [live, flag, path] = flags else {
+                bail!("expected --live --scope-file <PATH>");
+            };
+            ensure!(
+                live == "--live" && flag == "--scope-file",
+                "expected --live --scope-file <PATH>"
+            );
+            let input = fs::read_to_string(path).context("read scope file")?;
+            ensure!(
+                input.trim_start().starts_with('{'),
+                "expected a named scope object"
+            );
+            let request: HostRequest =
+                serde_json::from_str(&input).context("invalid live companion scope")?;
+            ensure!(request.ticker == ticker, "scope ticker mismatch");
+            json!(run_host_companion(paths, &request)?)
         }
         "verify" => {
             let [first, a, second, b] = flags else {
@@ -49,6 +67,52 @@ mod tests {
     use super::*;
     use crate::run;
     use m3_core::{latent::sha256_hex, store};
+
+    #[test]
+    fn host_requires_opt_in_and_explicit_quota_before_startup() -> Result<()> {
+        let root = store::atomic_temp_path(&std::env::temp_dir().join("companion-run"));
+        fs::create_dir(&root)?;
+        let paths = WorkspacePaths::from_root(root.clone());
+        let scope = root.join("scope");
+        let mut input = json!({
+            "ticker":"ABC", "as_of_date":"2026-03-01", "model":"reader",
+            "connection_policy":{"selected_profile":"chosen"},
+            "approved_excerpts":[{"ticker":"ABC","excerpt_id":"x","period":"FY2025","source_ref":"Report",
+                "filing_date":"2026-02-01","text":"New stores","sha256":sha256_hex(b"New stores")}]
+        });
+        store::write_json_atomic(&scope, &input)?;
+        let args = [
+            "run",
+            "ABC",
+            "--live",
+            "--scope-file",
+            &scope.to_string_lossy(),
+        ]
+        .map(String::from);
+        let mut missing = args.to_vec();
+        missing.remove(2);
+        assert!(cmd_companion(&paths, &missing).is_err());
+        let call = || cmd_companion(&paths, &args);
+        let report = call()?;
+        assert_eq!(
+            report["data"]["independent"]["status"],
+            "blocked_quota_unknown"
+        );
+        assert_eq!(report["data"]["live_verified"], false);
+        assert_eq!(report["data"]["manual_reading"][0]["text"], "New stores");
+        input["connection_policy"]["quota_state"] = json!("exhausted");
+        store::write_json_atomic(&scope, &input)?;
+        assert_eq!(
+            call()?["data"]["independent"]["status"],
+            "blocked_quota_exhausted"
+        );
+        input["question"] = json!("Validate my stance");
+        store::write_json_atomic(&scope, &input)?;
+        assert!(call().is_err());
+        assert!(!paths.workbench_dir.exists());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn eval_is_standalone_replayable_and_reports_only_mock_gates() -> Result<()> {

@@ -132,6 +132,172 @@ fn duplicate_research_run_settlement_and_replay_never_double_count() {
     let _ = fs::remove_dir_all(&paths.repo_root);
 }
 
+fn sample_triage(now: u64) -> SignalTriageRecord {
+    SignalTriageRecord {
+        signal_id: "sig-idem-1".to_owned(),
+        ticker: "MCO".to_owned(),
+        verdict: TriageVerdict::Material,
+        inference: Default::default(),
+        headline: "Rating volume rose".to_owned(),
+        rationale: "Issuance grew.".to_owned(),
+        matched_metrics: vec![],
+        suggested_metrics: vec![],
+        quotes: vec![],
+        fallback_no_metrics_warning: false,
+        model_used: "gpt-5.4".to_owned(),
+        tokens_used: 400,
+        cost_usd: Decimal::new(2, 2),
+        created_at_ms: now,
+    }
+}
+
+#[test]
+fn unmetered_companion_holds_monthly_budget_for_research_and_proactive_calls() -> Result<()> {
+    use crate::{budget, proactive};
+
+    for (completed, usage, held_output) in [
+        (false, None, 500),
+        (true, None, 500),
+        (true, Some((100, 0)), 500),
+        (true, Some((0, 600)), 600),
+    ] {
+        let paths = temp_paths("unmetered_companion");
+        let cfg = budget::BudgetConfig {
+            monthly_token_limit: 2_500,
+            ..Default::default()
+        };
+        budget::save_budget_config(&paths, &cfg)?;
+        let reserve = |id| reserve_companion(&paths, id, "MCO", "reader", 2_000, 500);
+
+        // A failure before dispatch releases the entire reservation.
+        assert!(reserve("offline")?.is_some());
+        settle_companion(&paths, "offline", &cfg, false, false, None)?;
+        assert!(reserve("sent")?.is_some());
+        let cost = budget::estimate_cost_usd(&cfg, 2_000, held_output);
+        settle_companion(&paths, "sent", &cfg, true, completed, usage)?;
+
+        let paths = WorkspacePaths::from_root(paths.repo_root);
+        let pending = list_unknown_usage_entries(&paths)?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].request_id, "sent");
+        assert_eq!(
+            pending[0].usage_status,
+            UsageStatus::UnknownPendingReconciliation
+        );
+        let now = store::now_ms();
+        let research = durable_research::monthly_budget_usage(&paths, None, now)?;
+        assert_eq!(
+            (research.total_input_tokens, research.total_output_tokens),
+            (2_000, held_output)
+        );
+        assert_eq!(research.total_cost_usd, cost);
+
+        let db = LakeDb::open(&paths)?;
+        let (tokens, usd) = proactive::combined_monthly_usage(&db, now)?;
+        assert_eq!((tokens, usd), (2_000 + held_output, cost));
+        assert!(!budget::evaluate_budget_gate(&cfg, tokens, usd, 0, false).allowed);
+        assert!(!budget::evaluate_proactive_triage_gate(&cfg, tokens, usd, 0).allowed);
+        assert!(!budget::evaluate_briefing_summary_gate(&cfg, tokens, usd, 0).allowed);
+        drop(db);
+        fs::remove_dir_all(paths.repo_root)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn durable_research_and_proactive_count_companion_once_in_shared_monthly_gates() -> Result<()> {
+    use crate::{budget, lake_l2, proactive};
+
+    let paths = temp_paths("shared_companion_budget");
+    let db = LakeDb::open(&paths)?;
+    budget::save_budget_config(&paths, &Default::default())?;
+    let cfg = reserve_companion(&paths, "read", "MCO", "reader", 2_000, 500)?
+        .ok_or_else(|| anyhow::anyhow!("reservation blocked"))?;
+    let reserved = durable_research::monthly_budget_usage(&paths, None, store::now_ms())?;
+    assert_eq!(
+        (reserved.total_input_tokens, reserved.total_output_tokens),
+        (2_000, 500)
+    );
+    assert_eq!(
+        reserved.total_cost_usd,
+        budget::estimate_cost_usd(&cfg, 2_000, 500)
+    );
+    assert_eq!(reserved.total_runs, 0);
+
+    settle_companion(&paths, "read", &cfg, true, true, Some((1_000, 200)))?;
+    let cost = budget::estimate_cost_usd(&cfg, 1_000, 200);
+    let now = store::now_ms();
+    let mut run = sample_run("research", "MCO", ResearchRunStatus::Completed, now);
+    run.input_tokens = 10_000;
+    run.output_tokens = 2_500;
+    run.cost_usd = Decimal::new(15, 2);
+    run.finished_at_ms = Some(now);
+    db.insert_research_run(&run)?;
+    db.upsert_signal_triage(&sample_triage(now))?;
+    record_briefing_summary_usage(
+        &paths,
+        "summary",
+        "daily",
+        BriefingPeriod::Daily,
+        "2026-11-15",
+        now,
+        600,
+        Decimal::new(3, 2),
+        false,
+    )?;
+    assert_eq!(list_usage_entries(&paths)?.len(), 4);
+
+    // Research and CLI count one research run plus the settled companion call.
+    let base = durable_research::monthly_budget_usage(&paths, None, now)?;
+    assert_eq!(
+        (base.total_runs, base.completed_runs, base.weekly_auto_runs),
+        (1, 1, 1)
+    );
+    assert_eq!(
+        (base.total_input_tokens, base.total_output_tokens),
+        (11_000, 2_700)
+    );
+    assert_eq!(base.total_cost_usd, run.cost_usd + cost);
+    let research_limit = budget::BudgetConfig {
+        monthly_budget_usd: run.cost_usd + cost,
+        ..cfg
+    };
+    assert!(
+        !budget::evaluate_budget_gate(&research_limit, 13_700, base.total_cost_usd, 1, false)
+            .allowed
+    );
+
+    // Triage (400 tokens) and briefing (600) already have their own usage stores.
+    let (tokens, usd) = proactive::combined_monthly_usage(&db, now)?;
+    assert_eq!((tokens, usd), (14_700, Decimal::new(20, 2) + cost));
+    let limits = budget::BudgetConfig {
+        monthly_token_limit: 14_700,
+        ..cfg
+    };
+    assert!(!budget::evaluate_proactive_triage_gate(&limits, tokens, usd, 0).allowed);
+    assert!(!budget::evaluate_briefing_summary_gate(&limits, tokens, usd, 0).allowed);
+    let next_month = utc_month_bounds_ms(now).2;
+    assert_eq!(
+        proactive::combined_monthly_usage(&db, next_month)?,
+        (0, Decimal::ZERO)
+    );
+    drop(db);
+
+    let report = lake_l2::load_budget_status_report(&paths)?;
+    assert_eq!(report.usage, base);
+    assert_eq!(
+        report.remaining_monthly_tokens,
+        cfg.monthly_token_limit - 13_700
+    );
+    assert_eq!(
+        report.remaining_monthly_usd,
+        cfg.monthly_budget_usd - base.total_cost_usd
+    );
+
+    fs::remove_dir_all(paths.repo_root)?;
+    Ok(())
+}
+
 #[test]
 fn duplicate_briefing_and_triage_usage_by_request_id_counted_once() {
     let paths = temp_paths("dup_briefing");
@@ -172,22 +338,7 @@ fn duplicate_briefing_and_triage_usage_by_request_id_counted_once() {
     );
 
     // Duplicate signal triage upsert with same signal_id is counted once.
-    let triage = SignalTriageRecord {
-        signal_id: "sig-idem-1".to_owned(),
-        ticker: "MCO".to_owned(),
-        verdict: TriageVerdict::Material,
-        inference: Default::default(),
-        headline: "Rating volume rose".to_owned(),
-        rationale: "Issuance grew.".to_owned(),
-        matched_metrics: vec![],
-        suggested_metrics: vec![],
-        quotes: vec![],
-        fallback_no_metrics_warning: false,
-        model_used: "gpt-5.4".to_owned(),
-        tokens_used: 400,
-        cost_usd: Decimal::new(2, 2),
-        created_at_ms: now,
-    };
+    let triage = sample_triage(now);
     db.upsert_signal_triage(&triage).unwrap();
     db.upsert_signal_triage(&triage).unwrap();
 
