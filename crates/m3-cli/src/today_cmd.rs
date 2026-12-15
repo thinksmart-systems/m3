@@ -3,11 +3,13 @@
 use anyhow::{Context, Result, bail};
 use m3_core::{
     store::{self, WorkspacePaths},
-    today_review::{self, CompanyCoverageStatus, CompanySourceCoverage, CoverageSource},
+    today_review::{
+        self, CompanyCoverageStatus, CompanySourceCoverage, CoverageSource, WaitTriggerCondition,
+    },
 };
 use serde_json::json;
 
-const TODAY_USAGE: &str = "usage: m3 today [status | resolve <ITEM_KEY> --action maintain|revise|reject|wait [--ticker <TICKER>] [--note <TEXT>] | record-coverage <TICKER> --source sec_filing_events|daily_price --through <YYYY-MM-DD> [--status complete|failed] [--reason <TEXT>]]";
+const TODAY_USAGE: &str = "usage: m3 today [status | resolve <ITEM_KEY> --action maintain|revise|reject|wait [--ticker <TICKER>] [--note <TEXT>] [--wait-filing <FORM> | --wait-until <YYYY-MM-DD>] | record-coverage <TICKER> --source sec_filing_events|daily_price --through <YYYY-MM-DD> [--status complete|failed] [--reason <TEXT>]]";
 
 pub(crate) fn cmd_today(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value> {
     let sub = args.first().map(String::as_str).unwrap_or("status");
@@ -37,6 +39,8 @@ fn cmd_today_resolve(paths: &WorkspacePaths, args: &[String]) -> Result<serde_js
     let mut ticker: Option<String> = None;
     let mut action: Option<String> = None;
     let mut note = String::new();
+    let mut wait_filing: Option<String> = None;
+    let mut wait_until: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -57,6 +61,22 @@ fn cmd_today_resolve(paths: &WorkspacePaths, args: &[String]) -> Result<serde_js
                 i += 1;
                 note = args.get(i).context("--note requires text")?.clone();
             }
+            "--wait-filing" => {
+                i += 1;
+                wait_filing = Some(
+                    args.get(i)
+                        .context("--wait-filing requires a form type (e.g. 10-Q, 10-K, AnyFiling)")?
+                        .clone(),
+                );
+            }
+            "--wait-until" => {
+                i += 1;
+                wait_until = Some(
+                    args.get(i)
+                        .context("--wait-until requires YYYY-MM-DD")?
+                        .clone(),
+                );
+            }
             flag if flag.starts_with('-') => bail!("unknown today resolve flag: {flag}"),
             value if item_key.is_none() => item_key = Some(value.to_owned()),
             extra => bail!("unexpected extra argument for today resolve: {extra}"),
@@ -65,7 +85,7 @@ fn cmd_today_resolve(paths: &WorkspacePaths, args: &[String]) -> Result<serde_js
     }
 
     let item_key = item_key.context(
-        "usage: m3 today resolve <ITEM_KEY> --action maintain|revise|reject|wait [--ticker <TICKER>] [--note <TEXT>]",
+        "usage: m3 today resolve <ITEM_KEY> --action maintain|revise|reject|wait [--ticker <TICKER>] [--note <TEXT>] [--wait-filing <FORM> | --wait-until <YYYY-MM-DD>]",
     )?;
     let action = action.context("--action maintain|revise|reject|wait is required")?;
     let ticker = match ticker {
@@ -73,8 +93,50 @@ fn cmd_today_resolve(paths: &WorkspacePaths, args: &[String]) -> Result<serde_js
         None => today_review::parse_item_key(&item_key)?.ticker,
     };
     let resolution = today_review::parse_resolution_action(&action, &note)?;
-    let record =
-        today_review::resolve_today_review_item(paths, &item_key, &ticker, resolution, &note)?;
+    if wait_filing.is_some() && wait_until.is_some() {
+        bail!("--wait-filing and --wait-until are mutually exclusive");
+    }
+    let record = match (wait_filing, wait_until) {
+        (Some(form_type), None) => {
+            if !matches!(
+                resolution,
+                today_review::ReviewResolution::WaitNextFiling { .. }
+            ) {
+                bail!("--wait-filing is only valid with --action wait");
+            }
+            today_review::resolve_today_review_wait(
+                paths,
+                &item_key,
+                &ticker,
+                WaitTriggerCondition::NextFiling {
+                    form_type,
+                    min_filing_date: None,
+                    note: note.clone(),
+                },
+            )?
+        }
+        (None, Some(target_date)) => {
+            if !matches!(
+                resolution,
+                today_review::ReviewResolution::WaitNextFiling { .. }
+            ) {
+                bail!("--wait-until is only valid with --action wait");
+            }
+            today_review::resolve_today_review_wait(
+                paths,
+                &item_key,
+                &ticker,
+                WaitTriggerCondition::UntilDate {
+                    target_date,
+                    note: note.clone(),
+                },
+            )?
+        }
+        (None, None) => {
+            today_review::resolve_today_review_item(paths, &item_key, &ticker, resolution, &note)?
+        }
+        (Some(_), Some(_)) => unreachable!(),
+    };
 
     Ok(json!({
         "schema_version": 1,
@@ -230,7 +292,7 @@ mod tests {
             .context("expected item_key string")?
             .to_owned();
 
-        // Resolve via CLI with `--action wait --note ...`.
+        // Resolve via CLI with `--action wait --wait-filing 10-Q --note ...`.
         let resolved = run(
             &paths,
             &[
@@ -239,15 +301,30 @@ mod tests {
                 item_key.clone(),
                 "--action".into(),
                 "wait".into(),
+                "--wait-filing".into(),
+                "10-Q".into(),
                 "--note".into(),
                 "Wait for Q2 10-Q footnote".into(),
             ],
         )?;
         assert_eq!(resolved["ok"], true);
         assert_eq!(resolved["data"]["resolution"]["item_key"], item_key);
+        assert_eq!(
+            resolved["data"]["resolution"]["wait_condition"]["kind"],
+            "next_filing"
+        );
+        assert_eq!(
+            resolved["data"]["resolution"]["wait_condition"]["form_type"],
+            "10-Q"
+        );
 
-        // Reloading `m3 today` shows the resolved item under `resolved_items`, not `pending_items`.
+        // Reloading `m3 today` shows the resolved item under `resolved_items` and active wait in `waiting_items`.
         let after = run(&paths, &["today".into()])?;
+        let waiting_after = after["data"]["waiting_items"]
+            .as_array()
+            .context("expected waiting_items array")?;
+        assert_eq!(waiting_after.len(), 1);
+        assert_eq!(waiting_after[0]["item_key"], item_key);
         let pending_after = after["data"]["pending_items"]
             .as_array()
             .context("expected pending_items array")?;

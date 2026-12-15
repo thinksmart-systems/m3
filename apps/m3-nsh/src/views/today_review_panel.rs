@@ -7,15 +7,25 @@
 //! - Direct owner resolution actions (`Maintain`, `Revise`, `Reject`, `WaitNextFiling`) persisted
 //!   off-thread to protected `workbench/today_reviews.json`.
 
-use crate::components::{action_button, badge_pill, obsidian_card};
+use crate::components::{action_button, badge_pill, obsidian_card, styled_input};
 use crate::stores::{AppStore, CompanyViewTab};
 use crate::theme::*;
 use m3_core::i18n::UiLang;
 use m3_core::today_review::{
-    ConditionCheckOutcome, ReviewCategory, ReviewResolution, TodayQuietState, TodayReviewItem,
-    TodayReviewQueue,
+    ActiveWaitSummary, ConditionCheckOutcome, ReviewCategory, ReviewResolution, TodayQuietState,
+    TodayReviewItem, TodayReviewQueue, WaitTriggerCondition,
 };
 use nsh_core::prelude::*;
+
+/// Data/coverage gaps are NOT investment rejections; they expose Recheck instead of Reject.
+pub fn allows_investment_reject(category: ReviewCategory) -> bool {
+    category != ReviewCategory::DataGapOrStale
+}
+
+/// Returns true when the review card should show the "补查 / Recheck" action.
+pub fn shows_recheck_action(category: ReviewCategory) -> bool {
+    category == ReviewCategory::DataGapOrStale
+}
 
 /// Mounts the P4 Today review panel at the shared top of the Today view above the Briefing /
 /// Events sub-view switch so every user sees pending review decisions first regardless of sub-tab.
@@ -212,6 +222,11 @@ fn render_queue_body(mut card: View, store: AppStore, queue: &TodayReviewQueue, 
     // Priority-ordered pending review cards
     for item in &queue.pending_items {
         card = card.child(render_review_item_card(store, item, l));
+    }
+
+    // Active persisted Wait conditions (visible across restarts until trigger arrives)
+    if !queue.waiting_items.is_empty() {
+        card = card.child(render_waiting_items_section(&queue.waiting_items, l));
     }
 
     // Compact audit footer for resolved items
@@ -467,7 +482,9 @@ fn render_review_item_card(store: AppStore, item: &TodayReviewItem, l: UiLang) -
         );
     }
 
-    // Owner resolution buttons (Compare Evidence + Maintain / Revise / Reject / WaitNextFiling)
+    // Owner resolution buttons (Compare Evidence + Maintain / Revise / Reject-or-Recheck / Wait)
+    let is_wait_open =
+        store.m2.today_wait_picker_key.get().as_deref() == Some(item.item_key.as_str());
     let item_for_compare = item.clone();
     let item_for_revise = item.clone();
     let key_m = item.item_key.clone();
@@ -475,65 +492,81 @@ fn render_review_item_card(store: AppStore, item: &TodayReviewItem, l: UiLang) -
     let key_x = item.item_key.clone();
     let tick_x = item.ticker.clone();
     let key_w = item.item_key.clone();
-    let tick_w = item.ticker.clone();
-    let wait_reason = l
-        .t(
-            "等待下一份财报或补充披露后再复查",
-            "Wait for next filing or supplemental disclosure",
-        )
-        .to_owned();
 
-    row = row.child(
-        view()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .pt(px(4.0))
-            .child(action_button(
+    let mut actions = view()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .pt(px(4.0))
+        .child(action_button(
+            if is_compare_open {
+                l.t("收起核对", "Hide Compare")
+            } else {
+                l.t("核对依据", "Compare Evidence")
+            },
+            is_compare_open,
+            move || {
                 if is_compare_open {
-                    l.t("收起核对", "Hide Compare")
+                    store.m2.close_today_comparison();
                 } else {
-                    l.t("核对依据", "Compare Evidence")
-                },
-                is_compare_open,
-                move || {
-                    if is_compare_open {
-                        store.m2.close_today_comparison();
-                    } else {
-                        let paths = store.paths.get_untracked();
-                        store
-                            .m2
-                            .open_today_comparison(paths, item_for_compare.clone());
-                    }
-                },
-            ))
-            .child(action_button(l.t("维持", "Maintain"), false, move || {
-                dispatch_resolution(store, &key_m, &tick_m, ReviewResolution::Maintain, "");
-            }))
-            .child(action_button(l.t("修订", "Revise"), false, move || {
-                store.m2.start_today_revision(&item_for_revise);
-                store.open_company(&item_for_revise.ticker, CompanyViewTab::FinancialsMemo);
-            }))
-            .child(action_button(l.t("否决", "Reject"), false, move || {
-                dispatch_resolution(store, &key_x, &tick_x, ReviewResolution::Reject, "");
-            }))
-            .child(action_button(
-                l.t("等下次披露", "Wait Next Filing"),
-                false,
-                move || {
-                    dispatch_resolution(
-                        store,
-                        &key_w,
-                        &tick_w,
-                        ReviewResolution::WaitNextFiling {
-                            reason: wait_reason.clone(),
-                        },
-                        &wait_reason,
-                    );
-                },
-            )),
-    );
+                    let paths = store.paths.get_untracked();
+                    store
+                        .m2
+                        .open_today_comparison(paths, item_for_compare.clone());
+                }
+            },
+        ));
+
+    actions = actions
+        .child(action_button(l.t("维持", "Maintain"), false, move || {
+            dispatch_resolution(store, &key_m, &tick_m, ReviewResolution::Maintain, "");
+        }))
+        .child(action_button(l.t("修订", "Revise"), false, move || {
+            store.m2.start_today_revision(&item_for_revise);
+            store.open_company(&item_for_revise.ticker, CompanyViewTab::FinancialsMemo);
+        }));
+
+    if shows_recheck_action(item.category) {
+        actions = actions.child(action_button(l.t("补查", "Recheck"), false, move || {
+            store.start_sync();
+            let paths = store.paths.get_untracked();
+            store.m2.refresh_today_review_guarded(
+                paths,
+                store.universe_syncing.get_untracked(),
+                store.inbox_catching_up.get_untracked(),
+            );
+        }));
+    } else if allows_investment_reject(item.category) {
+        actions = actions.child(action_button(l.t("否决", "Reject"), false, move || {
+            dispatch_resolution(store, &key_x, &tick_x, ReviewResolution::Reject, "");
+        }));
+    }
+
+    actions = actions.child(action_button(
+        if is_wait_open {
+            l.t("收起等待", "Close Wait")
+        } else {
+            l.t("等待条件…", "Wait…")
+        },
+        is_wait_open,
+        move || {
+            if is_wait_open {
+                store.m2.close_today_wait_picker();
+            } else {
+                let default_date = m3_core::today_review::coverage_date_for_ms(
+                    m3_core::store::now_ms().saturating_add(30 * 86_400_000),
+                );
+                store.m2.open_today_wait_picker(key_w.clone(), default_date);
+            }
+        },
+    ));
+
+    row = row.child(actions);
+
+    if is_wait_open {
+        row = row.child(render_wait_condition_picker(store, item, l));
+    }
 
     if is_compare_open {
         row =
@@ -541,6 +574,217 @@ fn render_review_item_card(store: AppStore, item: &TodayReviewItem, l: UiLang) -
     }
 
     row
+}
+
+fn render_waiting_items_section(waiting: &[ActiveWaitSummary], l: UiLang) -> View {
+    let mut box_v = view()
+        .p(px(10.0))
+        .rounded(px(8.0))
+        .bg(rgb(BG_WELL))
+        .border_1()
+        .border_color(rgb(BORDER_SUBTLE))
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            text(format!(
+                "{} ({})",
+                l.t(
+                    "当前等待条件（重启保留）",
+                    "Active Wait Conditions (Persisted)"
+                ),
+                waiting.len()
+            ))
+            .font_family(FONT_UI)
+            .text_size(px(TEXT_XS))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(INK_SECONDARY)),
+        );
+    for w in waiting {
+        let status_tag = if w.reopened {
+            l.t("已触发重开", "Reopened")
+        } else {
+            l.t("等待中", "Waiting")
+        };
+        box_v = box_v.child(
+            text(format!(
+                "• {} [{}] {} — {}",
+                w.ticker,
+                status_tag,
+                w.condition.trigger_label(),
+                w.condition.note()
+            ))
+            .font_family(FONT_UI)
+            .text_size(px(TEXT_XS))
+            .text_color(rgb(INK_PRIMARY)),
+        );
+    }
+    box_v
+}
+
+fn render_wait_condition_picker(store: AppStore, item: &TodayReviewItem, l: UiLang) -> View {
+    let key_10q = item.item_key.clone();
+    let tick_10q = item.ticker.clone();
+    let key_10k = item.item_key.clone();
+    let tick_10k = item.ticker.clone();
+    let key_any = item.item_key.clone();
+    let tick_any = item.ticker.clone();
+    let key_dt = item.item_key.clone();
+    let tick_dt = item.ticker.clone();
+
+    let submit_filing = move |key: String, ticker: String, form: &str, default_note: &str| {
+        let raw_note = store.m2.today_wait_note.get_untracked();
+        let note = if raw_note.trim().is_empty() {
+            default_note.to_owned()
+        } else {
+            raw_note.trim().to_owned()
+        };
+        store.m2.resolve_today_item_wait(
+            store.paths.get_untracked(),
+            key,
+            ticker,
+            WaitTriggerCondition::NextFiling {
+                form_type: form.to_owned(),
+                min_filing_date: None,
+                note,
+            },
+            store.universe_syncing,
+            store.inbox_catching_up,
+        );
+    };
+    let sf_10q = submit_filing;
+    let sf_10k = submit_filing;
+    let sf_any = submit_filing;
+    let is_workspace_wide = item.ticker.trim().eq_ignore_ascii_case("WORKSPACE");
+
+    let mut trigger_row = view().flex().flex_row().items_center().gap(px(6.0));
+    if !is_workspace_wide {
+        trigger_row = trigger_row
+            .child(action_button(
+                l.t("等下份 10-Q", "Next 10-Q"),
+                false,
+                move || {
+                    sf_10q(
+                        key_10q.clone(),
+                        tick_10q.clone(),
+                        "10-Q",
+                        "Wait for next 10-Q disclosure",
+                    );
+                },
+            ))
+            .child(action_button(
+                l.t("等下份 10-K", "Next 10-K"),
+                false,
+                move || {
+                    sf_10k(
+                        key_10k.clone(),
+                        tick_10k.clone(),
+                        "10-K",
+                        "Wait for next 10-K annual report",
+                    );
+                },
+            ))
+            .child(action_button(
+                l.t("等任意新财报", "Any Filing"),
+                false,
+                move || {
+                    sf_any(
+                        key_any.clone(),
+                        tick_any.clone(),
+                        "AnyFiling",
+                        "Wait for next SEC filing",
+                    );
+                },
+            ));
+    }
+    trigger_row = trigger_row.child(action_button(
+        format!(
+            "{} ({})",
+            l.t("等到日期", "Until Date"),
+            store.m2.today_wait_target_date.get()
+        ),
+        false,
+        move || {
+            let target_date = store.m2.today_wait_target_date.get_untracked();
+            let raw_note = store.m2.today_wait_note.get_untracked();
+            let note = if raw_note.trim().is_empty() {
+                format!("Wait until {target_date}")
+            } else {
+                raw_note.trim().to_owned()
+            };
+            store.m2.resolve_today_item_wait(
+                store.paths.get_untracked(),
+                key_dt.clone(),
+                tick_dt.clone(),
+                WaitTriggerCondition::UntilDate { target_date, note },
+                store.universe_syncing,
+                store.inbox_catching_up,
+            );
+        },
+    ));
+
+    view()
+        .mt(px(4.0))
+        .p(px(10.0))
+        .rounded(px(6.0))
+        .bg(rgb(BG_WELL))
+        .border_1()
+        .border_color(rgb(BORDER_SUBTLE))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            text(if is_workspace_wide {
+                l.t(
+                    "全局覆盖缺口仅支持按明确日期重新提醒（届时仅重开一次）：",
+                    "Workspace-wide coverage gaps only support a YYYY-MM-DD date trigger (reopens once):",
+                )
+            } else {
+                l.t(
+                    "选择明确的下次触发条件（指定财报类型或日期，届时仅重开一次）：",
+                    "Choose an explicit next trigger (specific filing form or YYYY-MM-DD date; reopens once):",
+                )
+            })
+            .font_family(FONT_UI)
+            .text_size(px(TEXT_XS))
+            .text_color(rgb(INK_SECONDARY)),
+        )
+        .child(
+            view()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    styled_input(
+                        move || store.m2.today_wait_target_date.get(),
+                        move || "YYYY-MM-DD".to_owned(),
+                        false,
+                    )
+                    .w(px(130.0))
+                    .on_change(move |val: &str| {
+                        store.m2.today_wait_target_date.set(val.to_owned());
+                    }),
+                )
+                .child(
+                    styled_input(
+                        move || store.m2.today_wait_note.get(),
+                        move || {
+                            store
+                                .lang
+                                .get()
+                                .t("等待原因说明（可选，留空自动填充）…", "Wait note (optional)…")
+                                .to_owned()
+                        },
+                        false,
+                    )
+                    .flex_1()
+                    .on_change(move |val: &str| {
+                        store.m2.today_wait_note.set(val.to_owned());
+                    }),
+                ),
+        )
+        .child(trigger_row)
 }
 
 pub(crate) fn complete_revision_on_confirm(

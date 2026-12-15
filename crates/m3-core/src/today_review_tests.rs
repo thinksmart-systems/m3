@@ -287,7 +287,8 @@ fn enforces_immutable_resolutions_missing_quote_gap_and_per_ticker_sync_coverage
             .any(|i| i.category == ReviewCategory::DataGapOrStale && i.ticker == "QINGHE")
     );
 
-    // 2. Resolutions are immutable: identical retry is idempotent, conflicting overwrite fails.
+    // 2. Pure data/price gaps cannot be resolved with investment Reject, and resolutions are
+    //    immutable: identical retry is idempotent, conflicting overwrite fails.
     let key = no_quote
         .pending_items
         .iter()
@@ -295,39 +296,22 @@ fn enforces_immutable_resolutions_missing_quote_gap_and_per_ticker_sync_coverage
         .context("expected QINGHE price gap item")?
         .item_key
         .clone();
-    let first = resolve_today_review_item_in_queue(
-        &paths,
-        &no_quote,
-        &key,
-        "QINGHE",
-        ReviewResolution::Reject,
-        "Moat broken",
-    )?;
-    let retry = resolve_today_review_item_in_queue(
-        &paths,
-        &no_quote,
-        &key,
-        "QINGHE",
-        ReviewResolution::Reject,
-        "Moat broken",
-    )?;
+    let resolve = |res, note| {
+        resolve_today_review_item_in_queue(&paths, &no_quote, &key, "QINGHE", res, note)
+    };
+    assert!(resolve(ReviewResolution::Reject, "gap").is_err());
+    let first = resolve(ReviewResolution::Maintain, "Acknowledged")?;
+    let retry = resolve(ReviewResolution::Maintain, "Acknowledged")?;
     assert_eq!(first.resolved_at_ms, retry.resolved_at_ms);
-    assert!(
-        resolve_today_review_item_in_queue(
-            &paths,
-            &no_quote,
-            &key,
-            "QINGHE",
-            ReviewResolution::Maintain,
-            "Changed",
-        )
-        .is_err()
-    );
+    let wait_res = ReviewResolution::WaitNextFiling {
+        reason: "Changed".to_owned(),
+    };
+    assert!(resolve(wait_res, "Changed").is_err());
     let ledger = load_today_review_ledger(&paths)?;
     assert_eq!(ledger.resolution_history.len(), 1);
     assert_eq!(
         ledger.resolution_history[0].resolution,
-        ReviewResolution::Reject
+        ReviewResolution::Maintain
     );
 
     // 3. Per-ticker failed sync + missing L1 filing index never claims AllQuietVerified.
@@ -603,6 +587,7 @@ fn audit_rejects_wrong_ticker_or_fabricated_key_and_pauses_plan_on_reject() -> R
         observed_price: Some(Decimal::from(39)),
         revised_understanding_version: None,
         revised_valuation_plan_version: None,
+        wait_condition: None,
     };
     partial
         .resolutions
@@ -1033,6 +1018,7 @@ fn audit_04_revocation_advances_jv_and_legacy_ep1_resolution_migrates() -> Resul
         observed_price: None,
         revised_understanding_version: None,
         revised_valuation_plan_version: None,
+        wait_condition: None,
     };
     legacy_ledger
         .resolutions

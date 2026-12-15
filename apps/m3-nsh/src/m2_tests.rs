@@ -942,3 +942,120 @@ fn a5_revise_flow_opens_editor_keeps_pending_on_draft_or_cancel_and_resolves_onl
 
     let _ = fs::remove_dir_all(&paths.repo_root);
 }
+
+#[test]
+fn a6_wait_condition_persists_across_reload_and_data_gap_uses_recheck_not_reject() {
+    use crate::views::today_review_panel::{allows_investment_reject, shows_recheck_action};
+    use m3_core::today_review::WaitTriggerCondition;
+
+    // 1. DataGapOrStale exposes Recheck instead of investment Reject.
+    assert!(!allows_investment_reject(ReviewCategory::DataGapOrStale));
+    assert!(shows_recheck_action(ReviewCategory::DataGapOrStale));
+    assert!(allows_investment_reject(ReviewCategory::OperatingChange));
+    assert!(!shows_recheck_action(ReviewCategory::OperatingChange));
+
+    // 2. Desktop Wait Condition selection persists durably across Today reload.
+    let paths = temp_empty_workspace("a6_wait_desktop");
+    let _ = understanding::save_understanding_draft(
+        &paths,
+        &understanding::DraftUnderstandingRequest {
+            ticker: "QHMS".to_owned(),
+            expected_version: 0,
+            origin: JudgmentOrigin::HumanDirect,
+            understanding: UnderstandingLevel::NotYet,
+            willing_to_own: OwnershipWillingness::Undecided,
+            notes: SixQuestionNotes {
+                next_question: Some("Wait for FY2098 annual renewal disclosure".to_owned()),
+                ..SixQuestionNotes::default()
+            },
+            change_summary: "seed wait test".to_owned(),
+        },
+    )
+    .unwrap();
+
+    let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
+    let m2_slot: Rc<RefCell<Option<M2Store>>> = Rc::new(RefCell::new(None));
+    let m2_init = m2_slot.clone();
+    let p1 = paths.clone();
+    run_in_core(&mut core, 1, move || {
+        let (_owner, m2) = create_root(M2Store::new);
+        m2.refresh_today_review(p1);
+        *m2_init.borrow_mut() = Some(m2);
+    });
+
+    let m2_poll = m2_slot.clone();
+    pump_until(&mut core, move |c| {
+        let ready = Rc::new(RefCell::new(false));
+        let r = ready.clone();
+        let m2 = m2_poll.borrow().unwrap();
+        run_in_core(c, 2, move || {
+            *r.borrow_mut() = !m2.today_review_loading.get_untracked()
+                && m2
+                    .today_review
+                    .get_untracked()
+                    .is_some_and(|q| q.pending_items.iter().any(|i| i.ticker == "QHMS"));
+        });
+        *ready.borrow()
+    });
+
+    let key_slot: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+    let m2_wait = m2_slot.clone();
+    let key_save = key_slot.clone();
+    let p2 = paths.clone();
+    run_in_core(&mut core, 3, move || {
+        let m2 = m2_wait.borrow().unwrap();
+        let item = m2
+            .today_review
+            .get_untracked()
+            .unwrap()
+            .pending_items
+            .into_iter()
+            .find(|i| i.ticker == "QHMS")
+            .unwrap();
+        *key_save.borrow_mut() = item.item_key.clone();
+        m2.open_today_wait_picker(item.item_key.clone(), "2099-03-31".to_owned());
+        assert_eq!(
+            m2.today_wait_picker_key.get_untracked().as_deref(),
+            Some(item.item_key.as_str())
+        );
+        let idle = nsh_core::prelude::signal(false);
+        m2.resolve_today_item_wait(
+            p2,
+            item.item_key,
+            "QHMS".to_owned(),
+            WaitTriggerCondition::UntilDate {
+                target_date: "2099-03-31".to_owned(),
+                note: "Wait for FY2098 annual report".to_owned(),
+            },
+            idle,
+            idle,
+        );
+    });
+
+    let m2_poll2 = m2_slot.clone();
+    let key_check = key_slot.clone();
+    pump_until(&mut core, move |c| {
+        let ready = Rc::new(RefCell::new(false));
+        let r = ready.clone();
+        let m2 = m2_poll2.borrow().unwrap();
+        let k = key_check.borrow().clone();
+        run_in_core(c, 4, move || {
+            *r.borrow_mut() = !m2.today_review_loading.get_untracked()
+                && m2.today_wait_picker_key.get_untracked().is_none()
+                && m2.today_review.get_untracked().is_some_and(|q| {
+                    q.waiting_items
+                        .iter()
+                        .any(|w| w.item_key == k && !w.reopened)
+                });
+        });
+        *ready.borrow()
+    });
+
+    // Reloading fresh from disk preserves the active wait condition without re-alerting.
+    let reloaded = today_review::build_today_review_from_workspace(&paths, 0).unwrap();
+    assert_eq!(reloaded.waiting_items.len(), 1);
+    assert_eq!(reloaded.waiting_items[0].ticker, "QHMS");
+    assert!(!reloaded.waiting_items[0].reopened);
+
+    let _ = fs::remove_dir_all(&paths.repo_root);
+}

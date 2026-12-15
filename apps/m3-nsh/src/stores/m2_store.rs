@@ -9,7 +9,7 @@ use m3_core::discovery::{self, DiscoveryFeed, DiscoveryOptions};
 use m3_core::store::WorkspacePaths;
 use m3_core::today_review::{
     self, ReviewCategory, ReviewResolution, TodayEvidenceComparison, TodayReviewItem,
-    TodayReviewQueue,
+    TodayReviewQueue, WaitTriggerCondition,
 };
 
 /// Active "Revise" editor context started from a P4 Today review card (A5).
@@ -72,6 +72,11 @@ pub struct M2Store {
 
     // ── P4 A5: Real Revise Flow (Pending Editor Context) ─────────────────────
     pub pending_today_revision: Signal<Option<PendingTodayRevision>>,
+
+    // ── P4 A6: Explicit Wait Condition Picker ────────────────────────────────
+    pub today_wait_picker_key: Signal<Option<String>>,
+    pub today_wait_target_date: Signal<String>,
+    pub today_wait_note: Signal<String>,
 }
 
 impl Default for M2Store {
@@ -118,6 +123,10 @@ impl M2Store {
             today_compare_gen: signal(0),
 
             pending_today_revision: signal(None),
+
+            today_wait_picker_key: signal(None),
+            today_wait_target_date: signal(String::new()),
+            today_wait_note: signal(String::new()),
         }
     }
 
@@ -157,6 +166,9 @@ impl M2Store {
         self.today_compare_loading.set(false);
         self.today_compare_error.set(None);
         self.pending_today_revision.set(None);
+        self.today_wait_picker_key.set(None);
+        self.today_wait_target_date.set(String::new());
+        self.today_wait_note.set(String::new());
 
         self.clear_company_m2_state();
         self.hydrate_startup(paths, initial_ticker);
@@ -778,5 +790,66 @@ impl M2Store {
             inbox_catching_up,
         );
         true
+    }
+
+    /// Opens the inline A6 Wait Condition picker for `item_key`.
+    pub fn open_today_wait_picker(self, item_key: String, default_date: String) {
+        self.today_wait_picker_key.set(Some(item_key));
+        if self
+            .today_wait_target_date
+            .get_untracked()
+            .trim()
+            .is_empty()
+        {
+            self.today_wait_target_date.set(default_date);
+        }
+        self.today_wait_note.set(String::new());
+    }
+
+    /// Closes the inline A6 Wait Condition picker without resolving the review item.
+    pub fn close_today_wait_picker(self) {
+        self.today_wait_picker_key.set(None);
+        self.today_wait_note.set(String::new());
+    }
+
+    /// Persists an explicit A6 [`WaitTriggerCondition`] (`NextFiling` or `UntilDate`) off-thread
+    /// and refreshes the Today queue on success.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_today_item_wait(
+        self,
+        paths: WorkspacePaths,
+        item_key: String,
+        ticker: String,
+        condition: WaitTriggerCondition,
+        universe_syncing: Signal<bool>,
+        inbox_catching_up: Signal<bool>,
+    ) {
+        let expected_epoch = self.workspace_epoch.get_untracked();
+        let refresh_paths = paths.clone();
+        run_blocking_result(
+            move || {
+                today_review::resolve_today_review_wait(&paths, &item_key, &ticker, condition)
+                    .map_err(|err| format!("{err:#}"))
+            },
+            move |res| {
+                if self.workspace_epoch.get_untracked() != expected_epoch {
+                    return;
+                }
+                match res {
+                    Ok(_) => {
+                        self.today_review_error.set(None);
+                        self.close_today_wait_picker();
+                        self.refresh_today_review_guarded(
+                            refresh_paths,
+                            universe_syncing.get_untracked(),
+                            inbox_catching_up.get_untracked(),
+                        );
+                    }
+                    Err(err) => {
+                        self.today_review_error.set(Some(err));
+                    }
+                }
+            },
+        );
     }
 }

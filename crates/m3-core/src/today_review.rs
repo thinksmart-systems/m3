@@ -55,9 +55,16 @@ pub(crate) use episodes::is_operating_challenge_resolved;
 
 #[path = "today_review_revise.rs"]
 mod revise;
+
+#[path = "today_review_wait.rs"]
+mod wait;
 use episodes::{
     PriceEpisodeObservation, apply_price_episode_observations, build_plan_trigger_item,
     confirmed_judgment_version, serde_decimal_str, serde_opt_decimal_str,
+};
+pub use wait::{
+    ActiveWaitSummary, WaitTriggerCondition, normalize_wait_form_type, resolve_today_review_item,
+    resolve_today_review_wait, resolve_today_review_wait_in_queue,
 };
 
 /// Current schema version for persisted `workbench/today_reviews.json`.
@@ -143,6 +150,9 @@ pub struct ReviewResolutionRecord {
     /// Linked newer valuation plan version when `resolution == ReviewResolution::Revise`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revised_valuation_plan_version: Option<u64>,
+    /// Explicit wait trigger condition (`NextFiling` or `UntilDate`) when waiting on a review item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_condition: Option<WaitTriggerCondition>,
 }
 
 /// Durable write-ahead intent ensuring an interrupted `Reject` plan-pause can be safely replayed.
@@ -292,6 +302,9 @@ pub struct TodayReviewQueue {
     pub checked_sources: Vec<SourceCoverageStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub company_coverage: Option<CompanyCoverageSummary>,
+    /// Durable active wait conditions persisted across restarts (`workbench/today_reviews.json`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_items: Vec<ActiveWaitSummary>,
 }
 
 impl TodayReviewQueue {
@@ -384,67 +397,6 @@ pub fn load_today_review_ledger(paths: &WorkspacePaths) -> Result<TodayReviewLed
 mod keys;
 pub use keys::{ParsedItemKey, build_item_key, parse_item_key, parse_resolution_action};
 
-fn validate_resolve_args(
-    item_key: &str,
-    ticker: &str,
-    resolution: &ReviewResolution,
-) -> Result<(String, ParsedItemKey, Ticker)> {
-    let trimmed_key = item_key.trim();
-    let parsed_key = parse_item_key(trimmed_key)?;
-    let parsed_ticker = Ticker::parse(ticker).map_err(|e| anyhow::anyhow!("{e}"))?;
-    ensure!(
-        parsed_key
-            .ticker
-            .eq_ignore_ascii_case(parsed_ticker.as_str()),
-        "ticker mismatch: review item `{trimmed_key}` belongs to {}, not {}",
-        parsed_key.ticker,
-        parsed_ticker.as_str()
-    );
-    if let ReviewResolution::WaitNextFiling { reason } = resolution {
-        ensure!(
-            !reason.trim().is_empty(),
-            "wait_next_filing resolution requires a non-empty reason"
-        );
-    }
-    Ok((trimmed_key.to_owned(), parsed_key, parsed_ticker))
-}
-
-/// Persists an owner's resolution for `item_key` atomically under `workbench/today_reviews.json`
-/// after verifying canonical `item_key` ownership, existence in the current workspace review queue
-/// (or existing resolution ledger for idempotent retry), and pausing the linked waiting plan when
-/// rejecting an `OperatingChange` or `PlanDueOrPriceReached` item.
-pub fn resolve_today_review_item(
-    paths: &WorkspacePaths,
-    item_key: &str,
-    ticker: &str,
-    resolution: ReviewResolution,
-    note: &str,
-) -> Result<ReviewResolutionRecord> {
-    let (trimmed_key, _, _) = validate_resolve_args(item_key, ticker, &resolution)?;
-    let existing_ledger = load_today_review_ledger(paths)?;
-    if existing_ledger.resolutions.contains_key(&trimmed_key) {
-        let empty = TodayReviewQueue {
-            generated_at_ms: 0,
-            plan_statuses: BTreeMap::new(),
-            quiet_state: TodayQuietState::HasPendingItems { pending_count: 0 },
-            pending_items: Vec::new(),
-            resolved_items: Vec::new(),
-            checked_sources: Vec::new(),
-            company_coverage: None,
-        };
-        return resolve_today_review_item_in_queue(
-            paths,
-            &empty,
-            &trimmed_key,
-            ticker,
-            resolution,
-            note,
-        );
-    }
-    let queue = build_today_review_from_workspace_inner(paths, 0, false)?;
-    resolve_today_review_item_in_queue(paths, &queue, &trimmed_key, ticker, resolution, note)
-}
-
 /// Persists an owner's resolution for `item_key` validated against an explicit [`TodayReviewQueue`].
 pub fn resolve_today_review_item_in_queue(
     paths: &WorkspacePaths,
@@ -454,8 +406,22 @@ pub fn resolve_today_review_item_in_queue(
     resolution: ReviewResolution,
     note: &str,
 ) -> Result<ReviewResolutionRecord> {
+    resolve_today_review_item_in_queue_with_wait(
+        paths, queue, item_key, ticker, resolution, note, None,
+    )
+}
+
+pub(super) fn resolve_today_review_item_in_queue_with_wait(
+    paths: &WorkspacePaths,
+    queue: &TodayReviewQueue,
+    item_key: &str,
+    ticker: &str,
+    resolution: ReviewResolution,
+    note: &str,
+    wait_condition: Option<WaitTriggerCondition>,
+) -> Result<ReviewResolutionRecord> {
     let (trimmed_key, parsed_key, parsed_ticker) =
-        validate_resolve_args(item_key, ticker, &resolution)?;
+        wait::validate_resolve_args(item_key, ticker, &resolution, wait_condition.as_ref())?;
     let trimmed_key = trimmed_key.as_str();
 
     with_today_reviews_lock(paths, || {
@@ -463,7 +429,10 @@ pub fn resolve_today_review_item_in_queue(
         let trimmed_note = note.trim();
         let path = today_reviews_path(paths);
         if let Some(existing) = ledger.resolutions.get(trimmed_key).cloned() {
-            if existing.resolution == resolution && existing.note == trimmed_note {
+            if existing.resolution == resolution
+                && existing.note == trimmed_note
+                && existing.wait_condition == wait_condition
+            {
                 if let Some(intent) = ledger.pending_plan_pauses.get(trimmed_key).cloned() {
                     complete_pending_plan_pause(paths, &intent)?;
                     ledger.pending_plan_pauses.remove(trimmed_key);
@@ -565,6 +534,7 @@ pub fn resolve_today_review_item_in_queue(
             observed_price,
             revised_understanding_version: revision_linkage.revised_understanding_version,
             revised_valuation_plan_version: revision_linkage.revised_valuation_plan_version,
+            wait_condition,
         };
         ledger
             .resolutions
@@ -1021,6 +991,17 @@ pub fn build_today_review_queue(
         }
     }
 
+    // Evaluate active Wait triggers BEFORE valuation plans so reopened operating waits restore
+    // the plan-review pause gate and block price triggers just like fresh operating changes.
+    let waiting_items = wait::evaluate_active_waits(
+        &ledger,
+        &input.corpus_filings,
+        &valuation_by_ticker,
+        current_ms,
+        &mut dedup_items,
+        &mut open_operating_change_tickers,
+    );
+
     // 3. An open filing can hold a price hit, but cannot itself create a price item.
     for (ticker, status) in &mut plan_statuses {
         let Some(latest) = valuation_by_ticker
@@ -1207,6 +1188,7 @@ pub fn build_today_review_queue(
         resolved_items,
         checked_sources: input.source_coverage.clone(),
         company_coverage: input.company_coverage.clone(),
+        waiting_items,
     })
 }
 
