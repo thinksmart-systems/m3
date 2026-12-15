@@ -239,7 +239,6 @@ fn valid_report_price(
             && m3_core::market::validate_quote_session(p, now_ms).is_ok()
     })
 }
-
 fn derive_report_status(
     report: &m3_core::model::MungerReport,
     has_valid_price: bool,
@@ -253,7 +252,6 @@ fn derive_report_status(
         report.ttm_valuation.as_ref(),
     )
 }
-
 pub(crate) fn cmd_status(paths: &WorkspacePaths) -> Result<serde_json::Value> {
     let wl = store::load_watchlist(paths)?;
     let reports = store::load_or_compute_reports(paths)?;
