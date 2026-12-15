@@ -401,7 +401,11 @@ fn submit_valuation_plan(store: AppStore, editor: ValuationEditorState) {
     run_blocking_result(
         move || valuation_plan::save_valuation_plan(&paths, &req).map_err(|e| format!("{e:#}")),
         move |res| {
-            let still_bound = editor.bound_ticker.get_untracked() == ticker_reload;
+            // Editor-local signals may have been disposed if the user switched companies or left
+            // the Company view while the off-thread write was in flight; probe via `try_get()`
+            // so the detached completion callback never panics before store refresh & notices run.
+            let still_bound = untracked(|| editor.bound_ticker.try_get()).as_deref()
+                == Some(ticker_reload.as_str());
             if still_bound {
                 editor.submitting.set(false);
             }

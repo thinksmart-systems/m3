@@ -283,7 +283,10 @@ fn finish_understanding_write(
     res: Result<CompanyUnderstandingRecord, String>,
     success_msg: impl FnOnce(&CompanyUnderstandingRecord) -> String,
 ) {
-    let still_bound = editor.bound_ticker.get_untracked() == ticker_reload;
+    // Editor-local signals may have been disposed if the user switched companies or left the
+    // Company view while the off-thread write was in flight; probe via `try_get()` so the
+    // detached completion callback never panics before store refresh & notices run.
+    let still_bound = untracked(|| editor.bound_ticker.try_get()).as_deref() == Some(ticker_reload);
     if still_bound {
         editor.submitting.set(false);
         editor.confirm_armed.set(false);
