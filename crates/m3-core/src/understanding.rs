@@ -29,6 +29,11 @@ use serde::{Deserialize, Serialize};
 use crate::domain_types::Ticker;
 use crate::evidence_snapshot;
 use crate::store::{self, WorkspacePaths};
+pub use crate::understanding_evidence::{
+    BoundExcerptRef, BoundPrimaryExcerpt, HistoricalJudgmentEvidence, JudgmentEvidenceSummary,
+    PlanBoundEvidence, carry_judgment_evidence_to_plan, load_understanding_version_evidence,
+    summarize_version_evidence, validate_bound_excerpts,
+};
 
 /// Schema version for persisted `workbench/understanding/<TICKER>.json` files.
 pub const UNDERSTANDING_SCHEMA_VERSION: u32 = 1;
@@ -236,6 +241,8 @@ pub struct UnderstandingVersion {
     pub status: JudgmentStatus,
     #[serde(default)]
     pub evidence_snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bound_excerpts: Vec<BoundPrimaryExcerpt>,
     pub created_at_ms: u64,
     #[serde(default)]
     pub confirmed_at_ms: Option<u64>,
@@ -413,6 +420,7 @@ fn save_understanding_draft_with_mode(
             origin: req.origin,
             status: JudgmentStatus::Draft,
             evidence_snapshot_id: None,
+            bound_excerpts: Vec::new(),
             created_at_ms: now,
             confirmed_at_ms: None,
             revoked_at_ms: None,
@@ -434,7 +442,17 @@ pub fn confirm_understanding(
     paths: &WorkspacePaths,
     req: &ConfirmUnderstandingRequest,
 ) -> Result<CompanyUnderstandingRecord> {
-    confirm_understanding_with_mode(paths, req, false)
+    confirm_understanding_with_mode(paths, req, false, &[])
+}
+
+/// Records a new immutable `Confirmed` understanding version with explicit viewed primary-source
+/// excerpts bound to this version (`bound_excerpts`).
+pub fn confirm_understanding_with_excerpts(
+    paths: &WorkspacePaths,
+    req: &ConfirmUnderstandingRequest,
+    bound_excerpts: &[BoundPrimaryExcerpt],
+) -> Result<CompanyUnderstandingRecord> {
+    confirm_understanding_with_mode(paths, req, false, bound_excerpts)
 }
 
 /// Records a new immutable `Confirmed` understanding version using full-form replacement
@@ -444,13 +462,23 @@ pub fn confirm_understanding_replacing(
     paths: &WorkspacePaths,
     req: &ConfirmUnderstandingRequest,
 ) -> Result<CompanyUnderstandingRecord> {
-    confirm_understanding_with_mode(paths, req, true)
+    confirm_understanding_with_mode(paths, req, true, &[])
+}
+
+/// Full-form replacement variant of [`confirm_understanding_with_excerpts`].
+pub fn confirm_understanding_replacing_with_excerpts(
+    paths: &WorkspacePaths,
+    req: &ConfirmUnderstandingRequest,
+    bound_excerpts: &[BoundPrimaryExcerpt],
+) -> Result<CompanyUnderstandingRecord> {
+    confirm_understanding_with_mode(paths, req, true, bound_excerpts)
 }
 
 fn confirm_understanding_with_mode(
     paths: &WorkspacePaths,
     req: &ConfirmUnderstandingRequest,
     replace_notes: bool,
+    raw_excerpts: &[BoundPrimaryExcerpt],
 ) -> Result<CompanyUnderstandingRecord> {
     ensure!(
         req.origin == JudgmentOrigin::HumanDirect,
@@ -459,6 +487,7 @@ fn confirm_understanding_with_mode(
     );
     let canonical = Ticker::parse(&req.ticker).map_err(anyhow::Error::from)?;
     let ticker = canonical.as_str().to_owned();
+    let bound_excerpts = validate_bound_excerpts(&ticker, raw_excerpts)?;
     let path = understanding_path(paths, &ticker)?;
 
     let explicit_snapshot = match req.evidence_snapshot_id.as_deref().map(str::trim) {
@@ -523,6 +552,7 @@ fn confirm_understanding_with_mode(
             origin: JudgmentOrigin::HumanDirect,
             status: JudgmentStatus::Confirmed,
             evidence_snapshot_id: snapshot_id,
+            bound_excerpts: bound_excerpts.clone(),
             created_at_ms: now,
             confirmed_at_ms: Some(now),
             revoked_at_ms: None,
@@ -657,6 +687,7 @@ pub fn revoke_understanding(
             origin: JudgmentOrigin::HumanDirect,
             status: JudgmentStatus::Revoked,
             evidence_snapshot_id: prior.evidence_snapshot_id,
+            bound_excerpts: prior.bound_excerpts,
             created_at_ms: now,
             confirmed_at_ms: None,
             revoked_at_ms: Some(now),

@@ -37,6 +37,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--verdict",
     "--scope",
     "--scope-file",
+    "--excerpt-file",
     "--response-file",
     "--lang",
     "--timeout",
