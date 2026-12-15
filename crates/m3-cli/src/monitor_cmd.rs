@@ -107,6 +107,49 @@ mod tests {
         Ok(WorkspacePaths::from_root(root))
     }
 
+    fn seed_verified_snapshot(p: &WorkspacePaths, ticker: &str, raw_sha256: &str) -> Result<()> {
+        let report = m3_core::model::MungerReport {
+            schema_version: m3_core::calculator::REPORT_SCHEMA_VERSION,
+            computed_at_ms: store::now_ms(),
+            ticker: ticker.to_ascii_uppercase(),
+            name: format!("{ticker} Corp."),
+            bucket: m3_core::model::Bucket::Core,
+            source: m3_core::model::DataSource::SecEdgar,
+            cik: None,
+            currency: "USD".into(),
+            circle: "Test".into(),
+            too_hard_reason: None,
+            assumptions: m3_core::model::ValuationAssumptions {
+                multiple_low: rust_decimal::Decimal::from(15),
+                multiple_high: rust_decimal::Decimal::from(18),
+                target_return_pct: rust_decimal::Decimal::from(10),
+                expected_growth_pct: rust_decimal::Decimal::from(6),
+                strike_price_override: None,
+            },
+            price: None,
+            raw_sha256: Some(raw_sha256.to_owned()),
+            latest_filing_end: Some("2024-12-31".into()),
+            annual_rows: Vec::new(),
+            ttm_row: None,
+            latest_ytd: None,
+            roic_5y_avg_pct: None,
+            roic_5y_stddev_pct: None,
+            gross_margin_5y_avg_pct: None,
+            gross_margin_5y_stddev_pct: None,
+            share_change_3y_pct: None,
+            share_change_5y_pct: None,
+            net_debt: None,
+            net_debt_to_owner_earnings: None,
+            fy_valuation: None,
+            ttm_valuation: None,
+            warnings: Vec::new(),
+            status: m3_core::model::StrikeZoneStatus::Wait,
+            provenance_summary: Vec::new(),
+        };
+        let _ = m3_core::evidence_snapshot::capture_evidence_snapshot(p, &report)?;
+        Ok(())
+    }
+
     fn run(p: &WorkspacePaths, command: &str) -> Result<Value> {
         let args: Vec<_> = command.split_whitespace().map(String::from).collect();
         Ok(crate::run(p, &args)?["data"].take())
@@ -173,6 +216,33 @@ mod tests {
                 json!({
                     "ticker":"QHMS", "metric":condition["metric"], "value":value,
                     "fiscal_period":format!("FY{}", 2020 + i), "disclosed_at_date":"2023-03-01",
+                    "source_sha256":"00".repeat(32), "source_ref":"nonexistent"
+                })
+            })
+            .collect::<Vec<_>>();
+        store::write_json_atomic(&file, &rows)?;
+        // Audit A2: fabricated all-zero SHA-256 + nonexistent source_ref MUST return
+        // needs_manual_verification and MUST NOT pause the valuation plan!
+        let unverified = run(&p, &check)?;
+        assert_eq!(
+            unverified["results"][0]["verdict"]["status"],
+            "needs_manual_verification"
+        );
+        assert!(unverified["paused_plan_version"].is_null());
+        assert_eq!(
+            run(&p, "valuation show QHMS")?["current"]["waiting_plan"]["needs_review"],
+            false
+        );
+
+        // Seed verified workspace evidence snapshot for QHMS -> preview & real pause work.
+        seed_verified_snapshot(&p, "QHMS", &"ab".repeat(32))?;
+        let rows = ["0.92", "0.91", "0.90"]
+            .iter()
+            .enumerate()
+            .map(|(i, value)| {
+                json!({
+                    "ticker":"QHMS", "metric":condition["metric"], "value":value,
+                    "fiscal_period":format!("FY{}", 2020 + i), "disclosed_at_date":"2023-03-01",
                     "source_sha256":"ab".repeat(32), "source_ref":"Annual report"
                 })
             })
@@ -214,6 +284,11 @@ mod tests {
                 &format!("{define} --id {op} --op {op} --threshold 0.50000000000000000001"),
             )?;
         }
+        seed_verified_snapshot(
+            &p,
+            "ABC",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )?;
         let file = p.repo_root.join("rows.json");
         fs::write(
             &file,
