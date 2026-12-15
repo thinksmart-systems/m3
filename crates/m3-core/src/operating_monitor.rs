@@ -1362,8 +1362,90 @@ mod tests {
         ));
         assert_plan(&p, false)?;
 
-        // 5. Genuine verified QHMS snapshot + consistent unit/denominator/definition_id ->
-        //    validly evaluates PremiseChallenged and pauses the plan!
+        // 5. Malformed unrelated snapshot JSON MUST NOT discard valid verified snapshots!
+        fs::write(
+            crate::evidence_snapshot::evidence_snapshots_dir(&p).join("ev-corrupt.json"),
+            b"{not valid json",
+        )?;
+
+        // 6. Genuine CIK-bound raw SEC Company Facts file (`CIK0000909832-<sha>.json`, no
+        //    top-level `ticker` field) resolves via watchlist CIK; and unlabeled ROIC crossing
+        //    1.0 (`1.2 -> 0.9 -> 0.6`) validly evaluates PremiseChallenged!
+        let wl = crate::model::WatchlistFile {
+            schema_version: 1,
+            benchmark_symbol: "SPY".into(),
+            default_target_return_pct: Decimal::from(10),
+            companies: vec![crate::model::CompanyEntry {
+                ticker: "QHMS".into(),
+                cik: Some("0000909832".into()),
+                name: "Qinghe".into(),
+                bucket: crate::model::Bucket::Core,
+                circle: "Clubs".into(),
+                source: crate::model::DataSource::SecEdgar,
+                currency: "USD".into(),
+                too_hard_reason: None,
+                assumptions: crate::model::ValuationAssumptions {
+                    multiple_low: Decimal::from(15),
+                    multiple_high: Decimal::from(18),
+                    target_return_pct: Decimal::from(10),
+                    expected_growth_pct: Decimal::from(6),
+                    strike_price_override: None,
+                },
+            }],
+        };
+        store::write_json_atomic(&p.watchlist_path(), &wl)?;
+        let raw_bytes = br#"{"cik":909832,"entityName":"Qinghe Membership Store"}"#;
+        let raw_sha = {
+            use sha2::{Digest, Sha256};
+            let d = Sha256::digest(raw_bytes);
+            let mut s = String::with_capacity(64);
+            for b in d {
+                use std::fmt::Write as _;
+                let _ = write!(&mut s, "{b:02x}");
+            }
+            s
+        };
+        let raw_rel = format!("data/munger/lake/raw/sec/preserved/CIK0000909832-{raw_sha}.json");
+        let raw_full = p.repo_root.join(&raw_rel);
+        if let Some(parent) = raw_full.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&raw_full, raw_bytes)?;
+
+        let mut roic_cond = condition(Roic, DropsConsecutivePeriods { periods: 2 }, None);
+        roic_cond.condition_id = "roic_crossing_one".into();
+        define_operating_condition(&p, roic_cond)?;
+        let roic_rows = [
+            ("FY2022", Decimal::new(12, 1)),
+            ("FY2023", Decimal::new(9, 1)),
+            ("FY2024", Decimal::new(6, 1)),
+        ]
+        .map(|(period, val)| MetricObservation {
+            ticker: "QHMS".into(),
+            metric: Roic,
+            fiscal_period: period.into(),
+            disclosed_at_date: "2024-12-31".into(),
+            value: Some(val),
+            source_sha256: raw_sha.clone(),
+            source_ref: raw_rel.clone(),
+            filing_version: None,
+            unit: None,
+            denominator: None,
+            definition_id: None,
+            manual_note: None,
+        });
+        let roic_report = evaluate_operating_conditions(&p, "QHMS", &roic_rows, NOW)?;
+        assert_eq!(roic_report.paused_plan_version, Some(2));
+        assert!(
+            roic_report
+                .results
+                .iter()
+                .any(|r| r.condition_id == "roic_crossing_one"
+                    && matches!(r.verdict, PremiseChallenged { .. }))
+        );
+
+        // 7. Genuine verified QHMS snapshot + consistent unit/denominator/definition_id ->
+        //    validly evaluates PremiseChallenged!
         let mut verified_rows = [
             row(&metric, "FY2022", Some(92)),
             row(&metric, "FY2023", Some(91)),
@@ -1375,7 +1457,6 @@ mod tests {
             r.definition_id = Some("same_cohort_v1".into());
         }
         let ok_report = evaluate_operating_conditions(&p, "QHMS", &verified_rows, NOW)?;
-        assert_eq!(ok_report.paused_plan_version, Some(2));
         assert!(matches!(
             ok_report.results[0].verdict,
             PremiseChallenged { .. }

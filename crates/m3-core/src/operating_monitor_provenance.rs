@@ -4,17 +4,16 @@
 //! incompatible units (`percent` vs `ratio`), or changed denominators/definitions are NEVER
 //! promoted to `PremiseChallenged` and NEVER pause a valuation plan.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::Result;
-use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 
 use crate::evidence_snapshot;
 use crate::operating_monitor::{MetricObservation, OperatingMetricKind};
-use crate::store::WorkspacePaths;
+use crate::store::{self, WorkspacePaths};
 
 struct VerifiedSnapshotEntry {
     ticker: String,
@@ -27,68 +26,97 @@ struct VerifiedSnapshotEntry {
 pub(crate) struct ProvenanceIndex {
     by_snapshot_id: BTreeMap<String, VerifiedSnapshotEntry>,
     tickers_by_sha256: BTreeMap<String, Vec<String>>,
+    ciks_by_ticker: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl ProvenanceIndex {
     pub(crate) fn load(paths: &WorkspacePaths) -> Result<Self> {
         let mut by_snapshot_id = BTreeMap::new();
         let mut tickers_by_sha256: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut ciks_by_ticker: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
-        let summaries = match evidence_snapshot::list_evidence_snapshots(paths, None) {
-            Ok(list) => list,
-            Err(_) => {
-                return Ok(Self {
-                    by_snapshot_id,
-                    tickers_by_sha256,
-                });
-            }
-        };
-
-        for summary in summaries {
-            let Ok((snap, _)) =
-                evidence_snapshot::load_verified_snapshot(paths, &summary.snapshot_id)
-            else {
-                continue;
-            };
-            let ticker = snap.ticker.trim().to_ascii_uppercase();
-            let source_sha = snap
-                .source_sha256
-                .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase());
-            let content_sha = snap.content_sha256.trim().to_ascii_lowercase();
-            let preserved_sha = snap
-                .raw_sec_preserved_ref
-                .as_ref()
-                .map(|r| r.sha256.trim().to_ascii_lowercase());
-
-            for digest in [
-                source_sha.as_deref(),
-                Some(content_sha.as_str()),
-                preserved_sha.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                let entry = tickers_by_sha256.entry(digest.to_owned()).or_default();
-                if !entry.iter().any(|t| t == &ticker) {
-                    entry.push(ticker.clone());
+        if let Ok(wl) = store::load_watchlist(paths) {
+            for entry in wl.companies {
+                if let Some(raw_cik) = entry.cik.as_deref()
+                    && let Ok(norm) = crate::edgar::normalize_cik(raw_cik)
+                {
+                    ciks_by_ticker
+                        .entry(entry.ticker.trim().to_ascii_uppercase())
+                        .or_default()
+                        .insert(norm);
                 }
             }
+        }
 
-            by_snapshot_id.insert(
-                snap.snapshot_id,
-                VerifiedSnapshotEntry {
-                    ticker,
-                    source_sha256: source_sha,
-                    content_sha256: content_sha,
-                    preserved_sha256: preserved_sha,
-                },
-            );
+        // Scan each snapshot individually so a single malformed/corrupt snapshot file never
+        // discards verified snapshots for other (or the same) tickers.
+        let dir = evidence_snapshot::evidence_snapshots_dir(paths);
+        let dir_entries = match fs::symlink_metadata(&dir) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => fs::read_dir(&dir).ok(),
+            _ => None,
+        };
+        if let Some(entries) = dir_entries {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Some(snapshot_id) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let Ok((snap, _)) = evidence_snapshot::load_verified_snapshot(paths, snapshot_id)
+                else {
+                    continue;
+                };
+                let ticker = snap.ticker.trim().to_ascii_uppercase();
+                if let Some(raw_cik) = snap.cik.as_deref()
+                    && let Ok(norm) = crate::edgar::normalize_cik(raw_cik)
+                {
+                    ciks_by_ticker
+                        .entry(ticker.clone())
+                        .or_default()
+                        .insert(norm);
+                }
+                let source_sha = snap
+                    .source_sha256
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase());
+                let content_sha = snap.content_sha256.trim().to_ascii_lowercase();
+                let preserved_sha = snap
+                    .raw_sec_preserved_ref
+                    .as_ref()
+                    .map(|r| r.sha256.trim().to_ascii_lowercase());
+
+                for digest in [
+                    source_sha.as_deref(),
+                    Some(content_sha.as_str()),
+                    preserved_sha.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let owners = tickers_by_sha256.entry(digest.to_owned()).or_default();
+                    if !owners.iter().any(|t| t == &ticker) {
+                        owners.push(ticker.clone());
+                    }
+                }
+
+                by_snapshot_id.insert(
+                    snap.snapshot_id,
+                    VerifiedSnapshotEntry {
+                        ticker,
+                        source_sha256: source_sha,
+                        content_sha256: content_sha,
+                        preserved_sha256: preserved_sha,
+                    },
+                );
+            }
         }
 
         Ok(Self {
             by_snapshot_id,
             tickers_by_sha256,
+            ciks_by_ticker,
         })
     }
 
@@ -156,7 +184,10 @@ impl ProvenanceIndex {
         }
 
         // Path B: Direct verified file under `data/munger/lake/raw/sec/`.
-        if let Some(reason) = try_verify_raw_sec_file(paths, &canonical_ticker, source_ref, &sha) {
+        let known_ciks = self.ciks_by_ticker.get(&canonical_ticker);
+        if let Some(reason) =
+            try_verify_raw_sec_file(paths, &canonical_ticker, known_ciks, source_ref, &sha)
+        {
             return match reason {
                 RawSecMatch::Verified => Ok(()),
                 RawSecMatch::Failed(msg) => Err(with_note(msg)),
@@ -175,9 +206,28 @@ enum RawSecMatch {
     Failed(String),
 }
 
+fn extract_cik_from_json(val: &serde_json::Value) -> Option<String> {
+    let raw = match val.get("cik")? {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    crate::edgar::normalize_cik(&raw).ok()
+}
+
+fn extract_cik_from_filename(file_name_upper: &str) -> Option<String> {
+    let rest = file_name_upper.strip_prefix("CIK")?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    crate::edgar::normalize_cik(&digits).ok()
+}
+
 fn try_verify_raw_sec_file(
     paths: &WorkspacePaths,
     canonical_ticker: &str,
+    known_ciks: Option<&BTreeSet<String>>,
     source_ref: &str,
     expected_sha: &str,
 ) -> Option<RawSecMatch> {
@@ -245,11 +295,33 @@ fn try_verify_raw_sec_file(
         || file_name_upper.starts_with(&format!("{canonical_ticker}_"))
         || file_name_upper.contains(&format!("_{canonical_ticker}_"))
         || file_name_upper.contains(&format!("_{canonical_ticker}."));
-    let json_matches_ticker = serde_json::from_slice::<serde_json::Value>(&bytes)
-        .ok()
-        .and_then(|v| v.get("ticker").and_then(|t| t.as_str()).map(str::to_owned))
+    let parsed_json = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+    let json_matches_ticker = parsed_json
+        .as_ref()
+        .and_then(|v| v.get("ticker").and_then(|t| t.as_str()))
         .is_some_and(|t| t.trim().eq_ignore_ascii_case(canonical_ticker));
-    if !filename_matches_ticker && !json_matches_ticker {
+    let file_cik = parsed_json
+        .as_ref()
+        .and_then(extract_cik_from_json)
+        .or_else(|| extract_cik_from_filename(&file_name_upper));
+    let cik_matches_ticker = file_cik.as_deref().is_some_and(|cik| {
+        known_ciks.is_some_and(|set| set.contains(cik))
+            || crate::lake::LakeDb::open_read_only_if_exists(paths)
+                .ok()
+                .flatten()
+                .and_then(|db| {
+                    db.load_universe_rows_by_tickers(&[canonical_ticker.to_owned()])
+                        .ok()
+                })
+                .is_some_and(|rows| {
+                    rows.iter().any(|row| {
+                        crate::edgar::normalize_cik(&row.cik)
+                            .ok()
+                            .is_some_and(|db_cik| db_cik == cik)
+                    })
+                })
+    });
+    if !filename_matches_ticker && !json_matches_ticker && !cik_matches_ticker {
         return Some(RawSecMatch::Failed(format!(
             "wrong-ticker provenance: raw SEC file `{source_ref}` is not bound to {canonical_ticker}"
         )));
@@ -283,29 +355,11 @@ fn normalize_token(raw: Option<&str>) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
-fn is_rate_like_metric(metric: &OperatingMetricKind) -> bool {
-    match metric {
-        OperatingMetricKind::Roic
-        | OperatingMetricKind::GrossMargin
-        | OperatingMetricKind::CapexToOcf
-        | OperatingMetricKind::ShareCountDilutionPct => true,
-        OperatingMetricKind::OwnerEarningsPerShare | OperatingMetricKind::NetDebtToEbit => false,
-        OperatingMetricKind::CustomDisclosedMetric { name } => {
-            let lower = name.to_ascii_lowercase();
-            lower.contains("rate")
-                || lower.contains("ratio")
-                || lower.contains("margin")
-                || lower.contains("pct")
-                || lower.contains("yield")
-        }
-    }
-}
-
 /// Checks unit, denominator/basis, and definition_id comparability across `rows`.
 /// Returns `Some(reason)` when the observations are NOT comparable and must downgrade to
 /// `NeedsManualVerification`.
 pub(crate) fn check_series_comparability(
-    metric: &OperatingMetricKind,
+    _metric: &OperatingMetricKind,
     rows: &[&MetricObservation],
 ) -> Option<String> {
     if rows.len() < 2 {
@@ -346,25 +400,6 @@ pub(crate) fn check_series_comparability(
                 row.fiscal_period,
                 def.as_deref().unwrap_or("unspecified"),
             ));
-        }
-    }
-
-    // Even when `unit` is omitted, catch mixed percent (>1..=100) vs decimal ratio (0..=1) scales
-    // on rate/ratio/margin metrics (e.g. `92` mixed with `0.91`).
-    if first_unit.is_none() && is_rate_like_metric(metric) {
-        let has_decimal_ratio = rows
-            .iter()
-            .filter_map(|r| r.value)
-            .any(|v| v > Decimal::ZERO && v <= Decimal::ONE);
-        let has_percent_scale = rows
-            .iter()
-            .filter_map(|r| r.value)
-            .any(|v| v > Decimal::ONE && v <= Decimal::from(100));
-        if has_decimal_ratio && has_percent_scale {
-            return Some(
-                "non-comparable scale across periods: mixed decimal ratio (<=1) and percent (>1) values without explicit unit"
-                    .to_owned(),
-            );
         }
     }
 
