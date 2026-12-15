@@ -155,11 +155,13 @@ pub fn normalize_wait_form_type(raw: &str) -> Result<String> {
     }
 }
 
-/// Validates resolution arguments and blocks investment `Reject` on pure data/coverage gaps.
+/// Validates resolution arguments, blocks investment `Reject` on pure data/coverage gaps, and
+/// rejects company-filing waits on workspace-wide (`WORKSPACE`) coverage items.
 pub(super) fn validate_resolve_args(
     item_key: &str,
     ticker: &str,
     resolution: &ReviewResolution,
+    wait_condition: Option<&WaitTriggerCondition>,
 ) -> Result<(String, ParsedItemKey, Ticker)> {
     let trimmed_key = item_key.trim();
     let parsed_key = parse_item_key(trimmed_key)?;
@@ -182,6 +184,15 @@ pub(super) fn validate_resolve_args(
             "cannot record an investment Reject on data/coverage gap `{trimmed_key}`; use Recheck / refresh instead"
         );
     }
+    if matches!(
+        wait_condition,
+        Some(WaitTriggerCondition::NextFiling { .. })
+    ) && parsed_ticker.as_str().eq_ignore_ascii_case("WORKSPACE")
+    {
+        bail!(
+            "workspace-wide item `{trimmed_key}` cannot wait on a company SEC filing; use an UntilDate trigger instead"
+        );
+    }
     if let ReviewResolution::WaitNextFiling { reason } = resolution {
         ensure!(
             !reason.trim().is_empty(),
@@ -202,7 +213,7 @@ pub fn resolve_today_review_item(
     resolution: ReviewResolution,
     note: &str,
 ) -> Result<ReviewResolutionRecord> {
-    let (trimmed_key, _, _) = validate_resolve_args(item_key, ticker, &resolution)?;
+    let (trimmed_key, _, _) = validate_resolve_args(item_key, ticker, &resolution, None)?;
     let existing_ledger = load_today_review_ledger(paths)?;
     if existing_ledger.resolutions.contains_key(&trimmed_key) {
         let empty = TodayReviewQueue {
@@ -250,7 +261,8 @@ pub fn resolve_today_review_wait(
     let resolution = ReviewResolution::WaitNextFiling {
         reason: note.clone(),
     };
-    let (trimmed_key, _, _) = validate_resolve_args(item_key, ticker, &resolution)?;
+    let (trimmed_key, _, _) =
+        validate_resolve_args(item_key, ticker, &resolution, Some(&validated))?;
     let existing_ledger = load_today_review_ledger(paths)?;
     if existing_ledger.resolutions.contains_key(&trimmed_key) {
         let empty = TodayReviewQueue {
@@ -338,15 +350,7 @@ pub(super) fn evaluate_active_waits(
         let Ok(parsed) = parse_item_key(&rec.item_key) else {
             continue;
         };
-        let is_gap_kind = matches!(
-            parsed.kind.as_str(),
-            "data_gap" | "coverage_gap" | "price_gap"
-        );
-        let reopen_kind = if is_gap_kind {
-            parsed.kind.as_str()
-        } else {
-            "operating_change"
-        };
+        let reopen_kind = parsed.kind.as_str();
         let wait_tag = wait_identity_tag(&rec.item_key);
         let until_prefix = format!("{reopen_kind}:{}:wait_until_", rec.ticker);
         let filing_prefix = format!("{reopen_kind}:{}:wait_filing_{wait_tag}_", rec.ticker);
@@ -425,20 +429,32 @@ pub(super) fn evaluate_active_waits(
                 );
                 let resolution = ledger.resolutions.get(&reopen_key).cloned();
                 let already_handled = resolution.is_some();
-                let (reopen_category, reopen_outcome) = if is_gap_kind {
-                    (
+                let (reopen_category, reopen_outcome) = match reopen_kind {
+                    "data_gap" | "coverage_gap" | "price_gap" => (
                         ReviewCategory::DataGapOrStale,
                         ConditionCheckOutcome::NeedsVerification {
                             missing_items: vec![evidence.clone()],
                         },
-                    )
-                } else {
-                    (
+                    ),
+                    "plan_due" => (
+                        ReviewCategory::PlanDueOrPriceReached,
+                        ConditionCheckOutcome::Triggered,
+                    ),
+                    "open_question" => (
+                        ReviewCategory::OpenResearchQuestion,
+                        ConditionCheckOutcome::Triggered,
+                    ),
+                    "discovery" => (
+                        ReviewCategory::NewDiscovery,
+                        ConditionCheckOutcome::Triggered,
+                    ),
+                    _ => (
                         ReviewCategory::OperatingChange,
                         ConditionCheckOutcome::Triggered,
-                    )
+                    ),
                 };
-                let has_active_plan = !is_gap_kind
+                let is_operating_change = reopen_category == ReviewCategory::OperatingChange;
+                let has_active_plan = is_operating_change
                     && !already_handled
                     && valuation_by_ticker
                         .get(&rec.ticker)
@@ -447,7 +463,7 @@ pub(super) fn evaluate_active_waits(
                             v.waiting_plan.willing_price.is_some()
                                 || v.waiting_plan.alert_price.is_some()
                         });
-                if !is_gap_kind && !already_handled {
+                if is_operating_change && !already_handled {
                     open_operating_change_tickers.insert(rec.ticker.clone());
                 }
                 dedup_items
@@ -1029,6 +1045,140 @@ mod tests {
                 .any(|i| i.ticker == "AAPL" && i.source_id.starts_with("wait_filing_")),
             "operating_condition monitor signal must never trigger an AnyFiling wait"
         );
+
+        let _ = fs::remove_dir_all(&paths.repo_root);
+        Ok(())
+    }
+
+    #[test]
+    fn non_operating_wait_reopen_preserves_category_without_pausing_plan_and_blocks_workspace_filing_wait()
+    -> Result<()> {
+        use crate::valuation_plan::{
+            OwnerWaitingPlan, SaveValuationPlanRequest, ValuationScenarioInput,
+        };
+        use rust_decimal::Decimal;
+
+        let paths = temp_ws("non-op-and-ws");
+        let t_base: u64 = 1_776_211_200_000; // 2026-04-15T00:00:00Z
+        let t_after: u64 = 1_777_593_600_000; // 2026-05-01T00:00:00Z
+
+        // 1. Seed a waiting valuation plan for COST and a triggered price drop so a `plan_due`
+        //    (`PlanDueOrPriceReached`) item is created.
+        let _ = crate::valuation_plan::save_valuation_plan(
+            &paths,
+            &SaveValuationPlanRequest {
+                ticker: "COST".to_owned(),
+                expected_version: 0,
+                scenarios: vec![ValuationScenarioInput {
+                    label: "conservative".to_owned(),
+                    per_share_owner_earnings: Some(Decimal::from(20)),
+                    multiple: Some(Decimal::from(35)),
+                    assumptions_source: "FY2025 10-K".to_owned(),
+                    maintenance_capex_note: None,
+                }],
+                waiting_plan: OwnerWaitingPlan {
+                    willing_price: Some(Decimal::from(700)),
+                    alert_price: Some(Decimal::from(720)),
+                    waiting_reason: "Wait for 700".to_owned(),
+                    ..OwnerWaitingPlan::default()
+                },
+                formula_description: None,
+            },
+        )?;
+        let mut prices = BTreeMap::new();
+        prices.insert("COST".to_owned(), Decimal::from(695));
+
+        let q0 = build_today_review_queue(
+            &paths,
+            &TodayReviewInput {
+                now_ms: t_base,
+                scoped_tickers: vec!["COST".to_owned()],
+                current_prices: prices.clone(),
+                source_coverage: vec![SourceCoverageStatus {
+                    source_name: "sec_filing_events".to_owned(),
+                    checked_scope: "WORKSPACE".to_owned(),
+                    last_success_ms: None,
+                    required: true,
+                    stale_after_ms: Some(86_400_000),
+                    gap_reason: Some("missing sync".to_owned()),
+                }],
+                ..TodayReviewInput::default()
+            },
+        )?;
+
+        // 2. Workspace-wide coverage_gap rejects NextFiling but accepts UntilDate.
+        let ws_item = q0
+            .pending_items
+            .iter()
+            .find(|i| i.ticker == "WORKSPACE")
+            .context("expected WORKSPACE coverage_gap item")?;
+        let ws_err = resolve_today_review_wait_in_queue(
+            &paths,
+            &q0,
+            &ws_item.item_key,
+            "WORKSPACE",
+            WaitTriggerCondition::NextFiling {
+                form_type: "10-Q".to_owned(),
+                min_filing_date: None,
+                note: "invalid workspace filing wait".to_owned(),
+            },
+        );
+        assert!(
+            ws_err.is_err(),
+            "WORKSPACE coverage_gap must reject NextFiling wait"
+        );
+        resolve_today_review_wait_in_queue(
+            &paths,
+            &q0,
+            &ws_item.item_key,
+            "WORKSPACE",
+            WaitTriggerCondition::UntilDate {
+                target_date: "2026-05-01".to_owned(),
+                note: "recheck workspace coverage".to_owned(),
+            },
+        )?;
+
+        // 3. Defer COST PlanDueOrPriceReached until 2026-05-01 -> must reopen as
+        //    PlanDueOrPriceReached (NOT OperatingChange) and must NOT pause the active plan.
+        let plan_item = q0
+            .pending_items
+            .iter()
+            .find(|i| i.ticker == "COST" && i.category == ReviewCategory::PlanDueOrPriceReached)
+            .context("expected COST PlanDueOrPriceReached item")?;
+        resolve_today_review_wait_in_queue(
+            &paths,
+            &q0,
+            &plan_item.item_key,
+            "COST",
+            WaitTriggerCondition::UntilDate {
+                target_date: "2026-05-01".to_owned(),
+                note: "revisit price trigger after May".to_owned(),
+            },
+        )?;
+
+        let q_reopen = build_today_review_queue(
+            &paths,
+            &TodayReviewInput {
+                now_ms: t_after,
+                scoped_tickers: vec!["COST".to_owned()],
+                current_prices: prices,
+                ..TodayReviewInput::default()
+            },
+        )?;
+        let reopened_plan = q_reopen
+            .pending_items
+            .iter()
+            .find(|i| i.ticker == "COST" && i.source_id.starts_with("wait_until_"))
+            .context("expected reopened COST plan_due item")?;
+        assert_eq!(
+            reopened_plan.category,
+            ReviewCategory::PlanDueOrPriceReached
+        );
+        assert!(
+            !reopened_plan.plan_paused_for_review,
+            "reopening a non-operating PlanDueOrPriceReached wait must not pause active valuation plan"
+        );
+        assert!(reopened_plan.item_key.starts_with("plan_due:COST:"));
 
         let _ = fs::remove_dir_all(&paths.repo_root);
         Ok(())

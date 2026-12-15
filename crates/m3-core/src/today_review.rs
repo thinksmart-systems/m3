@@ -421,7 +421,7 @@ pub(super) fn resolve_today_review_item_in_queue_with_wait(
     wait_condition: Option<WaitTriggerCondition>,
 ) -> Result<ReviewResolutionRecord> {
     let (trimmed_key, parsed_key, parsed_ticker) =
-        wait::validate_resolve_args(item_key, ticker, &resolution)?;
+        wait::validate_resolve_args(item_key, ticker, &resolution, wait_condition.as_ref())?;
     let trimmed_key = trimmed_key.as_str();
 
     with_today_reviews_lock(paths, || {

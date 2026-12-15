@@ -655,6 +655,73 @@ fn render_wait_condition_picker(store: AppStore, item: &TodayReviewItem, l: UiLa
     let sf_10q = submit_filing;
     let sf_10k = submit_filing;
     let sf_any = submit_filing;
+    let is_workspace_wide = item.ticker.trim().eq_ignore_ascii_case("WORKSPACE");
+
+    let mut trigger_row = view().flex().flex_row().items_center().gap(px(6.0));
+    if !is_workspace_wide {
+        trigger_row = trigger_row
+            .child(action_button(
+                l.t("等下份 10-Q", "Next 10-Q"),
+                false,
+                move || {
+                    sf_10q(
+                        key_10q.clone(),
+                        tick_10q.clone(),
+                        "10-Q",
+                        "Wait for next 10-Q disclosure",
+                    );
+                },
+            ))
+            .child(action_button(
+                l.t("等下份 10-K", "Next 10-K"),
+                false,
+                move || {
+                    sf_10k(
+                        key_10k.clone(),
+                        tick_10k.clone(),
+                        "10-K",
+                        "Wait for next 10-K annual report",
+                    );
+                },
+            ))
+            .child(action_button(
+                l.t("等任意新财报", "Any Filing"),
+                false,
+                move || {
+                    sf_any(
+                        key_any.clone(),
+                        tick_any.clone(),
+                        "AnyFiling",
+                        "Wait for next SEC filing",
+                    );
+                },
+            ));
+    }
+    trigger_row = trigger_row.child(action_button(
+        format!(
+            "{} ({})",
+            l.t("等到日期", "Until Date"),
+            store.m2.today_wait_target_date.get()
+        ),
+        false,
+        move || {
+            let target_date = store.m2.today_wait_target_date.get_untracked();
+            let raw_note = store.m2.today_wait_note.get_untracked();
+            let note = if raw_note.trim().is_empty() {
+                format!("Wait until {target_date}")
+            } else {
+                raw_note.trim().to_owned()
+            };
+            store.m2.resolve_today_item_wait(
+                store.paths.get_untracked(),
+                key_dt.clone(),
+                tick_dt.clone(),
+                WaitTriggerCondition::UntilDate { target_date, note },
+                store.universe_syncing,
+                store.inbox_catching_up,
+            );
+        },
+    ));
 
     view()
         .mt(px(4.0))
@@ -667,10 +734,17 @@ fn render_wait_condition_picker(store: AppStore, item: &TodayReviewItem, l: UiLa
         .flex_col()
         .gap(px(6.0))
         .child(
-            text(l.t(
-                "选择明确的下次触发条件（指定财报类型或日期，届时仅重开一次）：",
-                "Choose an explicit next trigger (specific filing form or YYYY-MM-DD date; reopens once):",
-            ))
+            text(if is_workspace_wide {
+                l.t(
+                    "全局覆盖缺口仅支持按明确日期重新提醒（届时仅重开一次）：",
+                    "Workspace-wide coverage gaps only support a YYYY-MM-DD date trigger (reopens once):",
+                )
+            } else {
+                l.t(
+                    "选择明确的下次触发条件（指定财报类型或日期，届时仅重开一次）：",
+                    "Choose an explicit next trigger (specific filing form or YYYY-MM-DD date; reopens once):",
+                )
+            })
             .font_family(FONT_UI)
             .text_size(px(TEXT_XS))
             .text_color(rgb(INK_SECONDARY)),
@@ -710,51 +784,7 @@ fn render_wait_condition_picker(store: AppStore, item: &TodayReviewItem, l: UiLa
                     }),
                 ),
         )
-        .child(
-            view()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(action_button(l.t("等下份 10-Q", "Next 10-Q"), false, move || {
-                    sf_10q(key_10q.clone(), tick_10q.clone(), "10-Q", "Wait for next 10-Q disclosure");
-                }))
-                .child(action_button(l.t("等下份 10-K", "Next 10-K"), false, move || {
-                    sf_10k(key_10k.clone(), tick_10k.clone(), "10-K", "Wait for next 10-K annual report");
-                }))
-                .child(action_button(
-                    l.t("等任意新财报", "Any Filing"),
-                    false,
-                    move || {
-                        sf_any(key_any.clone(), tick_any.clone(), "AnyFiling", "Wait for next SEC filing");
-                    },
-                ))
-                .child(action_button(
-                    format!(
-                        "{} ({})",
-                        l.t("等到日期", "Until Date"),
-                        store.m2.today_wait_target_date.get()
-                    ),
-                    false,
-                    move || {
-                        let target_date = store.m2.today_wait_target_date.get_untracked();
-                        let raw_note = store.m2.today_wait_note.get_untracked();
-                        let note = if raw_note.trim().is_empty() {
-                            format!("Wait until {target_date}")
-                        } else {
-                            raw_note.trim().to_owned()
-                        };
-                        store.m2.resolve_today_item_wait(
-                            store.paths.get_untracked(),
-                            key_dt.clone(),
-                            tick_dt.clone(),
-                            WaitTriggerCondition::UntilDate { target_date, note },
-                            store.universe_syncing,
-                            store.inbox_catching_up,
-                        );
-                    },
-                )),
-        )
+        .child(trigger_row)
 }
 
 pub(crate) fn complete_revision_on_confirm(
