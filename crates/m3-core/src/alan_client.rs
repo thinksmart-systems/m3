@@ -11,6 +11,7 @@
 //!   and streams [`AppEvent`]s into M3's [`TuringTapeEntry`] and [`InterrogatorEvent`].
 
 use std::fmt;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -102,23 +103,30 @@ impl M3WorkstreamKind {
     }
 }
 
-/// Temporary Agent Definition directory containing `AGENT.md` for `alan host serve --definition`.
+/// Temporary Agent Definition directory containing `persona/ROLE.md` for `alan host serve --definition`.
 /// Automatically cleaned up on drop.
 pub struct TempDefinitionDir {
     path: PathBuf,
 }
 
 impl TempDefinitionDir {
-    /// Creates a private temporary definition directory with `AGENT.md` set to `system_prompt`.
+    /// Creates a private temporary definition directory with `persona/ROLE.md` set to `system_prompt`.
     pub fn create(tag: &str, system_prompt: &str) -> Result<Self> {
         let seq = DEF_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir =
             std::env::temp_dir().join(format!("m3-alan-def-{tag}-{}-{seq}", std::process::id()));
-        std::fs::create_dir_all(&dir)
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
             .with_context(|| format!("failed to create temp definition dir {}", dir.display()))?;
-        std::fs::write(dir.join("AGENT.md"), system_prompt)
-            .with_context(|| format!("failed to write AGENT.md in {}", dir.display()))?;
-        Ok(Self { path: dir })
+        let definition = Self { path: dir };
+        // Alan snapshots the entire tree, but only persona files are injected into the prompt.
+        let persona = definition.path.join("persona");
+        std::fs::create_dir(&persona)
+            .with_context(|| format!("failed to create {}", persona.display()))?;
+        std::fs::write(persona.join("ROLE.md"), system_prompt)
+            .with_context(|| format!("failed to write ROLE.md in {}", persona.display()))?;
+        Ok(definition)
     }
 
     pub fn path(&self) -> &Path {
@@ -590,6 +598,18 @@ mod tests {
                 "/Applications/M3.app/Contents/Resources/bin/alan"
             ))
         );
+    }
+
+    #[test]
+    fn host_definition_exposes_the_prompt_as_a_persona_only_during_the_session() {
+        let definition = TempDefinitionDir::create("test", "M3 analyst").unwrap();
+        let root = definition.path().to_owned();
+        assert_eq!(
+            std::fs::read_to_string(root.join("persona/ROLE.md")).unwrap(),
+            "M3 analyst"
+        );
+        drop(definition);
+        assert!(!root.exists());
     }
 
     #[test]

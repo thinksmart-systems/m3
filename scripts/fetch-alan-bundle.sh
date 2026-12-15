@@ -1,25 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Stage the trimmed `alan` host binary for bundling into `M3.app/Contents/Resources/bin/alan`.
-#
-# Resolution order (fail-closed):
-# 1. `ALAN_BUNDLE_BIN`: prebuilt local executable path (skips download; ideal for dev & CI tests).
-# 2. Checksum-verified download from `thinksmart-systems/alan` GitHub Releases:
-#    `${ALAN_BUNDLE_BASE_URL}/v${ALAN_BUNDLE_VERSION}/alan-host-${ALAN_BUNDLE_VERSION}-${ALAN_BUNDLE_TARGET}.tar.gz`
-#    verified against `ALAN_BUNDLE_SHA256` (if set) and/or the `.sha256` sidecar.
+# Both release channels bundle the Alan CLI in M3.app/Contents/Resources/bin/alan.
+DEFAULT_VERSION="0.1.12-beta.20261215.180"
+DEFAULT_BASE_URL="https://github.com/thinksmart-systems/alan/releases/download"
+DEFAULT_ARM64_SHA256="8b0854f510a2c83babe1578129e371cbc484bd02ca17ddcf91f848324d5d71ef"
 
 usage() {
-  cat <<'EOF'
+  cat <<EOF
 Usage: fetch-alan-bundle.sh --dest <path>
 
 Environment variables:
-  ALAN_BUNDLE_BIN       Optional path to a prebuilt executable `alan` binary (skips download).
-  ALAN_BUNDLE_VERSION   Alan release version without leading 'v' (default: 0.1.11).
+  ALAN_BUNDLE_BIN       Optional path to a prebuilt executable alan binary (skips download).
+  ALAN_BUNDLE_VERSION   Asset version without leading 'v' (default: $DEFAULT_VERSION).
+  ALAN_BUNDLE_TAG       Release tag (default: beta for beta builds, v<version> otherwise).
   ALAN_BUNDLE_TARGET    Target triple (default: aarch64-apple-darwin).
   ALAN_BUNDLE_SHA256    Optional pinned 64-hex SHA-256 digest of the tar.gz archive.
   ALAN_BUNDLE_BASE_URL  Override release download base URL
-                        (default: https://github.com/thinksmart-systems/alan/releases/download).
+                        (default: $DEFAULT_BASE_URL).
 EOF
 }
 
@@ -63,17 +61,27 @@ sha256_file() {
   fi
 }
 
-install_atomic() {
-  local src="$1"
-  local dst="$2"
-  local dst_dir
-  dst_dir="$(dirname "$dst")"
-  mkdir -p "$dst_dir"
-  local tmp="${dst}.tmp.$$"
-  cp "$src" "$tmp"
-  chmod 755 "$tmp"
-  mv -f "$tmp" "$dst"
-}
+# Probe the exact bytes to be installed, without inheriting signing credentials.
+# Release builds are native. An unexecutable target must fail before replacement.
+install_atomic() (
+  local src="$1" dst="$2" stage help flag
+  mkdir -p "$(dirname "$dst")"
+  stage="$(mktemp -d "${dst}.stage.XXXXXX")"
+  trap 'rm -rf "$stage"' EXIT
+  cp "$src" "$stage/alan"
+  chmod 755 "$stage/alan"
+  if ! help="$(env -i PATH=/usr/bin:/bin HOME="$stage" "$stage/alan" host serve --help </dev/null)"; then
+    echo "error: incompatible Alan binary: 'alan host serve --help' failed on $(uname -sm)" >&2
+    exit 1
+  fi
+  for flag in --app-id --definition --no-auto-mount --ephemeral --mount; do
+    if ! grep -Eq -- "(^|[[:space:]])${flag}([[:space:]]|$)" <<< "$help"; then
+      echo "error: incompatible Alan binary: 'alan host serve' missing $flag" >&2
+      exit 1
+    fi
+  done
+  mv -f "$stage/alan" "$dst"
+)
 
 if [ -n "${ALAN_BUNDLE_BIN:-}" ]; then
   if [ ! -f "$ALAN_BUNDLE_BIN" ] || [ -L "$ALAN_BUNDLE_BIN" ]; then
@@ -89,18 +97,25 @@ if [ -n "${ALAN_BUNDLE_BIN:-}" ]; then
   exit 0
 fi
 
-ALAN_BUNDLE_VERSION="${ALAN_BUNDLE_VERSION:-0.1.11}"
+ALAN_BUNDLE_VERSION="${ALAN_BUNDLE_VERSION:-$DEFAULT_VERSION}"
+case "$ALAN_BUNDLE_VERSION" in
+  *-beta.*) default_tag=beta ;;
+  *) default_tag="v$ALAN_BUNDLE_VERSION" ;;
+esac
+ALAN_BUNDLE_TAG="${ALAN_BUNDLE_TAG:-$default_tag}"
 ALAN_BUNDLE_TARGET="${ALAN_BUNDLE_TARGET:-aarch64-apple-darwin}"
-ALAN_BUNDLE_BASE_URL="${ALAN_BUNDLE_BASE_URL:-https://github.com/thinksmart-systems/alan/releases/download}"
+ALAN_BUNDLE_BASE_URL="${ALAN_BUNDLE_BASE_URL:-$DEFAULT_BASE_URL}"
 
-if [ -z "$ALAN_BUNDLE_VERSION" ] || [ -z "$ALAN_BUNDLE_TARGET" ]; then
-  echo "error: ALAN_BUNDLE_VERSION and ALAN_BUNDLE_TARGET must be non-empty" >&2
-  exit 1
-fi
+for part in "$ALAN_BUNDLE_TAG" "$ALAN_BUNDLE_VERSION" "$ALAN_BUNDLE_TARGET"; do
+  if [[ ! "$part" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]]; then
+    echo "error: invalid Alan release tag, version or target: $part" >&2
+    exit 1
+  fi
+done
 
-ASSET_NAME="alan-host-${ALAN_BUNDLE_VERSION}-${ALAN_BUNDLE_TARGET}.tar.gz"
+ASSET_NAME="alan-${ALAN_BUNDLE_VERSION}-${ALAN_BUNDLE_TARGET}.tar.gz"
 BASE_TRIMMED="${ALAN_BUNDLE_BASE_URL%/}"
-ARCHIVE_URL="${BASE_TRIMMED}/v${ALAN_BUNDLE_VERSION}/${ASSET_NAME}"
+ARCHIVE_URL="${BASE_TRIMMED}/${ALAN_BUNDLE_TAG}/${ASSET_NAME}"
 SIDECAR_URL="${ARCHIVE_URL}.sha256"
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/m3-alan-bundle.XXXXXX")"
@@ -151,6 +166,13 @@ PY
     echo "error: SHA-256 mismatch for $ASSET_NAME: sidecar $EXPECTED_SHA != actual $ACTUAL_SHA" >&2
     exit 1
   fi
+fi
+
+# The upstream beta tag moves. Also pin the official default archive before executing it.
+if [[ "$BASE_TRIMMED" == "$DEFAULT_BASE_URL" && "$ALAN_BUNDLE_VERSION" == "$DEFAULT_VERSION" &&
+      "$ALAN_BUNDLE_TARGET" == aarch64-apple-darwin && "$ACTUAL_SHA" != "$DEFAULT_ARM64_SHA256" ]]; then
+  echo "error: SHA-256 mismatch for $ASSET_NAME against the repository pin" >&2
+  exit 1
 fi
 
 EXTRACT_DIR="$WORK_DIR/extract"

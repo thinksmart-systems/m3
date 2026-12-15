@@ -37,6 +37,7 @@ CLI 二进制 `m3`（由 `crates/m3-cli` 构建并内置在 `M3.app/Contents/Mac
 ## 数据与验证
 
 - `cargo test --workspace --locked -j 4` 运行 `m3-core`、`m3-cli` 与 `m3-nsh` 全部单元测试。
-- `alan-*` 依赖在 [crates/m3-core/Cargo.toml](../../crates/m3-core/Cargo.toml) 中固定指向公开仓库 `https://github.com/thinksmart-systems/alan.git` 的 `v0.1.4` tag；如需与本地 Alan 源码联调，可通过 `.cargo/config.toml` 或 `[patch."https://github.com/thinksmart-systems/alan.git"]` 临时覆写，避免将本机绝对路径提交进仓库。
+- [内核](../../crates/m3-core/Cargo.toml)锁定 `alan-app-sdk` 和 `alan-ap` 的 Git 提交。两个发布通道都用[打包脚本](../../scripts/fetch-alan-bundle.sh)指定的 Alan CLI。默认从 `beta` 标签下载 `alan-<version>-<target>.tar.gz` 和 `.sha256`，额外核对官方默认包的固定摘要，验证 `alan host serve` 所需参数后将 `./alan` 安装到 `Contents/Resources/bin/alan`。更新默认版本时同步更新摘要和[离线测试](../../scripts/test-alan-bundle.sh)。
+- 本地 `./build.sh` 默认从 `~/.local/bin` 或 `PATH` 取 Alan，找不到时不打包。可用 `ALAN_BUNDLE_BIN=/absolute/path/to/alan ./build.sh` 指定本机可执行文件。正式版有资产后可用 `ALAN_BUNDLE_VERSION=0.1.12 ./build.sh` 选择 `v0.1.12`，也可独立指定 `ALAN_BUNDLE_TAG`。运行时 SDK 先查显式路径、`ALAN_BIN`、`~/.local/bin/alan`、`PATH`，最后查内置文件。旧版系统 Alan 缺少 `host serve` 时可将 `ALAN_BIN` 指向内置文件。
 - 一手原始财报、行情缓存与 L0 全美股 DuckDB/Parquet 湖仓写入仓库 `data/munger/`（Git 忽略）；观察池、审讯档案与模拟账本保存在 `workbench/`（Git 跟踪）。
 - 本工作台不包含券商登录、实盘交易密钥或自动下单功能，也不再运行已归档的 `m3-paper` 进程。

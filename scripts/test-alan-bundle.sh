@@ -27,94 +27,84 @@ sha256_file() {
   fi
 }
 
-echo "1. Testing ALAN_BUNDLE_BIN override (valid, missing, non-executable)..."
+# Exercise the release defaults even if a developer has local overrides set.
+unset ALAN_BUNDLE_BIN ALAN_BUNDLE_TAG ALAN_BUNDLE_VERSION ALAN_BUNDLE_TARGET ALAN_BUNDLE_SHA256
+export ALAN_BUNDLE_BASE_URL="file://$TMP_DIR/releases"
+OUT="$TMP_DIR/M3.app/Contents/Resources/bin/alan"
 FAKE_BIN="$TMP_DIR/fake-alan"
 cat > "$FAKE_BIN" <<'EOF'
 #!/bin/sh
-echo "alan 0.1.11-test"
+[ "$*" = "host serve --help" ] || exit 2
+echo "Usage: alan host serve --app-id --definition --no-auto-mount --ephemeral --mount"
 EOF
 chmod 755 "$FAKE_BIN"
 
-OUT_BIN="$TMP_DIR/out1/Resources/bin/alan"
-ALAN_BUNDLE_BIN="$FAKE_BIN" "$FETCH_SCRIPT" --dest "$OUT_BIN" >/dev/null
-test -x "$OUT_BIN" || fail "staged ALAN_BUNDLE_BIN is not executable"
-test "$("$OUT_BIN" --version)" = "alan 0.1.11-test" || fail "staged ALAN_BUNDLE_BIN output mismatch"
+stage() {
+  rm -f "$OUT"
+  "$FETCH_SCRIPT" --dest "$OUT" >/dev/null
+  test -x "$OUT" || fail "staged alan is not executable"
+  cmp "$OUT" "$FAKE_BIN" || fail "wrong staged alan"
+}
 
-if ALAN_BUNDLE_BIN="$TMP_DIR/does-not-exist" "$FETCH_SCRIPT" --dest "$TMP_DIR/out-missing/alan" >/dev/null 2>&1; then
-  fail "expected failure on missing ALAN_BUNDLE_BIN"
-fi
+reject() {
+  if "$FETCH_SCRIPT" --dest "$OUT" >"$TMP_DIR/log" 2>&1; then
+    fail "expected rejection: $1"
+  fi
+  grep -Fq -- "$1" "$TMP_DIR/log" || { cat "$TMP_DIR/log" >&2; fail "expected error: $1"; }
+  cmp "$FAKE_BIN" "$OUT" || fail "failed staging replaced the previous binary"
+}
 
-NON_EXEC="$TMP_DIR/non-exec-alan"
-cp "$FAKE_BIN" "$NON_EXEC"
-chmod 644 "$NON_EXEC"
-if ALAN_BUNDLE_BIN="$NON_EXEC" "$FETCH_SCRIPT" --dest "$TMP_DIR/out-nonexec/alan" >/dev/null 2>&1; then
-  fail "expected failure on non-executable ALAN_BUNDLE_BIN"
-fi
-
-echo "2. Testing checksum-verified archive download (sidecar + pinned SHA-256 + tamper rejection)..."
-VERSION="0.1.11"
-TARGET="aarch64-apple-darwin"
-REL_DIR="$TMP_DIR/releases/v${VERSION}"
-mkdir -p "$REL_DIR" "$TMP_DIR/payload"
-cp "$FAKE_BIN" "$TMP_DIR/payload/alan"
-cat > "$TMP_DIR/payload/manifest.json" <<EOF
-{"product":"alan-host","version":"$VERSION","target":"$TARGET","binaries":["alan"]}
+make_release() {
+  local tag="$1" version="$2" target="aarch64-apple-darwin"
+  local dir="$TMP_DIR/releases/$tag" asset="alan-$version-$target.tar.gz"
+  mkdir -p "$dir"
+  cat > "$TMP_DIR/payload/manifest.json" <<EOF
+{"product":"alan-cli","version":"$version","target":"$target","binaries":["alan"]}
 EOF
-ASSET="alan-host-${VERSION}-${TARGET}.tar.gz"
-COPYFILE_DISABLE=1 tar -C "$TMP_DIR/payload" -czf "$REL_DIR/$ASSET" ./alan ./manifest.json
-GOOD_SHA="$(sha256_file "$REL_DIR/$ASSET")"
-printf '%s  %s\n' "$GOOD_SHA" "$ASSET" > "$REL_DIR/${ASSET}.sha256"
+  COPYFILE_DISABLE=1 tar -C "$TMP_DIR/payload" -czf "$dir/$asset" ./manifest.json ./alan
+  digest="$(sha256_file "$dir/$asset")"
+  sidecar="$dir/$asset.sha256"
+  printf '%s  %s\n' "$digest" "$asset" > "$sidecar"
+}
 
-OUT_DL="$TMP_DIR/out-dl/Resources/bin/alan"
-ALAN_BUNDLE_VERSION="$VERSION" \
-ALAN_BUNDLE_TARGET="$TARGET" \
-ALAN_BUNDLE_BASE_URL="file://$TMP_DIR/releases" \
-  "$FETCH_SCRIPT" --dest "$OUT_DL" >/dev/null
-test -x "$OUT_DL" || fail "downloaded alan binary is not executable"
-test "$("$OUT_DL" --version)" = "alan 0.1.11-test" || fail "downloaded alan output mismatch"
+echo "1. Checking executable override and capability failures..."
+ALAN_BUNDLE_BIN="$FAKE_BIN" stage
+ALAN_BUNDLE_BIN="$TMP_DIR/missing" reject "must be a regular file"
+touch "$TMP_DIR/non-exec"
+ALAN_BUNDLE_BIN="$TMP_DIR/non-exec" reject "not executable"
+sed 's/ --mount"/ --mounts"/' "$FAKE_BIN" > "$TMP_DIR/incomplete"
+chmod 755 "$TMP_DIR/incomplete"
+ALAN_BUNDLE_BIN="$TMP_DIR/incomplete" reject "missing --mount"
 
-OUT_PIN="$TMP_DIR/out-pin/Resources/bin/alan"
-ALAN_BUNDLE_VERSION="$VERSION" \
-ALAN_BUNDLE_TARGET="$TARGET" \
-ALAN_BUNDLE_SHA256="$GOOD_SHA" \
-ALAN_BUNDLE_BASE_URL="file://$TMP_DIR/releases" \
-  "$FETCH_SCRIPT" --dest "$OUT_PIN" >/dev/null
-test -x "$OUT_PIN" || fail "pinned-sha alan binary is not executable"
-
+echo "2. Checking default beta asset, sidecar and pinned SHA-256..."
+mkdir "$TMP_DIR/payload"
+cp "$FAKE_BIN" "$TMP_DIR/payload/alan"
+make_release beta 0.1.12-beta.20261215.180
+stage
 BAD_SHA="0000000000000000000000000000000000000000000000000000000000000000"
-if ALAN_BUNDLE_VERSION="$VERSION" \
-   ALAN_BUNDLE_TARGET="$TARGET" \
-   ALAN_BUNDLE_SHA256="$BAD_SHA" \
-   ALAN_BUNDLE_BASE_URL="file://$TMP_DIR/releases" \
-   "$FETCH_SCRIPT" --dest "$TMP_DIR/out-badpin/alan" >/dev/null 2>&1; then
-  fail "expected failure on mismatched ALAN_BUNDLE_SHA256"
-fi
-test ! -e "$TMP_DIR/out-badpin/alan" || fail "partial binary left behind after pinned SHA mismatch"
+printf '%s\n' "$BAD_SHA" > "$sidecar"
+reject "SHA-256 mismatch"
+ALAN_BUNDLE_SHA256="$digest" stage
+ALAN_BUNDLE_SHA256="$BAD_SHA" reject "SHA-256 mismatch"
+printf '%s  other.tar.gz\n' "$digest" > "$sidecar"
+reject "sidecar references"
 
-printf '%s  %s\n' "$BAD_SHA" "$ASSET" > "$REL_DIR/${ASSET}.sha256"
-if ALAN_BUNDLE_VERSION="$VERSION" \
-   ALAN_BUNDLE_TARGET="$TARGET" \
-   ALAN_BUNDLE_BASE_URL="file://$TMP_DIR/releases" \
-   "$FETCH_SCRIPT" --dest "$TMP_DIR/out-badsid/alan" >/dev/null 2>&1; then
-  fail "expected failure on mismatched .sha256 sidecar"
-fi
-test ! -e "$TMP_DIR/out-badsid/alan" || fail "partial binary left behind after sidecar mismatch"
+echo "3. Checking stable version and independent release tag override..."
+make_release v0.1.12 0.1.12
+ALAN_BUNDLE_VERSION=0.1.12 stage
+mv "$TMP_DIR/releases/v0.1.12" "$TMP_DIR/releases/candidate"
+ALAN_BUNDLE_TAG=candidate ALAN_BUNDLE_VERSION=0.1.12 stage
 
-echo "3. Testing symlink rejection inside archive..."
-mkdir -p "$TMP_DIR/symlink-payload"
-ln -s /bin/sh "$TMP_DIR/symlink-payload/alan"
-SYM_ARCHIVE="$REL_DIR/$ASSET"
-COPYFILE_DISABLE=1 tar -C "$TMP_DIR/symlink-payload" -czf "$SYM_ARCHIVE" ./alan
-SYM_SHA="$(sha256_file "$SYM_ARCHIVE")"
-printf '%s  %s\n' "$SYM_SHA" "$ASSET" > "$REL_DIR/${ASSET}.sha256"
-if ALAN_BUNDLE_VERSION="$VERSION" \
-   ALAN_BUNDLE_TARGET="$TARGET" \
-   ALAN_BUNDLE_BASE_URL="file://$TMP_DIR/releases" \
-   "$FETCH_SCRIPT" --dest "$TMP_DIR/out-sym/alan" >/dev/null 2>&1; then
-  fail "expected failure on symlinked ./alan in archive"
-fi
+echo "4. Rejecting checksum-valid legacy CLI and unsafe archives..."
+printf '#!/bin/sh\necho "unrecognized subcommand serve" >&2\nexit 2\n' > "$TMP_DIR/payload/alan"
+make_release v0.1.11 0.1.11
+ALAN_BUNDLE_VERSION=0.1.11 reject "alan host serve --help"
+rm "$TMP_DIR/payload/alan"
+ln -s /bin/sh "$TMP_DIR/payload/alan"
+make_release v0.1.12 0.1.12
+ALAN_BUNDLE_VERSION=0.1.12 reject "forbidden symlink/hardlink"
 
-echo "4. Testing generate-release-manifest.py bundled alan archive verification..."
+echo "5. Testing generate-release-manifest.py bundled alan archive verification..."
 make_m3_archive() {
   local dir="$1"
   local include_alan="$2"
