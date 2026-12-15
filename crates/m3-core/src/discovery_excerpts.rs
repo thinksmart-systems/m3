@@ -14,6 +14,8 @@
 //!   never read or mutate real workspace files.
 
 use crate::domain_types::Ticker;
+use crate::lake::LakeDb;
+use crate::lake_l1::LakeFilingRow;
 use crate::latent;
 use crate::store::{WorkspacePaths, now_ms, read_json, write_json_atomic};
 use anyhow::{Context, Result, ensure};
@@ -361,21 +363,79 @@ fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn detect_form_type(text: &str) -> &'static str {
-    let upper = text
-        .chars()
-        .take(2_000)
-        .collect::<String>()
-        .to_ascii_uppercase();
-    if upper.contains("FORM 10-Q") {
-        "10-Q"
-    } else if upper.contains("FORM 20-F") {
-        "20-F"
-    } else if upper.contains("FORM 8-K") {
-        "8-K"
-    } else {
-        "10-K"
+fn detect_explicit_form_type(text: &str) -> Option<&'static str> {
+    let mut stripped = String::with_capacity(2_048);
+    let mut in_tag = false;
+    for ch in text.chars().take(8_000) {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                stripped.push(' ');
+            }
+            _ if !in_tag => stripped.push(ch),
+            _ => {}
+        }
+        if stripped.len() >= 2_048 {
+            break;
+        }
     }
+    let normalized = stripped
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase();
+    if normalized.contains("FORM 10-K") {
+        Some("10-K")
+    } else if normalized.contains("FORM 10-Q") {
+        Some("10-Q")
+    } else if normalized.contains("FORM 20-F") {
+        Some("20-F")
+    } else if normalized.contains("FORM 8-K") {
+        Some("8-K")
+    } else {
+        None
+    }
+}
+
+fn sanitize_accession_stem(accession_no: &str) -> String {
+    accession_no
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn load_filing_metadata_by_stem(
+    paths: &WorkspacePaths,
+    cik: &str,
+) -> BTreeMap<String, LakeFilingRow> {
+    let mut map = BTreeMap::new();
+    let Ok(Some(db)) = LakeDb::open_read_only_if_exists(paths) else {
+        return map;
+    };
+    let digits: String = cik.chars().filter(|c| c.is_ascii_digit()).collect();
+    let padded = format!("{digits:0>10}");
+    let mut ciks = Vec::new();
+    for c in [cik.trim().to_owned(), padded, digits] {
+        if !c.is_empty() && !ciks.contains(&c) {
+            ciks.push(c);
+        }
+    }
+    for c in ciks {
+        if let Ok(rows) = db.list_filings_for_cik(&c, 50) {
+            for row in rows {
+                let stem = sanitize_accession_stem(&row.accession_no);
+                map.entry(stem).or_insert(row);
+            }
+        }
+    }
+    map
 }
 
 fn find_cached_filing_candidates(paths: &WorkspacePaths, cik: &str) -> Vec<PathBuf> {
@@ -447,7 +507,7 @@ pub fn load_primary_source_excerpt(
     paths: &WorkspacePaths,
     ticker: &str,
     cik: Option<&str>,
-    latest_filing_end: Option<&str>,
+    _latest_filing_end: Option<&str>,
     mode: DiscoveryMode,
 ) -> Result<ExcerptLookup> {
     let canonical = Ticker::parse(ticker).map_err(anyhow::Error::from)?;
@@ -455,18 +515,33 @@ pub fn load_primary_source_excerpt(
         return Ok(demo_excerpt_for(canonical.as_str()));
     }
 
-    let source_url = sec_edgar_company_url(cik);
+    let fallback_url = sec_edgar_company_url(cik);
     let Some(cik_raw) = cik.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(ExcerptLookup::Missing(MissingExcerpt {
             ticker: canonical.as_str().to_owned(),
-            source_url,
+            source_url: fallback_url,
             gap_reason:
                 "No SEC CIK available for this candidate; cannot locate local primary filing cache."
                     .to_owned(),
         }));
     };
 
-    let cached_files = find_cached_filing_candidates(paths, cik_raw);
+    let meta_by_stem = load_filing_metadata_by_stem(paths, cik_raw);
+    let mut cached_files = find_cached_filing_candidates(paths, cik_raw);
+    cached_files.sort_by(|a, b| {
+        let stem_a = a.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        let stem_b = b.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        let date_a = meta_by_stem
+            .get(stem_a)
+            .map(|r| r.filing_date.as_str())
+            .unwrap_or("");
+        let date_b = meta_by_stem
+            .get(stem_b)
+            .map(|r| r.filing_date.as_str())
+            .unwrap_or("");
+        date_b.cmp(date_a).then_with(|| b.cmp(a))
+    });
+
     for file_path in cached_files {
         let Ok(bytes) = read_bounded_file(&file_path, MAX_EXCERPT_FILE_BYTES) else {
             continue;
@@ -474,9 +549,46 @@ pub fn load_primary_source_excerpt(
         if bytes.is_empty() {
             continue;
         }
+        let stem = file_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown");
+        let meta = meta_by_stem.get(stem);
         let raw_text = String::from_utf8_lossy(&bytes).into_owned();
-        let form_type = detect_form_type(&raw_text);
-        let extracted = latent::extract_sec_sections(form_type, &raw_text);
+
+        let (extract_form, display_form, filing_period, source_url) = if let Some(row) = meta {
+            let period = row
+                .report_date
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    let fd = row.filing_date.trim();
+                    if fd.is_empty() {
+                        None
+                    } else {
+                        Some(format!("Filed {fd}"))
+                    }
+                })
+                .unwrap_or_else(|| format!("Period unknown (accession {})", row.accession_no));
+            let url = if row.filing_url.starts_with("http") {
+                Some(row.filing_url.clone())
+            } else {
+                fallback_url.clone()
+            };
+            (row.form.as_str(), row.form.clone(), period, url)
+        } else {
+            let detected = detect_explicit_form_type(&raw_text);
+            let extract_f = detected.unwrap_or("SEC");
+            let display_f = detected
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| "SEC Filing (unverified form)".to_owned());
+            let period = format!("Period unknown (cached accession {stem})");
+            (extract_f, display_f, period, fallback_url.clone())
+        };
+
+        let extracted = latent::extract_sec_sections(extract_form, &raw_text);
 
         // Prefer Item 1 / Item 7 / MD&A sections with real paragraph content.
         for sec in &extracted.sections {
@@ -509,16 +621,11 @@ pub fn load_primary_source_excerpt(
             } else {
                 format!("{} — {}", sec.section, sec.title)
             };
-            let filing_period = latest_filing_end
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| "Latest cached filing".to_owned());
 
             return Ok(ExcerptLookup::Available(PrimarySourceExcerpt {
                 ticker: canonical.as_str().to_owned(),
                 filing_period,
-                form_type: form_type.to_owned(),
+                form_type: display_form,
                 section_label,
                 excerpt_text,
                 surrounding_context,
@@ -531,7 +638,7 @@ pub fn load_primary_source_excerpt(
 
     Ok(ExcerptLookup::Missing(MissingExcerpt {
         ticker: canonical.as_str().to_owned(),
-        source_url,
+        source_url: fallback_url,
         gap_reason: "No locally cached SEC 10-K/10-Q filing text found for this company; open the SEC EDGAR link or sync filings first.".to_owned(),
     }))
 }
@@ -587,7 +694,7 @@ mod tests {
         match lookup {
             ExcerptLookup::Available(ex) => {
                 assert_eq!(ex.ticker, "COST");
-                assert_eq!(ex.filing_period, "2025-08-31");
+                assert!(ex.filing_period.contains("Period unknown"));
                 assert_eq!(ex.form_type, "10-K");
                 assert!(!ex.is_demo);
                 assert!(ex.excerpt_text.contains("Membership fees"));
@@ -597,6 +704,46 @@ mod tests {
                     ex.source_url
                         .as_deref()
                         .is_some_and(|u| u.contains("CIK=0000909832"))
+                );
+            }
+            ExcerptLookup::Missing(m) => panic!("expected available excerpt, got missing: {m:?}"),
+        }
+
+        // Record LakeDb filing metadata with an older report_date (2024-08-31) and verify
+        // we use the accession's real metadata instead of borrowing candidate's 2025-08-31.
+        let db = LakeDb::open(&paths).unwrap();
+        db.upsert_filings(&[LakeFilingRow {
+            accession_no: "0000909832-25-000042".to_owned(),
+            cik: cik.to_owned(),
+            ticker: "COST".to_owned(),
+            form: "10-K".to_owned(),
+            filing_date: "2024-10-09".to_owned(),
+            report_date: Some("2024-08-31".to_owned()),
+            primary_document: Some("cost-20240831.htm".to_owned()),
+            primary_doc_description: Some("10-K".to_owned()),
+            items_json: "[]".to_owned(),
+            filing_url: "https://www.sec.gov/Archives/edgar/data/909832/000090983225000042/cost-20240831.htm".to_owned(),
+            ingested_at_ms: 1_700_000_000_000,
+        }])
+        .unwrap();
+        drop(db);
+
+        let with_meta = load_primary_source_excerpt(
+            &paths,
+            "COST",
+            Some(cik),
+            Some("2025-08-31"),
+            DiscoveryMode::Workspace,
+        )
+        .unwrap();
+        match with_meta {
+            ExcerptLookup::Available(ex) => {
+                assert_eq!(ex.filing_period, "2024-08-31");
+                assert_eq!(ex.form_type, "10-K");
+                assert!(
+                    ex.source_url
+                        .as_deref()
+                        .is_some_and(|u| u.contains("cost-20240831.htm"))
                 );
             }
             ExcerptLookup::Missing(m) => panic!("expected available excerpt, got missing: {m:?}"),

@@ -173,6 +173,7 @@ fn b1_candidate_excerpt_open_question_and_deferral_persist_across_reload_without
     });
 
     let r_assert = reloaded_slot.clone();
+    let p5 = paths.clone();
     run_in_core(&mut core, 7, move || {
         let ds = r_assert.borrow().unwrap();
         let def = ds
@@ -184,6 +185,17 @@ fn b1_candidate_excerpt_open_question_and_deferral_persist_across_reload_without
         let qs = ds.open_questions_for("COST", false);
         assert_eq!(qs.len(), 1);
         assert_eq!(qs[0].question, "会员费上涨能否证明续费？");
+
+        // Typing a question draft for COST and switching to another company/mode clears the draft.
+        ds.question_draft.set("Draft for COST".to_owned());
+        ds.open_excerpt(
+            p5,
+            "QHMS".to_owned(),
+            Some("0009000001".to_owned()),
+            None,
+            true,
+        );
+        assert!(ds.question_draft.get_untracked().is_empty());
     });
 
     // Watchlist MUST remain untouched (deferral never becomes a watchlist rejection).

@@ -141,6 +141,11 @@ impl DiscoveryStore {
     ) {
         let epoch = self.workspace_epoch.get_untracked();
         let next_gen = self.excerpt_gen.get_untracked().wrapping_add(1);
+        let prev_ticker = self.selected_ticker.get_untracked();
+        let prev_demo = self.selected_demo_mode.get_untracked();
+        if prev_ticker.as_deref() != Some(ticker.as_str()) || prev_demo != demo_mode {
+            self.question_draft.set(String::new());
+        }
         self.excerpt_gen.set(next_gen);
         self.selected_ticker.set(Some(ticker.clone()));
         self.selected_demo_mode.set(demo_mode);
