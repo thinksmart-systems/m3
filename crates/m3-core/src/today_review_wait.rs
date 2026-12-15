@@ -409,13 +409,17 @@ pub(super) fn evaluate_active_waits(
                 });
             }
             Some((source_id, source_rev, evidence)) => {
+                let current_pv = valuation_by_ticker
+                    .get(&rec.ticker)
+                    .map(|h| h.current_version)
+                    .unwrap_or(parsed.plan_version);
                 let reopen_key = build_item_key(
                     reopen_kind,
                     &rec.ticker,
                     &source_id,
                     &source_rev,
                     parsed.judgment_version,
-                    parsed.plan_version,
+                    current_pv,
                 );
                 let resolution = ledger.resolutions.get(&reopen_key).cloned();
                 let already_handled = resolution.is_some();
@@ -453,7 +457,7 @@ pub(super) fn evaluate_active_waits(
                         source_id,
                         source_revision: source_rev,
                         judgment_version: parsed.judgment_version,
-                        plan_version: parsed.plan_version,
+                        plan_version: current_pv,
                         condition_outcome: reopen_outcome,
                         headline: format!(
                             "{} wait condition met ({})",
