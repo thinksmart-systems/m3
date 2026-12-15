@@ -106,7 +106,33 @@ m3 today resolve <ITEM_KEY> --action maintain|revise|reject|wait --note "复查�
 m3 companion verify ABC --scope-file scope.json --response-file response.json
 m3 companion show ABC
 m3 companion clear-chat ABC
+
+# 17. 经营前提复查（离线，命中条件时默认暂停该公司的等待计划）
+m3 monitor define QHMS --id renewal --description "同口径老会员续费率稳定" --metric custom:member_renewal_rate --op drops:2
+m3 monitor define QHMS --id earnings --description "保守情形每股股东盈余至少为 3" --metric owner_earnings_per_share --op lt --threshold 3 --linked-judgment-version 1
+m3 monitor list QHMS
+m3 monitor check QHMS --input-file disclosures.json --no-pause-plan
+m3 monitor check QHMS --input-file disclosures.json
 ```
+
+#### `m3 monitor` 经营前提与披露证据
+
+`define` 向 `workbench/operating_conditions/<TICKER>.json` 追加条件，同一公司不可重用 ID。`--linked-judgment-version` 可选，仅记录本人提供的版本号，不核验或修改本人判断。`list` 返回 `data.conditions`。
+
+- `--metric` 支持 `owner_earnings_per_share`、`roic`、`gross_margin`、`capex_to_ocf`、`net_debt_to_ebit`、`share_count_dilution_pct` 和 `custom:<名称>`。阈值与观测值须使用相同单位和口径，程序不换算百分比。
+- `--op lt|lte|gt|gte` 分别在最新值小于、小于等于、大于、大于等于 `--threshold` 时触发复查。`drops:N` 不填阈值，要求最近 N+1 个相邻财期的值逐期严格下降，N 为 1 至 255。
+- `--input-file` 接收本次检查所需的完整 JSON 数组。内置指标用字符串，自定义指标用下例对象。示例为虚构数据，实际使用须提供原件引用与 64 位十六进制 SHA-256。命令检查格式，不下载或鉴定原件。
+
+```json
+[
+  {"ticker":"QHMS","metric":"owner_earnings_per_share","fiscal_period":"FY2024","disclosed_at_date":"2025-03-01","value":"2.9","source_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","source_ref":"FY2024 annual report p.42"},
+  {"ticker":"QHMS","metric":{"custom_disclosed_metric":{"name":"member_renewal_rate"}},"fiscal_period":"FY2024","disclosed_at_date":"2025-03-01","value":null,"source_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","source_ref":"FY2024 annual report p.18"}
+]
+```
+
+每项指标使用同一财期频率，如 `FY2024` 或 `2024-Q1`。按财期排序，忽略检查当天（UTC）之后的披露。同一指标同一期只提供一条。公司不符、日期或摘要无效、重复财期或混合频率会使整次检查失败。金额和比率支持十进制字符串或 JSON 数字。未披露时请显式提供该期的 `null`，避免历史值被当作最新披露。
+
+`data.results[]` 按条件 ID 返回 `verdict.status`。上例每股股东盈余为 `premise_challenged`，可对照旧假设、阈值、最新值和出处复核。续费率为 `needs_manual_verification`，缺指标、缺值或连续期证据不足均须人工核对。证据充分且未触发时为 `intact`。仅挑战会调用暂停操作，`data.paused_plan_version` 标识暂停后的版本。重复检查不会重复暂停，也不会自动恢复旧计划。`--no-pause-plan` 只读预览。
 
 #### `m3 companion` 离线契约
 

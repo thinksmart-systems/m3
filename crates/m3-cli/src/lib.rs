@@ -5,6 +5,7 @@ mod discovery_cmd;
 mod evidence_cmd;
 mod help;
 pub mod mcp;
+mod monitor_cmd;
 mod storage_cmd;
 mod study_cmd;
 mod today_cmd;
@@ -136,8 +137,7 @@ pub fn run_cli_args(args: &[String]) -> Result<i32> {
     if let Some(standalone) = run_standalone(&forwarded) {
         return Ok(print_cli_result(standalone, format));
     }
-    let repo_root = store::resolve_repo_root()?;
-    let paths = WorkspacePaths::from_root(repo_root);
+    let paths = WorkspacePaths::from_root(store::resolve_repo_root()?);
     Ok(print_cli_result(run(&paths, &forwarded), format))
 }
 
@@ -173,9 +173,8 @@ fn print_cli_result(result: Result<serde_json::Value>, format: OutputFormat) -> 
 /// Execute workspace-independent CLI subcommands (`version`, `workspace`, `update`, `doctor`, `app`, `alan status|test`).
 /// Returns `None` if the subcommand requires an initialized M3 workspace.
 pub fn run_standalone(args: &[String]) -> Option<Result<serde_json::Value>> {
-    let sub = args.first().map(String::as_str)?;
-    let rest = args.get(1..).unwrap_or(&[]);
-    match sub {
+    let (sub, rest) = args.split_first()?;
+    match sub.as_str() {
         "version" => Some(cmd_version(rest)),
         "workspace" => Some(cmd_workspace(rest)),
         "update" => Some(cmd_update(rest)),
@@ -223,6 +222,7 @@ pub fn run(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value>
         "evidence" => evidence_cmd::cmd_evidence(paths, rest),
         "understanding" => understanding_cmd::cmd_understanding(paths, rest),
         "valuation" => valuation_plan_cmd::cmd_valuation(paths, rest),
+        "monitor" => monitor_cmd::cmd_monitor(paths, rest),
         "study" => study_cmd::cmd_study(paths, rest),
         "today" => today_cmd::cmd_today(paths, rest),
         "companion" => companion_cmd::cmd_companion(paths, rest),
