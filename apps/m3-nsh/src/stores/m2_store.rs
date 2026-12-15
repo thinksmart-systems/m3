@@ -43,6 +43,7 @@ pub struct M2Store {
     pub today_review_loading: Signal<bool>,
     pub today_review_error: Signal<Option<String>>,
     today_review_gen: Signal<u64>,
+    workspace_epoch: Signal<u64>,
 }
 
 impl Default for M2Store {
@@ -78,6 +79,7 @@ impl M2Store {
             today_review_loading: signal(false),
             today_review_error: signal(None),
             today_review_gen: signal(0),
+            workspace_epoch: signal(0),
         }
     }
 
@@ -103,6 +105,8 @@ impl M2Store {
 
         self.today_review_gen
             .set(self.today_review_gen.get_untracked().wrapping_add(1));
+        self.workspace_epoch
+            .set(self.workspace_epoch.get_untracked().wrapping_add(1));
         self.today_review.set(None);
         self.today_review_error.set(None);
         self.today_review_loading.set(false);
@@ -127,7 +131,8 @@ impl M2Store {
             self.discovery_loading.set(false);
             return;
         }
-        self.refresh_discovery(paths, universe_syncing, offline_reason);
+        self.refresh_discovery(paths.clone(), universe_syncing, offline_reason);
+        self.refresh_today_review_guarded(paths, universe_syncing, inbox_catching_up);
     }
 
     /// Loads the read-only P1 discovery feed off-thread without creating or mutating any
@@ -356,6 +361,9 @@ impl M2Store {
 
     /// Persists an owner resolution (`Maintain`, `Revise`, `Reject`, `WaitNextFiling`) for a P4
     /// Today review item off-thread and refreshes the queue on success.
+    ///
+    /// Guarded by `workspace_epoch` (not `today_review_gen`) so overlapping resolutions or
+    /// refreshes within the same workspace never drop a write completion or error.
     #[allow(clippy::too_many_arguments)]
     pub fn resolve_today_item(
         self,
@@ -367,7 +375,7 @@ impl M2Store {
         universe_syncing: bool,
         inbox_catching_up: bool,
     ) {
-        let expected_gen = self.today_review_gen.get_untracked();
+        let expected_epoch = self.workspace_epoch.get_untracked();
         let refresh_paths = paths.clone();
         run_blocking_result(
             move || {
@@ -377,7 +385,7 @@ impl M2Store {
                 .map_err(|err| format!("{err:#}"))
             },
             move |res| {
-                if self.today_review_gen.get_untracked() != expected_gen {
+                if self.workspace_epoch.get_untracked() != expected_epoch {
                     return;
                 }
                 match res {

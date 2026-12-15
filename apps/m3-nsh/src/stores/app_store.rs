@@ -561,7 +561,6 @@ impl AppStore {
             onboarding_completed: signal(initial_onboarding_completed),
             landing_onboarding_open: signal(false),
             landing_onboarding_step: signal(OnboardingStep::WelcomeConcepts),
-
             reports: signal_with(Vec::new(), SignalEquals::Never),
             journal: signal_with(default_journal, SignalEquals::Never),
             budget_config: signal_with(initial_budget.clone(), SignalEquals::Never),
@@ -574,7 +573,6 @@ impl AppStore {
             sort_col: signal(SortCol::Default),
             sort_asc: signal(false),
             baskets_cursor_index: signal(0),
-
             selected_ticker: signal(String::new()),
             selected_dossier: signal_with(None, SignalEquals::Never),
             selected_history_wk: signal_with(None, SignalEquals::Never),
@@ -589,7 +587,6 @@ impl AppStore {
             selected_research_runs: signal_with(Vec::new(), SignalEquals::Never),
             selected_peers: signal_with(None, SignalEquals::Never),
             selected_similar_hits: signal_with(Vec::new(), SignalEquals::Never),
-
             deep_research_running: signal(false),
             deep_research_ticker: signal(None),
             deep_research_run_id: signal(None),
@@ -2853,6 +2850,9 @@ impl AppStore {
             return;
         }
         let paths = self.paths.get_untracked();
+        let catching_up = self.inbox_catching_up.get_untracked();
+        self.m2
+            .refresh_today_review_guarded(paths.clone(), false, catching_up);
         let l = self.lang.get_untracked();
         match LakeDb::open_read_only_if_exists(&paths) {
             Ok(None) => {

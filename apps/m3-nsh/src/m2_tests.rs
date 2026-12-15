@@ -469,5 +469,43 @@ fn m2_today_review_loads_honest_coverage_and_persists_owner_resolution() {
         TodayQuietState::CoverageIncomplete { .. }
     ));
 
+    // 5. Overlapping resolutions on the same workspace must NOT drop each other when refresh
+    // increments `today_review_gen` (guarded by `workspace_epoch` instead).
+    let m2_overlap = m2_slot.clone();
+    let p_ov1 = paths.clone();
+    let p_ov2 = paths.clone();
+    run_in_core(&mut core, 24, move || {
+        let m2 = m2_overlap.borrow().unwrap();
+        m2.resolve_today_item(
+            p_ov1,
+            "operating_change:QHMS:10-K-A:rev1:jv0:pv0".to_owned(),
+            "QHMS".to_owned(),
+            ReviewResolution::Maintain,
+            "overlap-1".to_owned(),
+            false,
+            false,
+        );
+        m2.resolve_today_item(
+            p_ov2,
+            "operating_change:QHMS:10-K-B:rev1:jv0:pv0".to_owned(),
+            "QHMS".to_owned(),
+            ReviewResolution::Revise,
+            "overlap-2".to_owned(),
+            false,
+            false,
+        );
+    });
+    let p_poll = paths.clone();
+    pump_until(&mut core, move |_| {
+        today_review::load_today_review_ledger(&p_poll)
+            .map(|l| {
+                l.resolutions
+                    .contains_key("operating_change:QHMS:10-K-A:rev1:jv0:pv0")
+                    && l.resolutions
+                        .contains_key("operating_change:QHMS:10-K-B:rev1:jv0:pv0")
+            })
+            .unwrap_or(false)
+    });
+
     let _ = fs::remove_dir_all(&paths.repo_root);
 }
