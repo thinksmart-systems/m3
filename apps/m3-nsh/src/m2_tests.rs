@@ -548,3 +548,147 @@ fn m2_today_review_loads_honest_coverage_and_persists_owner_resolution() {
 
     let _ = fs::remove_dir_all(&paths.repo_root);
 }
+
+#[test]
+fn a4_today_comparison_open_close_preserves_focus_keeps_unresolved_and_guards_stale_actions() {
+    let paths = temp_empty_workspace("a4_compare_drawer");
+    let _ = understanding::confirm_understanding(
+        &paths,
+        &ConfirmUnderstandingRequest {
+            ticker: "QHMS".to_owned(),
+            expected_version: 0,
+            origin: JudgmentOrigin::HumanDirect,
+            understanding: UnderstandingLevel::Understood,
+            willing_to_own: OwnershipWillingness::Yes,
+            notes: SixQuestionNotes {
+                how_it_makes_money: "Membership fees".to_owned(),
+                why_customers_stay: "High renewal".to_owned(),
+                why_competitors_cant_replace: "Scale".to_owned(),
+                where_cash_goes: "Store expansion".to_owned(),
+                management_trust: "Aligned".to_owned(),
+                falsification_facts: vec!["Renewal < 85%".to_owned()],
+                next_question: Some("Verify Q3 renewal rate footnote".to_owned()),
+                ..SixQuestionNotes::default()
+            },
+            change_summary: "v1 confirm".to_owned(),
+            evidence_snapshot_id: None,
+        },
+    )
+    .unwrap();
+
+    let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
+    let m2_slot: Rc<RefCell<Option<M2Store>>> = Rc::new(RefCell::new(None));
+
+    let m2_init = m2_slot.clone();
+    let p1 = paths.clone();
+    run_in_core(&mut core, 1, move || {
+        let (_owner, m2) = create_root(M2Store::new);
+        m2.refresh_today_review(p1);
+        *m2_init.borrow_mut() = Some(m2);
+    });
+
+    // Wait for Today review queue to load with QHMS pending item.
+    let m2_poll = m2_slot.clone();
+    pump_until(&mut core, move |c| {
+        let ready = Rc::new(RefCell::new(false));
+        let r = ready.clone();
+        let m2 = m2_poll.borrow().unwrap();
+        run_in_core(c, 2, move || {
+            *r.borrow_mut() = !m2.today_review_loading.get_untracked()
+                && m2
+                    .today_review
+                    .get_untracked()
+                    .is_some_and(|q| q.pending_items.iter().any(|i| i.ticker == "QHMS"));
+        });
+        *ready.borrow()
+    });
+
+    // Open comparison drawer for QHMS pending item.
+    let item_slot: Rc<RefCell<Option<today_review::TodayReviewItem>>> = Rc::new(RefCell::new(None));
+    let m2_open = m2_slot.clone();
+    let item_save = item_slot.clone();
+    let p2 = paths.clone();
+    run_in_core(&mut core, 3, move || {
+        let m2 = m2_open.borrow().unwrap();
+        let queue = m2.today_review.get_untracked().unwrap();
+        let item = queue
+            .pending_items
+            .iter()
+            .find(|i| i.ticker == "QHMS")
+            .unwrap()
+            .clone();
+        *item_save.borrow_mut() = Some(item.clone());
+        m2.open_today_comparison(p2, item);
+    });
+
+    let m2_cmp_poll = m2_slot.clone();
+    pump_until(&mut core, move |c| {
+        let ready = Rc::new(RefCell::new(false));
+        let r = ready.clone();
+        let m2 = m2_cmp_poll.borrow().unwrap();
+        run_in_core(c, 4, move || {
+            *r.borrow_mut() = !m2.today_compare_loading.get_untracked()
+                && m2.today_compare_data.get_untracked().is_some();
+        });
+        *ready.borrow()
+    });
+
+    // Verify loaded comparison + close preserves focus & keeps item unresolved + rejects stale action.
+    let m2_verify = m2_slot.clone();
+    let item_read = item_slot.clone();
+    let p3 = paths.clone();
+    run_in_core(&mut core, 5, move || {
+        let m2 = m2_verify.borrow().unwrap();
+        let item = item_read.borrow().as_ref().unwrap().clone();
+        let cmp = m2.today_compare_data.get_untracked().unwrap();
+        assert_eq!(cmp.ticker, "QHMS");
+        assert_eq!(cmp.bound_judgment_version, 1);
+        assert_eq!(
+            cmp.historical_judgment.as_ref().unwrap().how_it_makes_money,
+            "Membership fees"
+        );
+
+        // Stale/wrong-ticker comparison action must be rejected without writing.
+        let mut wrong_cmp = cmp.clone();
+        wrong_cmp.ticker = "OTHER".to_owned();
+        let idle = nsh_core::prelude::signal(false);
+        assert!(
+            m2.resolve_from_today_comparison(
+                p3.clone(),
+                wrong_cmp,
+                ReviewResolution::Maintain,
+                String::new(),
+                idle,
+                idle,
+            )
+            .is_err()
+        );
+
+        // Closing drawer preserves focus on the same item and keeps it unresolved.
+        m2.close_today_comparison();
+        assert_eq!(m2.today_compare_item_key.get_untracked(), None);
+        assert_eq!(
+            m2.today_compare_focused_key.get_untracked().as_deref(),
+            Some(item.item_key.as_str())
+        );
+
+        // Resolving from a closed/stale drawer must also be rejected.
+        assert!(
+            m2.resolve_from_today_comparison(
+                p3,
+                cmp,
+                ReviewResolution::Maintain,
+                String::new(),
+                idle,
+                idle,
+            )
+            .is_err()
+        );
+    });
+
+    // Confirm nothing was written to workbench/today_reviews.json.
+    let ledger = today_review::load_today_review_ledger(&paths).unwrap();
+    assert!(ledger.resolutions.is_empty());
+
+    let _ = fs::remove_dir_all(&paths.repo_root);
+}

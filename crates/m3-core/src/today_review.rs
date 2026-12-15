@@ -31,6 +31,14 @@ use crate::valuation_plan::{
     self, SaveValuationPlanRequest, ValuationPlanVersion, ValuationScenarioInput, WaitingTrigger,
 };
 
+#[path = "today_review_compare.rs"]
+mod compare;
+pub use compare::{
+    BoundEvidenceSnapshotMeta, HistoricalJudgmentSnapshot, HistoricalValuationSnapshot,
+    NewFactSummary, TodayEvidenceComparison, load_today_evidence_comparison,
+    verify_comparison_action_guard,
+};
+
 #[path = "today_review_coverage.rs"]
 mod coverage;
 pub use coverage::{
