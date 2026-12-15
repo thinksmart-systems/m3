@@ -6,6 +6,7 @@ mod evidence_cmd;
 mod help;
 pub mod mcp;
 mod storage_cmd;
+mod study_cmd;
 mod today_cmd;
 mod understanding_cmd;
 mod valuation_plan_cmd;
@@ -222,6 +223,7 @@ pub fn run(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value>
         "evidence" => evidence_cmd::cmd_evidence(paths, rest),
         "understanding" => understanding_cmd::cmd_understanding(paths, rest),
         "valuation" => valuation_plan_cmd::cmd_valuation(paths, rest),
+        "study" => study_cmd::cmd_study(paths, rest),
         "today" => today_cmd::cmd_today(paths, rest),
         "companion" => companion_cmd::cmd_companion(paths, rest),
         "start" => cmd_start(paths),
