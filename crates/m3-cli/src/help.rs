@@ -131,7 +131,7 @@ COMMANDS:
     valuation         Deterministic valuation scenarios, willing price, and waiting plans
     monitor           Check operating premises against disclosures and pause challenged plans
     today             Daily review queue: operating changes first, dedup, and honest quiet state
-    companion         Verify approved excerpts offline and review Alan findings (P5)
+    companion         Verify excerpts, review findings and run mock evaluations offline (P5)
     add               Add or update a company in your Circle watchlist
     journal           List or record paper decision journal entries
     industry          List or inspect Industry Research Studio profiles
@@ -730,7 +730,10 @@ USAGE:
   m3 companion show <TICKER>
   m3 companion clear-chat <TICKER>
   m3 companion verify <TICKER> --scope-file <PATH> --response-file <PATH>
+  m3 companion eval --mock
 
+  eval        Replay three first-read cases with per-dimension gates
+              MockPipelineOnly tests grading mechanics. Real model quality remains unverified.
   verify      Check structured JSON and save only completed findings and chat
   show        Read saved findings and chat
   clear-chat  Remove chat only, preserving findings and owner judgment
