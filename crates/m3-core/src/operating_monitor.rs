@@ -6,6 +6,9 @@ use crate::{
     store, valuation_plan,
 };
 
+#[path = "operating_monitor_provenance.rs"]
+mod provenance;
+
 mod serde_decimal_str {
     use super::parse_decimal_token;
     use rust_decimal::Decimal;
@@ -134,6 +137,21 @@ pub struct MetricObservation {
     pub value: Option<Decimal>,
     pub source_sha256: String,
     pub source_ref: String,
+    /// Optional filing version or SEC accession number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filing_version: Option<String>,
+    /// Optional measurement unit (e.g. `"percent"`, `"ratio"`, `"usd_per_share"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// Optional denominator or basis (e.g. `"existing_members"`, `"all_members"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denominator: Option<String>,
+    /// Optional comparability/definition identifier (e.g. `"same_cohort_renewal_v1"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_id: Option<String>,
+    /// Optional owner-entered original manual wording preserved verbatim on verification notices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -535,6 +553,9 @@ fn observations_by_metric<'a>(
 }
 
 fn evaluate(
+    paths: &WorkspacePaths,
+    provenance: &provenance::ProvenanceIndex,
+    ticker: &str,
     condition: &OperatingCondition,
     series: Option<&Series<'_>>,
 ) -> OperatingConditionVerdict {
@@ -547,16 +568,37 @@ fn evaluate(
     let Some((&latest_period, latest)) = rows.next() else {
         return manual("metric not disclosed as of check date");
     };
+    if let Err(reason) = provenance.verify_observation(paths, ticker, latest) {
+        return manual(&reason);
+    }
     let Some(observed_value) = latest.value else {
         return manual("latest value missing");
     };
     let challenged = match (condition.op, condition.threshold) {
-        (ComparisonOp::LessThan, Some(t)) => observed_value < t,
-        (ComparisonOp::LessThanOrEqual, Some(t)) => observed_value <= t,
-        (ComparisonOp::GreaterThan, Some(t)) => observed_value > t,
-        (ComparisonOp::GreaterThanOrEqual, Some(t)) => observed_value >= t,
+        (
+            ComparisonOp::LessThan
+            | ComparisonOp::LessThanOrEqual
+            | ComparisonOp::GreaterThan
+            | ComparisonOp::GreaterThanOrEqual,
+            Some(t),
+        ) => {
+            if let Some((_, prev)) = rows.next()
+                && let Some(reason) =
+                    provenance::check_series_comparability(&condition.metric, &[*prev, *latest])
+            {
+                return manual(&reason);
+            }
+            match condition.op {
+                ComparisonOp::LessThan => observed_value < t,
+                ComparisonOp::LessThanOrEqual => observed_value <= t,
+                ComparisonOp::GreaterThan => observed_value > t,
+                ComparisonOp::GreaterThanOrEqual => observed_value >= t,
+                ComparisonOp::DropsConsecutivePeriods { .. } => false,
+            }
+        }
         (ComparisonOp::DropsConsecutivePeriods { periods }, _) => {
             let (mut period, mut value) = (latest_period, observed_value);
+            let mut window: Vec<&MetricObservation> = vec![*latest];
             let mut dropping = true;
             for _ in 0..periods {
                 let Some((&previous, row)) = rows.next() else {
@@ -565,11 +607,20 @@ fn evaluate(
                 if !period.follows(previous) {
                     return manual("gap in fiscal history");
                 }
+                if let Err(reason) = provenance.verify_observation(paths, ticker, row) {
+                    return manual(&reason);
+                }
                 let Some(prior) = row.value else {
                     return manual("missing value in comparison window");
                 };
+                window.push(*row);
                 dropping &= value < prior;
                 (period, value) = (previous, prior);
+            }
+            window.reverse();
+            if let Some(reason) = provenance::check_series_comparability(&condition.metric, &window)
+            {
+                return manual(&reason);
             }
             dropping
         }
@@ -611,11 +662,18 @@ pub fn evaluate_operating_conditions_with_options(
     let ticker = Ticker::parse(ticker)?.into_inner();
     let conditions = list_operating_conditions(paths, &ticker)?;
     let understanding_rec = crate::understanding::load_understanding(paths, &ticker)?;
+    let provenance_index = provenance::ProvenanceIndex::load(paths)?;
     let all = observations_by_metric(&ticker, observations, now_ms)?;
     let mut results = Vec::new();
     let mut challenged = Vec::new();
     for condition in conditions {
-        let verdict = evaluate(&condition, all.get(&condition.metric));
+        let verdict = evaluate(
+            paths,
+            &provenance_index,
+            &ticker,
+            &condition,
+            all.get(&condition.metric),
+        );
         let stale_judgment_link_note = condition.linked_judgment_version.and_then(|ver| {
             let still_active = understanding_rec
                 .as_ref()
@@ -676,6 +734,53 @@ mod tests {
 
     const NOW: u64 = 1_735_689_600_000; // 2025-01-01 UTC
 
+    fn seed_verified_evidence(
+        paths: &WorkspacePaths,
+        ticker: &str,
+        raw_sha256: &str,
+    ) -> Result<String> {
+        let report = crate::model::MungerReport {
+            schema_version: crate::calculator::REPORT_SCHEMA_VERSION,
+            computed_at_ms: NOW,
+            ticker: ticker.to_ascii_uppercase(),
+            name: format!("{ticker} Corp."),
+            bucket: crate::model::Bucket::Core,
+            source: crate::model::DataSource::SecEdgar,
+            cik: None,
+            currency: "USD".into(),
+            circle: "Test".into(),
+            too_hard_reason: None,
+            assumptions: crate::model::ValuationAssumptions {
+                multiple_low: Decimal::from(15),
+                multiple_high: Decimal::from(18),
+                target_return_pct: Decimal::from(10),
+                expected_growth_pct: Decimal::from(6),
+                strike_price_override: None,
+            },
+            price: None,
+            raw_sha256: Some(raw_sha256.to_owned()),
+            latest_filing_end: Some("2024-12-31".into()),
+            annual_rows: Vec::new(),
+            ttm_row: None,
+            latest_ytd: None,
+            roic_5y_avg_pct: None,
+            roic_5y_stddev_pct: None,
+            gross_margin_5y_avg_pct: None,
+            gross_margin_5y_stddev_pct: None,
+            share_change_3y_pct: None,
+            share_change_5y_pct: None,
+            net_debt: None,
+            net_debt_to_owner_earnings: None,
+            fy_valuation: None,
+            ttm_valuation: None,
+            warnings: Vec::new(),
+            status: crate::model::StrikeZoneStatus::Wait,
+            provenance_summary: Vec::new(),
+        };
+        let snap = crate::evidence_snapshot::capture_evidence_snapshot(paths, &report)?;
+        Ok(snap.snapshot_id)
+    }
+
     fn workspace() -> Result<WorkspacePaths> {
         let paths = WorkspacePaths::from_root(store::atomic_temp_path(
             &std::env::temp_dir().join("m3-monitor"),
@@ -694,6 +799,7 @@ mod tests {
                 formula_description: None,
             },
         )?;
+        let _ = seed_verified_evidence(&paths, "QHMS", &"a1".repeat(32))?;
         Ok(paths)
     }
 
@@ -724,6 +830,11 @@ mod tests {
             value: value.map(Decimal::from),
             source_ref: format!("report/{period}"),
             source_sha256: "a1".repeat(32),
+            filing_version: None,
+            unit: None,
+            denominator: None,
+            definition_id: None,
+            manual_note: None,
         }
     }
 
@@ -998,6 +1109,7 @@ mod tests {
 
         // Trigger an active challenge while `eligible_ver` is still active so `active_challenges`
         // is populated before revocation.
+        let _ = seed_verified_evidence(&p, "QHMS", &"cd".repeat(32))?;
         let active_challenge_report = evaluate_operating_conditions(
             &p,
             "QHMS",
@@ -1009,6 +1121,11 @@ mod tests {
                 value: Some(Decimal::from(75)),
                 source_sha256: "cd".repeat(32),
                 source_ref: "FY2023 10-K".into(),
+                filing_version: None,
+                unit: None,
+                denominator: None,
+                definition_id: None,
+                manual_note: None,
             }],
             NOW,
         )?;
@@ -1067,6 +1184,7 @@ mod tests {
         )?;
         assert!(!fresh_plan.waiting_plan.needs_review);
 
+        let _ = seed_verified_evidence(&p, "QHMS", &"ab".repeat(32))?;
         let report = evaluate_operating_conditions(
             &p,
             "QHMS",
@@ -1078,6 +1196,11 @@ mod tests {
                 value: Some(Decimal::from(80)),
                 source_sha256: "ab".repeat(32),
                 source_ref: "FY2024 10-K".into(),
+                filing_version: None,
+                unit: None,
+                denominator: None,
+                definition_id: None,
+                manual_note: None,
             }],
             NOW,
         )?;
@@ -1109,6 +1232,236 @@ mod tests {
                 .is_some()
         );
         assert!(!empty_after_stale.challenged_history.is_empty());
+
+        fs::remove_dir_all(p.repo_root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a2_unverified_provenance_and_comparability_mismatches_never_pause_plan() -> Result<()> {
+        let p = workspace()?;
+        let metric = CustomDisclosedMetric {
+            name: "member_renewal_rate".into(),
+        };
+        define_operating_condition(
+            &p,
+            condition(metric.clone(), DropsConsecutivePeriods { periods: 2 }, None),
+        )?;
+
+        // 1. Exact audit repro: fabricated all-zero SHA-256 + `nonexistent` source_ref ->
+        //    NeedsManualVerification (preserving manual_note), plan stays v1 (NOT paused),
+        //    active_challenges empty!
+        let fabricated_rows =
+            [("FY2022", 92), ("FY2023", 91), ("FY2024", 90)].map(|(period, val)| {
+                MetricObservation {
+                    ticker: "QHMS".into(),
+                    metric: metric.clone(),
+                    fiscal_period: period.into(),
+                    disclosed_at_date: "2024-12-31".into(),
+                    value: Some(Decimal::from(val)),
+                    source_sha256: "00".repeat(32),
+                    source_ref: "nonexistent".into(),
+                    filing_version: None,
+                    unit: Some("percent".into()),
+                    denominator: Some("existing_members".into()),
+                    definition_id: Some("same_cohort_v1".into()),
+                    manual_note: Some("Owner copied from earnings slides".into()),
+                }
+            });
+        let fab_report = evaluate_operating_conditions(&p, "QHMS", &fabricated_rows, NOW)?;
+        assert_eq!(fab_report.paused_plan_version, None);
+        assert!(fab_report.active_challenges.is_empty());
+        assert!(matches!(
+            &fab_report.results[0].verdict,
+            NeedsManualVerification { reason, .. }
+                if reason.contains("all-zero") && reason.contains("Owner copied from earnings slides")
+        ));
+        assert_plan(&p, false)?;
+
+        // 2. Wrong-ticker verified evidence snapshot (MSFT snapshot used for QHMS) ->
+        //    NeedsManualVerification naming MSFT, NO pause!
+        let msft_sha = "f0".repeat(32);
+        let msft_snap_id = seed_verified_evidence(&p, "MSFT", &msft_sha)?;
+        let wrong_ticker_rows =
+            [("FY2022", 92), ("FY2023", 91), ("FY2024", 90)].map(|(period, val)| {
+                MetricObservation {
+                    ticker: "QHMS".into(),
+                    metric: metric.clone(),
+                    fiscal_period: period.into(),
+                    disclosed_at_date: "2024-12-31".into(),
+                    value: Some(Decimal::from(val)),
+                    source_sha256: msft_sha.clone(),
+                    source_ref: msft_snap_id.clone(),
+                    filing_version: None,
+                    unit: Some("percent".into()),
+                    denominator: Some("existing_members".into()),
+                    definition_id: Some("same_cohort_v1".into()),
+                    manual_note: None,
+                }
+            });
+        let wrong_report = evaluate_operating_conditions(&p, "QHMS", &wrong_ticker_rows, NOW)?;
+        assert_eq!(wrong_report.paused_plan_version, None);
+        assert!(wrong_report.active_challenges.is_empty());
+        assert!(matches!(
+            &wrong_report.results[0].verdict,
+            NeedsManualVerification { reason, .. } if reason.contains("MSFT")
+        ));
+        assert_plan(&p, false)?;
+
+        // 3. Unit mismatch (`percent` 92 vs `ratio` 0.91) with verified QHMS provenance ->
+        //    NeedsManualVerification, NO pause!
+        let mut mixed_units = [
+            row(&metric, "FY2022", Some(92)),
+            row(&metric, "FY2023", Some(91)),
+            row(&metric, "FY2024", Some(90)),
+        ];
+        mixed_units[0].unit = Some("percent".into());
+        mixed_units[1].unit = Some("ratio".into());
+        mixed_units[1].value = Some(Decimal::new(91, 2));
+        mixed_units[2].unit = Some("ratio".into());
+        mixed_units[2].value = Some(Decimal::new(90, 2));
+        let unit_report = evaluate_operating_conditions(&p, "QHMS", &mixed_units, NOW)?;
+        assert_eq!(unit_report.paused_plan_version, None);
+        assert!(matches!(
+            &unit_report.results[0].verdict,
+            NeedsManualVerification { reason, .. } if reason.contains("non-comparable units")
+        ));
+        assert_plan(&p, false)?;
+
+        // 4. Denominator/basis change (`existing_members` -> `all_members`) & definition_id change ->
+        //    NeedsManualVerification, NO pause!
+        let mut changed_denom = [
+            row(&metric, "FY2022", Some(92)),
+            row(&metric, "FY2023", Some(91)),
+            row(&metric, "FY2024", Some(90)),
+        ];
+        changed_denom[0].denominator = Some("existing_members".into());
+        changed_denom[1].denominator = Some("existing_members".into());
+        changed_denom[2].denominator = Some("all_members".into());
+        let denom_report = evaluate_operating_conditions(&p, "QHMS", &changed_denom, NOW)?;
+        assert_eq!(denom_report.paused_plan_version, None);
+        assert!(matches!(
+            &denom_report.results[0].verdict,
+            NeedsManualVerification { reason, .. } if reason.contains("denominator/basis")
+        ));
+        assert_plan(&p, false)?;
+
+        let mut changed_def = [
+            row(&metric, "FY2022", Some(92)),
+            row(&metric, "FY2023", Some(91)),
+            row(&metric, "FY2024", Some(90)),
+        ];
+        changed_def[0].definition_id = Some("cohort_v1".into());
+        changed_def[1].definition_id = Some("cohort_v1".into());
+        changed_def[2].definition_id = Some("cohort_v2".into());
+        let def_report = evaluate_operating_conditions(&p, "QHMS", &changed_def, NOW)?;
+        assert_eq!(def_report.paused_plan_version, None);
+        assert!(matches!(
+            &def_report.results[0].verdict,
+            NeedsManualVerification { reason, .. } if reason.contains("definition_id")
+        ));
+        assert_plan(&p, false)?;
+
+        // 5. Malformed unrelated snapshot JSON MUST NOT discard valid verified snapshots!
+        fs::write(
+            crate::evidence_snapshot::evidence_snapshots_dir(&p).join("ev-corrupt.json"),
+            b"{not valid json",
+        )?;
+
+        // 6. Genuine CIK-bound raw SEC Company Facts file (`CIK0000909832-<sha>.json`, no
+        //    top-level `ticker` field) resolves via watchlist CIK; and unlabeled ROIC crossing
+        //    1.0 (`1.2 -> 0.9 -> 0.6`) validly evaluates PremiseChallenged!
+        let wl = crate::model::WatchlistFile {
+            schema_version: 1,
+            benchmark_symbol: "SPY".into(),
+            default_target_return_pct: Decimal::from(10),
+            companies: vec![crate::model::CompanyEntry {
+                ticker: "QHMS".into(),
+                cik: Some("0000909832".into()),
+                name: "Qinghe".into(),
+                bucket: crate::model::Bucket::Core,
+                circle: "Clubs".into(),
+                source: crate::model::DataSource::SecEdgar,
+                currency: "USD".into(),
+                too_hard_reason: None,
+                assumptions: crate::model::ValuationAssumptions {
+                    multiple_low: Decimal::from(15),
+                    multiple_high: Decimal::from(18),
+                    target_return_pct: Decimal::from(10),
+                    expected_growth_pct: Decimal::from(6),
+                    strike_price_override: None,
+                },
+            }],
+        };
+        store::write_json_atomic(&p.watchlist_path(), &wl)?;
+        let raw_bytes = br#"{"cik":909832,"entityName":"Qinghe Membership Store"}"#;
+        let raw_sha = {
+            use sha2::{Digest, Sha256};
+            let d = Sha256::digest(raw_bytes);
+            let mut s = String::with_capacity(64);
+            for b in d {
+                use std::fmt::Write as _;
+                let _ = write!(&mut s, "{b:02x}");
+            }
+            s
+        };
+        let raw_rel = format!("data/munger/lake/raw/sec/preserved/CIK0000909832-{raw_sha}.json");
+        let raw_full = p.repo_root.join(&raw_rel);
+        if let Some(parent) = raw_full.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&raw_full, raw_bytes)?;
+
+        let mut roic_cond = condition(Roic, DropsConsecutivePeriods { periods: 2 }, None);
+        roic_cond.condition_id = "roic_crossing_one".into();
+        define_operating_condition(&p, roic_cond)?;
+        let roic_rows = [
+            ("FY2022", Decimal::new(12, 1)),
+            ("FY2023", Decimal::new(9, 1)),
+            ("FY2024", Decimal::new(6, 1)),
+        ]
+        .map(|(period, val)| MetricObservation {
+            ticker: "QHMS".into(),
+            metric: Roic,
+            fiscal_period: period.into(),
+            disclosed_at_date: "2024-12-31".into(),
+            value: Some(val),
+            source_sha256: raw_sha.clone(),
+            source_ref: raw_rel.clone(),
+            filing_version: None,
+            unit: None,
+            denominator: None,
+            definition_id: None,
+            manual_note: None,
+        });
+        let roic_report = evaluate_operating_conditions(&p, "QHMS", &roic_rows, NOW)?;
+        assert_eq!(roic_report.paused_plan_version, Some(2));
+        assert!(
+            roic_report
+                .results
+                .iter()
+                .any(|r| r.condition_id == "roic_crossing_one"
+                    && matches!(r.verdict, PremiseChallenged { .. }))
+        );
+
+        // 7. Genuine verified QHMS snapshot + consistent unit/denominator/definition_id ->
+        //    validly evaluates PremiseChallenged!
+        let mut verified_rows = [
+            row(&metric, "FY2022", Some(92)),
+            row(&metric, "FY2023", Some(91)),
+            row(&metric, "FY2024", Some(90)),
+        ];
+        for r in &mut verified_rows {
+            r.unit = Some("percent".into());
+            r.denominator = Some("existing_members".into());
+            r.definition_id = Some("same_cohort_v1".into());
+        }
+        let ok_report = evaluate_operating_conditions(&p, "QHMS", &verified_rows, NOW)?;
+        assert!(matches!(
+            ok_report.results[0].verdict,
+            PremiseChallenged { .. }
+        ));
+        assert_plan(&p, true)?;
 
         fs::remove_dir_all(p.repo_root)?;
         Ok(())

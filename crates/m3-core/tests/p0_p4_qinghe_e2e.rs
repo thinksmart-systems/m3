@@ -426,6 +426,9 @@ fn qinghe_membership_store_full_p0_through_p4_acceptance_flow() -> Result<()> {
     // 5. Period-2 filing arrives: operating_monitor detects PremiseChallenged (2 consecutive drops
     //    in member_renewal_rate with primary-source SHA-256), pauses plan, and price drops to 39.
     let filing_sha = "b".repeat(64);
+    for sha in ["c".repeat(64), "d".repeat(64), filing_sha.clone()] {
+        let _ = capture_evidence_snapshot(&paths, &qhms_report(now, &sha))?;
+    }
     let metric = OperatingMetricKind::CustomDisclosedMetric {
         name: "member_renewal_rate".to_owned(),
     };
@@ -441,6 +444,11 @@ fn qinghe_membership_store_full_p0_through_p4_acceptance_flow() -> Result<()> {
                 value: Some(Decimal::new(925, 1)),
                 source_sha256: "c".repeat(64),
                 source_ref: "FY2025 10-K p.14".to_owned(),
+                filing_version: None,
+                unit: Some("percent".to_owned()),
+                denominator: Some("existing_members".to_owned()),
+                definition_id: Some("same_cohort_v1".to_owned()),
+                manual_note: None,
             },
             MetricObservation {
                 ticker: "QHMS".to_owned(),
@@ -450,6 +458,11 @@ fn qinghe_membership_store_full_p0_through_p4_acceptance_flow() -> Result<()> {
                 value: Some(Decimal::new(901, 1)),
                 source_sha256: "d".repeat(64),
                 source_ref: "2026Q1 10-Q p.11".to_owned(),
+                filing_version: None,
+                unit: Some("percent".to_owned()),
+                denominator: Some("existing_members".to_owned()),
+                definition_id: Some("same_cohort_v1".to_owned()),
+                manual_note: None,
             },
             MetricObservation {
                 ticker: "QHMS".to_owned(),
@@ -459,6 +472,11 @@ fn qinghe_membership_store_full_p0_through_p4_acceptance_flow() -> Result<()> {
                 value: Some(Decimal::new(874, 1)),
                 source_sha256: filing_sha.clone(),
                 source_ref: "2026Q2 10-Q p.12".to_owned(),
+                filing_version: None,
+                unit: Some("percent".to_owned()),
+                denominator: Some("existing_members".to_owned()),
+                definition_id: Some("same_cohort_v1".to_owned()),
+                manual_note: None,
             },
         ],
         now + 2_000,
@@ -680,6 +698,9 @@ fn operating_monitor_preserves_challenged_history_and_distinct_condition_ids() -
         )?;
     }
 
+    for s in ["e".repeat(64), "f".repeat(64)] {
+        let _ = capture_evidence_snapshot(&paths, &qhms_report(now, &s))?;
+    }
     let _ = evaluate_operating_conditions(
         &paths,
         "QHMS",
@@ -691,6 +712,11 @@ fn operating_monitor_preserves_challenged_history_and_distinct_condition_ids() -
             value: Some(Decimal::new(72, 2)),
             source_sha256: sha,
             source_ref: "2026Q2 10-Q".to_owned(),
+            filing_version: None,
+            unit: None,
+            denominator: None,
+            definition_id: None,
+            manual_note: None,
         }],
         now,
     )?;
@@ -811,6 +837,11 @@ fn operating_monitor_preserves_challenged_history_and_distinct_condition_ids() -
             value: Some(Decimal::new(72, 2)),
             source_sha256: "e".repeat(64),
             source_ref: "2026Q2 10-Q".to_owned(),
+            filing_version: None,
+            unit: None,
+            denominator: None,
+            definition_id: None,
+            manual_note: None,
         }],
         now + 3_500,
     )?;
@@ -838,6 +869,11 @@ fn operating_monitor_preserves_challenged_history_and_distinct_condition_ids() -
             value: Some(Decimal::new(35, 2)),
             source_sha256: "f".repeat(64),
             source_ref: "2026Q3 10-Q".to_owned(),
+            filing_version: None,
+            unit: None,
+            denominator: None,
+            definition_id: None,
+            manual_note: None,
         }],
         now + 4_000,
     )?;
@@ -857,6 +893,11 @@ fn operating_monitor_preserves_challenged_history_and_distinct_condition_ids() -
             value: Some(Decimal::new(85, 2)),
             source_sha256: "e".repeat(64),
             source_ref: "2026Q2 10-Q footnote 9".to_owned(),
+            filing_version: None,
+            unit: None,
+            denominator: None,
+            definition_id: None,
+            manual_note: None,
         }],
         now + 5_000,
     )?;
