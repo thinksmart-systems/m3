@@ -266,13 +266,11 @@ fn check_no_symlink_components(base: &Path, rel: &Path) -> Result<()> {
     for component in rel.components() {
         cursor.push(component);
         match fs::symlink_metadata(&cursor) {
-            Ok(meta) => {
-                ensure!(
-                    !meta.file_type().is_symlink(),
-                    "refusing to follow symlink at {}",
-                    cursor.display()
-                );
-            }
+            Ok(meta) => ensure!(
+                !meta.file_type().is_symlink(),
+                "refusing to follow symlink at {}",
+                cursor.display()
+            ),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
             Err(err) => return Err(err).with_context(|| format!("inspect {}", cursor.display())),
         }
@@ -330,64 +328,9 @@ pub fn load_today_review_ledger(paths: &WorkspacePaths) -> Result<TodayReviewLed
     }
 }
 
-/// Parsed canonical components of a review `item_key`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedItemKey {
-    pub kind: String,
-    pub ticker: String,
-    pub judgment_version: u64,
-    pub plan_version: u64,
-}
-
-/// Parses and validates a canonical `item_key` produced by [`build_item_key`].
-pub fn parse_item_key(item_key: &str) -> Result<ParsedItemKey> {
-    let trimmed = item_key.trim();
-    ensure!(!trimmed.is_empty(), "item_key must not be empty");
-    let (prefix_without_pv, pv_part) = trimmed
-        .rsplit_once(":pv")
-        .with_context(|| format!("invalid item_key `{trimmed}`: missing `:pv<version>` suffix"))?;
-    let plan_version = pv_part.parse::<u64>().with_context(|| {
-        format!("invalid item_key `{trimmed}`: invalid plan version `{pv_part}`")
-    })?;
-    let (prefix_without_jv, jv_part) = prefix_without_pv
-        .rsplit_once(":jv")
-        .with_context(|| format!("invalid item_key `{trimmed}`: missing `:jv<version>` segment"))?;
-    let judgment_version = jv_part.parse::<u64>().with_context(|| {
-        format!("invalid item_key `{trimmed}`: invalid judgment version `{jv_part}`")
-    })?;
-    let mut head = prefix_without_jv.splitn(4, ':');
-    let mut part = |label: &str| {
-        head.next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .with_context(|| format!("invalid item_key `{trimmed}`: missing {label}"))
-    };
-    let kind = part("review kind")?;
-    ensure!(
-        matches!(
-            kind,
-            "operating_change"
-                | "data_gap"
-                | "coverage_gap"
-                | "price_gap"
-                | "plan_due"
-                | "open_question"
-                | "discovery"
-        ),
-        "invalid item_key `{trimmed}`: unknown review item kind `{kind}`"
-    );
-    let raw_ticker = part("ticker")?;
-    let _ = (part("source_id")?, part("source_revision")?);
-    let canonical_ticker = Ticker::parse(raw_ticker).map_err(|e| {
-        anyhow::anyhow!("invalid ticker `{raw_ticker}` in item_key `{trimmed}`: {e}")
-    })?;
-    Ok(ParsedItemKey {
-        kind: kind.to_owned(),
-        ticker: canonical_ticker.as_str().to_owned(),
-        judgment_version,
-        plan_version,
-    })
-}
+#[path = "today_review_keys.rs"]
+mod keys;
+pub use keys::{ParsedItemKey, build_item_key, parse_item_key, parse_resolution_action};
 
 fn validate_resolve_args(
     item_key: &str,
@@ -577,7 +520,6 @@ fn complete_pending_plan_pause(paths: &WorkspacePaths, intent: &PendingPlanPause
             intent.expected_plan_version
         );
     };
-    // Already completed by a prior interrupted attempt?
     if history.current_version == intent.expected_plan_version.saturating_add(1)
         && history
             .versions
@@ -593,6 +535,31 @@ fn complete_pending_plan_pause(paths: &WorkspacePaths, intent: &PendingPlanPause
         &intent.reason,
     )?;
     Ok(())
+}
+
+/// Replays any interrupted `Reject` plan-pause intents persisted in `workbench/today_reviews.json`.
+fn replay_pending_plan_pauses(paths: &WorkspacePaths) -> Result<()> {
+    let ledger = load_today_review_ledger(paths)?;
+    if ledger.pending_plan_pauses.is_empty() {
+        return Ok(());
+    }
+    with_today_reviews_lock(paths, || {
+        let mut ledger = load_today_review_ledger(paths)?;
+        let keys: Vec<String> = ledger.pending_plan_pauses.keys().cloned().collect();
+        let mut changed = false;
+        for key in keys {
+            if let Some(intent) = ledger.pending_plan_pauses.get(&key).cloned()
+                && complete_pending_plan_pause(paths, &intent).is_ok()
+            {
+                ledger.pending_plan_pauses.remove(&key);
+                changed = true;
+            }
+        }
+        if changed {
+            write_json_atomic(&today_reviews_path(paths), &ledger)?;
+        }
+        Ok(())
+    })
 }
 
 /// Filters full-corpus filings by `scoped_tickers` BEFORE applying pagination (`offset`/`limit`).
@@ -612,26 +579,6 @@ pub fn filter_scoped_filings(
         Some(limit) => iter.take(limit).cloned().collect(),
         None => iter.cloned().collect(),
     }
-}
-
-/// Builds the canonical deduplication key binding `(kind, ticker, source_id, source_revision, judgment_version, plan_version)`.
-pub fn build_item_key(
-    kind: &str,
-    ticker: &str,
-    source_id: &str,
-    source_revision: &str,
-    judgment_version: u64,
-    plan_version: u64,
-) -> String {
-    format!(
-        "{}:{}:{}:{}:jv{}:pv{}",
-        kind.trim(),
-        ticker.trim().to_ascii_uppercase(),
-        source_id.trim(),
-        source_revision.trim(),
-        judgment_version,
-        plan_version
-    )
 }
 
 /// Flags an active valuation waiting plan with `needs_review = true` only when the persisted
@@ -1210,7 +1157,7 @@ pub fn build_today_review_queue(
     let mut pending_items = Vec::new();
     let mut resolved_items = Vec::new();
     for item in dedup_items.into_values() {
-        if item.resolution.is_some() {
+        if item.resolution.is_some() && !ledger.pending_plan_pauses.contains_key(&item.item_key) {
             resolved_items.push(item);
         } else {
             pending_items.push(item);
@@ -1275,6 +1222,7 @@ pub fn build_today_review_from_workspace(
     paths: &WorkspacePaths,
     current_ms: u64,
 ) -> Result<TodayReviewQueue> {
+    replay_pending_plan_pauses(paths)?;
     let ts = if current_ms == 0 {
         now_ms()
     } else {
@@ -1473,25 +1421,6 @@ pub fn build_today_review_from_workspace(
         build_today_review_queue(paths, &input)
     } else {
         Ok(queue)
-    }
-}
-
-/// Parses a CLI resolution action string (`maintain|revise|reject|wait`).
-pub fn parse_resolution_action(action: &str, reason: &str) -> Result<ReviewResolution> {
-    match action.trim().to_ascii_lowercase().as_str() {
-        "maintain" => Ok(ReviewResolution::Maintain),
-        "revise" => Ok(ReviewResolution::Revise),
-        "reject" => Ok(ReviewResolution::Reject),
-        "wait" | "wait_next_filing" => {
-            ensure!(
-                !reason.trim().is_empty(),
-                "--action wait requires --note <REASON> explaining what filing/event to wait for"
-            );
-            Ok(ReviewResolution::WaitNextFiling {
-                reason: reason.trim().to_owned(),
-            })
-        }
-        other => bail!("invalid resolution action `{other}`; expected maintain|revise|reject|wait"),
     }
 }
 

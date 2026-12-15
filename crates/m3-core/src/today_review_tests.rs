@@ -614,16 +614,12 @@ fn audit_rejects_wrong_ticker_or_fabricated_key_and_pauses_plan_on_reject() -> R
         },
     );
     write_json_atomic(&today_reviews_path(&crash_paths), &partial)?;
-    let recovered = resolve_today_review_item(
-        &crash_paths,
-        crash_key,
-        "QINGHE",
-        ReviewResolution::Reject,
-        "crash before pause",
-    )?;
-    assert_eq!(recovered.resolved_at_ms, now);
+    // Reopening the workspace (`build_today_review_from_workspace`) MUST automatically replay
+    // the pending pause intent without requiring a manual retry of `resolve_today_review_item`.
+    let _ = build_today_review_from_workspace(&crash_paths, now + 1_000)?;
     let after_ledger = load_today_review_ledger(&crash_paths)?;
     assert!(after_ledger.pending_plan_pauses.is_empty());
+    assert!(after_ledger.resolutions.contains_key(crash_key));
     let after_plan = valuation_plan::load_valuation_history(&crash_paths, "QINGHE")?
         .context("expected paused QINGHE plan")?;
     assert_eq!(after_plan.current_version, 2);
