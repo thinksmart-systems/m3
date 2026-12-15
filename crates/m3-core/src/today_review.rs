@@ -118,6 +118,14 @@ pub struct ReviewResolutionRecord {
     pub resolved_at_ms: u64,
 }
 
+/// Durable write-ahead intent ensuring an interrupted `Reject` plan-pause can be safely replayed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPlanPause {
+    pub ticker: String,
+    pub expected_plan_version: u64,
+    pub reason: String,
+}
+
 /// Persisted durable ledger under `workbench/today_reviews.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TodayReviewLedger {
@@ -127,6 +135,9 @@ pub struct TodayReviewLedger {
     /// Append-only audit trail of all recorded resolutions (negative/reject decisions never erased).
     #[serde(default)]
     pub resolution_history: Vec<ReviewResolutionRecord>,
+    /// Recoverable write-ahead intents for linked valuation plan pauses.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_plan_pauses: BTreeMap<String, PendingPlanPause>,
 }
 
 impl Default for TodayReviewLedger {
@@ -135,6 +146,7 @@ impl Default for TodayReviewLedger {
             schema_version: TODAY_REVIEWS_SCHEMA_VERSION,
             resolutions: BTreeMap::new(),
             resolution_history: Vec::new(),
+            pending_plan_pauses: BTreeMap::new(),
         }
     }
 }
@@ -254,13 +266,11 @@ fn check_no_symlink_components(base: &Path, rel: &Path) -> Result<()> {
     for component in rel.components() {
         cursor.push(component);
         match fs::symlink_metadata(&cursor) {
-            Ok(meta) => {
-                ensure!(
-                    !meta.file_type().is_symlink(),
-                    "refusing to follow symlink at {}",
-                    cursor.display()
-                );
-            }
+            Ok(meta) => ensure!(
+                !meta.file_type().is_symlink(),
+                "refusing to follow symlink at {}",
+                cursor.display()
+            ),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
             Err(err) => return Err(err).with_context(|| format!("inspect {}", cursor.display())),
         }
@@ -318,7 +328,39 @@ pub fn load_today_review_ledger(paths: &WorkspacePaths) -> Result<TodayReviewLed
     }
 }
 
-/// Persists an owner's resolution for `item_key` atomically under `workbench/today_reviews.json`.
+#[path = "today_review_keys.rs"]
+mod keys;
+pub use keys::{ParsedItemKey, build_item_key, parse_item_key, parse_resolution_action};
+
+fn validate_resolve_args(
+    item_key: &str,
+    ticker: &str,
+    resolution: &ReviewResolution,
+) -> Result<(String, ParsedItemKey, Ticker)> {
+    let trimmed_key = item_key.trim();
+    let parsed_key = parse_item_key(trimmed_key)?;
+    let parsed_ticker = Ticker::parse(ticker).map_err(|e| anyhow::anyhow!("{e}"))?;
+    ensure!(
+        parsed_key
+            .ticker
+            .eq_ignore_ascii_case(parsed_ticker.as_str()),
+        "ticker mismatch: review item `{trimmed_key}` belongs to {}, not {}",
+        parsed_key.ticker,
+        parsed_ticker.as_str()
+    );
+    if let ReviewResolution::WaitNextFiling { reason } = resolution {
+        ensure!(
+            !reason.trim().is_empty(),
+            "wait_next_filing resolution requires a non-empty reason"
+        );
+    }
+    Ok((trimmed_key.to_owned(), parsed_key, parsed_ticker))
+}
+
+/// Persists an owner's resolution for `item_key` atomically under `workbench/today_reviews.json`
+/// after verifying canonical `item_key` ownership, existence in the current workspace review queue
+/// (or existing resolution ledger for idempotent retry), and pausing the linked waiting plan when
+/// rejecting an `OperatingChange` or `PlanDueOrPriceReached` item.
 pub fn resolve_today_review_item(
     paths: &WorkspacePaths,
     item_key: &str,
@@ -326,22 +368,54 @@ pub fn resolve_today_review_item(
     resolution: ReviewResolution,
     note: &str,
 ) -> Result<ReviewResolutionRecord> {
-    let trimmed_key = item_key.trim();
-    ensure!(!trimmed_key.is_empty(), "item_key must not be empty");
-    let parsed_ticker = Ticker::parse(ticker).map_err(|e| anyhow::anyhow!("{e}"))?;
-    if let ReviewResolution::WaitNextFiling { ref reason } = resolution {
-        ensure!(
-            !reason.trim().is_empty(),
-            "wait_next_filing resolution requires a non-empty reason"
+    let (trimmed_key, _, _) = validate_resolve_args(item_key, ticker, &resolution)?;
+    let existing_ledger = load_today_review_ledger(paths)?;
+    if existing_ledger.resolutions.contains_key(&trimmed_key) {
+        let empty = TodayReviewQueue {
+            generated_at_ms: 0,
+            quiet_state: TodayQuietState::HasPendingItems { pending_count: 0 },
+            pending_items: Vec::new(),
+            resolved_items: Vec::new(),
+            checked_sources: Vec::new(),
+        };
+        return resolve_today_review_item_in_queue(
+            paths,
+            &empty,
+            &trimmed_key,
+            ticker,
+            resolution,
+            note,
         );
     }
+    let queue = build_today_review_from_workspace(paths, 0)?;
+    resolve_today_review_item_in_queue(paths, &queue, &trimmed_key, ticker, resolution, note)
+}
+
+/// Persists an owner's resolution for `item_key` validated against an explicit [`TodayReviewQueue`].
+pub fn resolve_today_review_item_in_queue(
+    paths: &WorkspacePaths,
+    queue: &TodayReviewQueue,
+    item_key: &str,
+    ticker: &str,
+    resolution: ReviewResolution,
+    note: &str,
+) -> Result<ReviewResolutionRecord> {
+    let (trimmed_key, parsed_key, parsed_ticker) =
+        validate_resolve_args(item_key, ticker, &resolution)?;
+    let trimmed_key = trimmed_key.as_str();
 
     with_today_reviews_lock(paths, || {
         let mut ledger = load_today_review_ledger(paths)?;
         let trimmed_note = note.trim();
-        if let Some(existing) = ledger.resolutions.get(trimmed_key) {
+        let path = today_reviews_path(paths);
+        if let Some(existing) = ledger.resolutions.get(trimmed_key).cloned() {
             if existing.resolution == resolution && existing.note == trimmed_note {
-                return Ok(existing.clone());
+                if let Some(intent) = ledger.pending_plan_pauses.get(trimmed_key).cloned() {
+                    complete_pending_plan_pause(paths, &intent)?;
+                    ledger.pending_plan_pauses.remove(trimmed_key);
+                    write_json_atomic(&path, &ledger)?;
+                }
+                return Ok(existing);
             }
             bail!(
                 "review item `{trimmed_key}` is already resolved as {:?} at {}; prior resolutions are immutable",
@@ -349,6 +423,66 @@ pub fn resolve_today_review_item(
                 existing.resolved_at_ms
             );
         }
+
+        let target = queue
+            .pending_items
+            .iter()
+            .find(|item| item.item_key == trimmed_key)
+            .with_context(|| {
+                format!(
+                    "review item `{trimmed_key}` does not exist as a pending item for {}",
+                    parsed_ticker.as_str()
+                )
+            })?;
+        ensure!(
+            target.ticker.eq_ignore_ascii_case(parsed_ticker.as_str()),
+            "ticker mismatch: queue item `{trimmed_key}` belongs to {}, not {}",
+            target.ticker,
+            parsed_ticker.as_str()
+        );
+        ensure!(
+            target.judgment_version == parsed_key.judgment_version
+                && target.plan_version == parsed_key.plan_version,
+            "version mismatch for review item `{trimmed_key}`"
+        );
+
+        let pause_intent = if resolution == ReviewResolution::Reject
+            && matches!(
+                target.category,
+                ReviewCategory::OperatingChange | ReviewCategory::PlanDueOrPriceReached
+            )
+            && target.plan_version > 0
+        {
+            // Pre-check version before persisting ledger so stale rejections fail cleanly.
+            let history = valuation_plan::load_valuation_history(paths, parsed_ticker.as_str())?
+                .with_context(|| {
+                    format!(
+                        "valuation plan version conflict for {}: expected v{}, none exists",
+                        parsed_ticker.as_str(),
+                        target.plan_version
+                    )
+                })?;
+            ensure!(
+                history.current_version == target.plan_version,
+                "valuation plan version conflict for {}: review targets plan v{}, current is v{}",
+                parsed_ticker.as_str(),
+                target.plan_version,
+                history.current_version
+            );
+            let reason = if trimmed_note.is_empty() {
+                format!("Owner rejected review item: {}", target.headline)
+            } else {
+                format!("Owner rejected review item: {trimmed_note}")
+            };
+            Some(PendingPlanPause {
+                ticker: parsed_ticker.as_str().to_owned(),
+                expected_plan_version: target.plan_version,
+                reason,
+            })
+        } else {
+            None
+        };
+
         let record = ReviewResolutionRecord {
             item_key: trimmed_key.to_owned(),
             ticker: parsed_ticker.as_str().to_owned(),
@@ -360,9 +494,64 @@ pub fn resolve_today_review_item(
             .resolutions
             .insert(trimmed_key.to_owned(), record.clone());
         ledger.resolution_history.push(record.clone());
-        let path = today_reviews_path(paths);
+        if let Some(ref intent) = pause_intent {
+            ledger
+                .pending_plan_pauses
+                .insert(trimmed_key.to_owned(), intent.clone());
+        }
+        // Persist rejection + pause intent atomically BEFORE mutating valuation_plan so a crash
+        // can never lose the rejection audit record and retries/subsequent reads recover cleanly.
         write_json_atomic(&path, &ledger)?;
+
+        if let Some(intent) = pause_intent {
+            complete_pending_plan_pause(paths, &intent)?;
+            ledger.pending_plan_pauses.remove(trimmed_key);
+            write_json_atomic(&path, &ledger)?;
+        }
         Ok(record)
+    })
+}
+
+fn complete_pending_plan_pause(paths: &WorkspacePaths, intent: &PendingPlanPause) -> Result<()> {
+    let Some(history) = valuation_plan::load_valuation_history(paths, &intent.ticker)? else {
+        return Ok(());
+    };
+    // Terminal outcomes: either our interrupted pause already landed, or a concurrent valuation
+    // save already superseded `expected_plan_version` (the newer plan gets its own `:pv<N>` key).
+    if history.current_version > intent.expected_plan_version {
+        return Ok(());
+    }
+    let _ = pause_valuation_plan_for_review_at_version(
+        paths,
+        &intent.ticker,
+        intent.expected_plan_version,
+        &intent.reason,
+    )?;
+    Ok(())
+}
+
+/// Replays any interrupted `Reject` plan-pause intents persisted in `workbench/today_reviews.json`.
+fn replay_pending_plan_pauses(paths: &WorkspacePaths) -> Result<()> {
+    let ledger = load_today_review_ledger(paths)?;
+    if ledger.pending_plan_pauses.is_empty() {
+        return Ok(());
+    }
+    with_today_reviews_lock(paths, || {
+        let mut ledger = load_today_review_ledger(paths)?;
+        let keys: Vec<String> = ledger.pending_plan_pauses.keys().cloned().collect();
+        let mut changed = false;
+        for key in keys {
+            if let Some(intent) = ledger.pending_plan_pauses.get(&key).cloned()
+                && complete_pending_plan_pause(paths, &intent).is_ok()
+            {
+                ledger.pending_plan_pauses.remove(&key);
+                changed = true;
+            }
+        }
+        if changed {
+            write_json_atomic(&today_reviews_path(paths), &ledger)?;
+        }
+        Ok(())
     })
 }
 
@@ -385,24 +574,30 @@ pub fn filter_scoped_filings(
     }
 }
 
-/// Builds the canonical deduplication key binding `(kind, ticker, source_id, source_revision, judgment_version, plan_version)`.
-pub fn build_item_key(
-    kind: &str,
+/// Flags an active valuation waiting plan with `needs_review = true` only when the persisted
+/// `current_version` equals `expected_version`, preventing a stale review from pausing a newer plan.
+pub fn pause_valuation_plan_for_review_at_version(
+    paths: &WorkspacePaths,
     ticker: &str,
-    source_id: &str,
-    source_revision: &str,
-    judgment_version: u64,
-    plan_version: u64,
-) -> String {
-    format!(
-        "{}:{}:{}:{}:jv{}:pv{}",
-        kind.trim(),
-        ticker.trim().to_ascii_uppercase(),
-        source_id.trim(),
-        source_revision.trim(),
-        judgment_version,
-        plan_version
-    )
+    expected_version: u64,
+    reason: &str,
+) -> Result<Option<ValuationPlanVersion>> {
+    let parsed = Ticker::parse(ticker).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let Some(history) = valuation_plan::load_valuation_history(paths, parsed.as_str())? else {
+        bail!(
+            "valuation plan version conflict for {}: expected v{}, but no valuation plan exists",
+            parsed.as_str(),
+            expected_version
+        );
+    };
+    ensure!(
+        history.current_version == expected_version,
+        "valuation plan version conflict for {}: review targets plan v{}, but current plan is v{}",
+        parsed.as_str(),
+        expected_version,
+        history.current_version
+    );
+    pause_valuation_plan_inner(paths, parsed.as_str(), &history, expected_version, reason)
 }
 
 /// Flags an active valuation waiting plan with `needs_review = true` by appending a new immutable
@@ -416,6 +611,22 @@ pub fn pause_valuation_plan_for_review(
     let Some(history) = valuation_plan::load_valuation_history(paths, parsed.as_str())? else {
         return Ok(None);
     };
+    pause_valuation_plan_inner(
+        paths,
+        parsed.as_str(),
+        &history,
+        history.current_version,
+        reason,
+    )
+}
+
+fn pause_valuation_plan_inner(
+    paths: &WorkspacePaths,
+    canonical_ticker: &str,
+    history: &valuation_plan::CompanyValuationHistory,
+    expected_version: u64,
+    reason: &str,
+) -> Result<Option<ValuationPlanVersion>> {
     let Some(latest) = history.versions.last() else {
         return Ok(None);
     };
@@ -440,8 +651,8 @@ pub fn pause_valuation_plan_for_review(
     }
 
     let req = SaveValuationPlanRequest {
-        ticker: parsed.as_str().to_owned(),
-        expected_version: history.current_version,
+        ticker: canonical_ticker.to_owned(),
+        expected_version,
         scenarios,
         waiting_plan,
         formula_description: Some(latest.formula_description.clone()),
@@ -939,7 +1150,7 @@ pub fn build_today_review_queue(
     let mut pending_items = Vec::new();
     let mut resolved_items = Vec::new();
     for item in dedup_items.into_values() {
-        if item.resolution.is_some() {
+        if item.resolution.is_some() && !ledger.pending_plan_pauses.contains_key(&item.item_key) {
             resolved_items.push(item);
         } else {
             pending_items.push(item);
@@ -1004,6 +1215,7 @@ pub fn build_today_review_from_workspace(
     paths: &WorkspacePaths,
     current_ms: u64,
 ) -> Result<TodayReviewQueue> {
+    replay_pending_plan_pauses(paths)?;
     let ts = if current_ms == 0 {
         now_ms()
     } else {
@@ -1202,25 +1414,6 @@ pub fn build_today_review_from_workspace(
         build_today_review_queue(paths, &input)
     } else {
         Ok(queue)
-    }
-}
-
-/// Parses a CLI resolution action string (`maintain|revise|reject|wait`).
-pub fn parse_resolution_action(action: &str, reason: &str) -> Result<ReviewResolution> {
-    match action.trim().to_ascii_lowercase().as_str() {
-        "maintain" => Ok(ReviewResolution::Maintain),
-        "revise" => Ok(ReviewResolution::Revise),
-        "reject" => Ok(ReviewResolution::Reject),
-        "wait" | "wait_next_filing" => {
-            ensure!(
-                !reason.trim().is_empty(),
-                "--action wait requires --note <REASON> explaining what filing/event to wait for"
-            );
-            Ok(ReviewResolution::WaitNextFiling {
-                reason: reason.trim().to_owned(),
-            })
-        }
-        other => bail!("invalid resolution action `{other}`; expected maintain|revise|reject|wait"),
     }
 }
 
