@@ -18,15 +18,15 @@ M3 帮助长期股东发现少数值得读懂的企业，判断自己愿意付�
 
 | 阶段 | 交付后可以独立完成 | 最少依赖 | 当前状态 |
 |---|---|---|---|
-| [P0](#p0) | 清理缓存后找回研究和用量 | 现有工作区 | 核心 + CLI + P0–P4 端到端验收测试已交付（#50、#51、#52、#55、#56），待实机桌面验收 |
-| [P1](#p1) | 从空白工作区找到一家值得读的公司 | P0 | 核心 + CLI + 桌面首屏接入与诚实未扫描态已交付（#57、#62、#72），待实机桌面验收 |
-| [P2](#p2) | 写下自己看懂了什么、哪里可能错 | P0，可直接搜索公司 | 核心 + CLI + 桌面编辑/签字与判断-计划联动已交付（#59、#62、#69），待实机桌面验收 |
-| [P3](#p3) | 算出价格范围，留下自己的等候计划 | P2 | 核心 + CLI + 桌面编辑、独立提前提醒价与失效自动暂停已交付（#60、#62、#69），待实机桌面验收 |
-| [P4](#p4) | 新资料出现时，核对当初的判断 | P1、P3 | 核心 + CLI + 桌面「今天」统一入口、身份/版本校验、价格穿越轮次与确定性经营条件监测已交付（#61、#63、#68、#72、#73、#74 + 本 PR），待实机桌面验收 |
-| [P5](#p5) | 请 Alan 针对一个疑点找反例 | P2 | [离线引文核验](https://github.com/thinksmart-systems/m3/pull/67)与 [Alan Host 发布契约](https://github.com/thinksmart-systems/m3/pull/70)已接入，独立首读与桌面陪读待验收 |
-| [P6](#p6) | 检验一条选股标准，看到误判和漏选 | P1、P2 | 核心 + CLI 时点方法验证与防前视偏差引擎已交付（[#66](https://github.com/thinksmart-systems/m3/pull/66)），桌面可视化待补 |
-| [P7](#p7) | 比较一笔钱的不同去处 | P3 | 规划中 |
-| [P8](#p8) | 用有限的模拟资金持续记账和复盘 | P4、P7 | 规划中 |
+| [P0](#p0) | 清理缓存后找回研究和用量 | 现有工作区 | 核心 + CLI + 原生桌面备份/清理预演/空目录恢复校验（B5 #87）与无头跨期验收（B6）已交付（#50、#51、#52、#55、#56、#87），实机 macOS 窗口视觉验收另行记录 |
+| [P1](#p1) | 从空白工作区找到一家值得读的公司 | P0 | 核心 + CLI + 桌面三入口收敛、诚实 `NotStarted` 态与一手财报摘录/持久暂缓（B1 #90）已交付（#57、#62、#72、#90），实机 macOS 窗口视觉验收另行记录 |
+| [P2](#p2) | 写下自己看懂了什么、哪里可能错 | P0，可直接搜索公司 | 核心 + CLI + 桌面签字、不可变一手摘录与证据快照绑定（B2 #93）及判断撤回/变更联动（#69、A1 #77）已交付（#59、#62、#69、#77、#93），实机 macOS 窗口视觉验收另行记录 |
+| [P3](#p3) | 算出价格范围，留下自己的等候计划 | P2 | 核心 + CLI + 桌面估价情形、统一价位/计划状态引擎（A7 #86）、继承 P2 证据绑定（B2 #93）与缺失/陈旧报价防替代（D3 #92）已交付（#60、#62、#69、#86、#92、#93），实机 macOS 窗口视觉验收另行记录 |
+| [P4](#p4) | 新资料出现时，核对当初的判断 | P1、P3 | 核心 + CLI + 桌面「今天」复查队列、覆盖度账本（A3 #78）、核对依据对照抽屉（A4 #82）、真修改门禁（A5 #85）、显式等待触发（A6 #89）、经营条件溯源校验（A2 #83）、人话转条件（B3 #94）与已验真快照自动复查（B4 #98）已交付，实机 macOS 窗口视觉验收另行记录 |
+| [P5](#p5) | 请 Alan 针对一个疑点找反例 | P2 | 离线引文核验统一（C1 #80）、独立首读离线评测集（C2 #84）与受限 Alan Host 后端接入（C3 #88）已交付；桌面陪读反例对照面板（C4 #96）CI 收尾中 |
+| [P6](#p6) | 检验一条选股标准，看到误判和漏选 | P1、P2 | 核心 + CLI 时点方法验证（#66）、留出集密封与防污染（D1 #81）、案例级审计桶与 `m3 study inspect`（D2 #91）已交付；桌面可视化待补 |
+| [P7](#p7) | 比较一笔钱的不同去处 | P3 | 核心 + CLI 确定性四路互斥资金机会成本对比引擎 `m3 compare` 已交付（D4 #95 `9fc99e9`），桌面对比可视化待补 |
+| [P8](#p8) | 用有限的模拟资金持续记账和复盘 | P4、P7 | 核心 + CLI 缺失/陈旧报价防成本替代与意图/成交分离（D3 #92 `2585d48`）、有限资金首笔模拟买入与现金对账账本 `m3 ledger`（D5 #97 `ebee65a`）已交付，桌面组合记账视图待补 |
 
 优先完成 P0–P4 的原生桌面体验。没有模型、没有组合、没有历史回测也能走通。P5、P6 和 P7 可以按依赖分别发布。阶段可以拆成多个小变更，每阶段都要给用户一个可用结果，不能靠后续阶段补齐验收。
 
@@ -42,7 +42,7 @@ M3 帮助长期股东发现少数值得读懂的企业，判断自己愿意付�
 
 **撤回**　关闭新清理路径，保留受保护副本和核对清单。不得恢复有损的清理行为。
 
-**交付证据（P0）**　受保护/可重建存储分层与清理预演（[#50](https://github.com/thinksmart-systems/m3/pull/50)）、备份校验与副本恢复 `m3 backup`（[#51](https://github.com/thinksmart-systems/m3/pull/51)）、研究运行与预算独立账本（[#52](https://github.com/thinksmart-systems/m3/pull/52)）、简报日上限与用量解耦（[#55](https://github.com/thinksmart-systems/m3/pull/55)）、不可变时点证据快照 `m3 evidence`（[#56](https://github.com/thinksmart-systems/m3/pull/56)）；实机 macOS 桌面视觉验收待补。
+**交付证据（P0）**　受保护/可重建存储分层与清理预演（[#50](https://github.com/thinksmart-systems/m3/pull/50)）、备份校验与副本恢复 `m3 backup`（[#51](https://github.com/thinksmart-systems/m3/pull/51)）、研究运行与预算独立账本（[#52](https://github.com/thinksmart-systems/m3/pull/52)）、简报日上限与用量解耦（[#55](https://github.com/thinksmart-systems/m3/pull/55)）、不可变时点证据快照 `m3 evidence`（[#56](https://github.com/thinksmart-systems/m3/pull/56)）、桌面备份/清理预演与空目录恢复四项核对（B5 [#87](https://github.com/thinksmart-systems/m3/pull/87) `e347a80`）；无头桌面 E2E 见 `apps/m3-nsh/src/b6_native_e2e_tests.rs`，实机交互式 macOS 窗口视觉验收另行记录。
 
 ## P1
 
@@ -54,7 +54,7 @@ M3 帮助长期股东发现少数值得读懂的企业，判断自己愿意付�
 
 **撤回**　恢复原浏览入口，保留已读进度和证据。示例始终与个人记录隔离。
 
-**交付证据（P1）**　零模型只读首屏发现引擎 `m3 discovery`（[#57](https://github.com/thinksmart-systems/m3/pull/57)）、桌面三入口收敛及 P1 面板接入（[#62](https://github.com/thinksmart-systems/m3/pull/62)、[#72](https://github.com/thinksmart-systems/m3/pull/72) 空工作区诚实 `NotStarted` 态与三主导航收敛）；实机 macOS 桌面视觉验收待补。
+**交付证据（P1）**　零模型只读首屏发现引擎 `m3 discovery`（[#57](https://github.com/thinksmart-systems/m3/pull/57)）、桌面三入口收敛及 P1 面板接入（[#62](https://github.com/thinksmart-systems/m3/pull/62)、[#72](https://github.com/thinksmart-systems/m3/pull/72) `2df31bb` 空工作区诚实 `NotStarted` 态）、发现卡片一手 SEC 原文摘录与持久暂缓（B1 [#90](https://github.com/thinksmart-systems/m3/pull/90) `63b457d`）；实机交互式 macOS 窗口视觉验收另行记录。
 
 ## P2
 
@@ -66,7 +66,7 @@ M3 帮助长期股东发现少数值得读懂的企业，判断自己愿意付�
 
 **撤回**　保留原话和每次确认的只读历史，停止新确认。不能从旧分组推导资格。
 
-**交付证据（P2）**　版本化理解与本人签字门禁 `m3 understanding`（[#59](https://github.com/thinksmart-systems/m3/pull/59)）、桌面公司页接入（[#62](https://github.com/thinksmart-systems/m3/pull/62)）及判断撤回/变更自动暂停关联等候计划（[#69](https://github.com/thinksmart-systems/m3/pull/69)）；实机 macOS 桌面视觉验收待补。
+**交付证据（P2）**　版本化理解与本人签字门禁 `m3 understanding`（[#59](https://github.com/thinksmart-systems/m3/pull/59)）、桌面公司页接入（[#62](https://github.com/thinksmart-systems/m3/pull/62)）、判断撤回/变更自动暂停关联等候计划（[#69](https://github.com/thinksmart-systems/m3/pull/69)、A1 [#77](https://github.com/thinksmart-systems/m3/pull/77) `6b69a8d`）、签字时不可变一手摘录与证据快照绑定（B2 [#93](https://github.com/thinksmart-systems/m3/pull/93) `83990b9`）；实机交互式 macOS 窗口视觉验收另行记录。
 
 ## P3
 
@@ -78,7 +78,7 @@ M3 帮助长期股东发现少数值得读懂的企业，判断自己愿意付�
 
 **撤回**　停用新估价和提醒编辑，保留已存假设与历史版本，禁止把默认估价写回本人愿付价。
 
-**交付证据（P3）**　纯 `Decimal` 估价情形、愿付价与等候计划 `m3 valuation`（[#60](https://github.com/thinksmart-systems/m3/pull/60)）、桌面公司页接入（[#62](https://github.com/thinksmart-systems/m3/pull/62)）及 `linked_judgment_version` 强制联动与独立 `AlertReached` 提前提醒（[#69](https://github.com/thinksmart-systems/m3/pull/69)）；实机 macOS 桌面视觉验收待补。
+**交付证据（P3）**　纯 `Decimal` 估价情形、愿付价与等候计划 `m3 valuation`（[#60](https://github.com/thinksmart-systems/m3/pull/60)）、桌面公司页接入（[#62](https://github.com/thinksmart-systems/m3/pull/62)）、`linked_judgment_version` 强制联动与独立 `AlertReached` 提前提醒（[#69](https://github.com/thinksmart-systems/m3/pull/69)、A7 [#86](https://github.com/thinksmart-systems/m3/pull/86) `ff676e0` 跨桌面/CLI 统一价位与计划状态评估）、继承 P2 证据绑定（B2 [#93](https://github.com/thinksmart-systems/m3/pull/93) `83990b9`）、缺失/陈旧报价防成本替代与意图/成交分离（D3 [#92](https://github.com/thinksmart-systems/m3/pull/92) `2585d48`）；实机交互式 macOS 窗口视觉验收另行记录。
 
 ## P4
 
@@ -90,7 +90,7 @@ M3 帮助长期股东发现少数值得读懂的企业，判断自己愿意付�
 
 **撤回**　保留待复查清单与处理记录，退回按公司查阅原件。关闭失去可靠性保证的自动提醒。
 
-**交付证据（P4）**　“今天”日常复查引擎与去重账本 `m3 today`（[#61](https://github.com/thinksmart-systems/m3/pull/61)）、桌面「今天」复查队列与统一顶部壳层（[#63](https://github.com/thinksmart-systems/m3/pull/63)、[#72](https://github.com/thinksmart-systems/m3/pull/72)）、复查身份/版本校验与否决暂停计划（[#68](https://github.com/thinksmart-systems/m3/pull/68)）、价格穿越轮次与草稿编辑解耦及独立提前提醒项（[#74](https://github.com/thinksmart-systems/m3/pull/74)）、确定性经营条件监测 `m3 monitor`（[#73](https://github.com/thinksmart-systems/m3/pull/73)）及 `operating_monitor -> today_review` 接入与青禾会员店 P0–P4 端到端集成测试（`crates/m3-core/tests/p0_p4_qinghe_e2e.rs`，本 PR）；实机 macOS 桌面视觉验收待补。
+**交付证据（P4）**　“今天”日常复查引擎与去重账本 `m3 today`（[#61](https://github.com/thinksmart-systems/m3/pull/61)）、桌面「今天」复查队列与统一顶部壳层（[#63](https://github.com/thinksmart-systems/m3/pull/63)、[#72](https://github.com/thinksmart-systems/m3/pull/72) `2df31bb`）、复查身份/版本校验与否决暂停计划（[#68](https://github.com/thinksmart-systems/m3/pull/68)）、价格穿越轮次与草稿编辑解耦（[#74](https://github.com/thinksmart-systems/m3/pull/74) `82aaa6c`）、确定性经营条件监测 `m3 monitor`（[#73](https://github.com/thinksmart-systems/m3/pull/73) `788b910`）、`operating_monitor -> today_review` 接入与青禾会员店 P0–P4 集成测试（[#75](https://github.com/thinksmart-systems/m3/pull/75) `c5aba7d`）、按公司/来源/财期覆盖度账本（A3 [#78](https://github.com/thinksmart-systems/m3/pull/78) `7cd04c8`）、核对依据并排对照抽屉（A4 [#82](https://github.com/thinksmart-systems/m3/pull/82) `d0d2fbe`）、经营证据溯源与口径可比性校验（A2 [#83](https://github.com/thinksmart-systems/m3/pull/83) `c4cc7ad`）、修订真修改门禁（A5 [#85](https://github.com/thinksmart-systems/m3/pull/85) `5e7ae37`）、显式等待触发条件与单次重开（A6 [#89](https://github.com/thinksmart-systems/m3/pull/89) `ea28a20`）、人话疑点转可核验经营条件（B3 [#94](https://github.com/thinksmart-systems/m3/pull/94) `dab12ab`）与已验真证据快照自动复查 `m3 monitor auto-check`（B4 [#98](https://github.com/thinksmart-systems/m3/pull/98) `b00a081`）；无头原生桌面跨期验收见 `apps/m3-nsh/src/b6_native_e2e_tests.rs` 与 `apps/m3-nsh/app.test.tsx`，实机交互式 macOS 窗口视觉验收另行记录。
 
 ## P5
 
@@ -102,6 +102,8 @@ M3 帮助长期股东发现少数值得读懂的企业，判断自己愿意付�
 
 **撤回**　关闭模型入口，回到人工阅读。已核验的资料和个人决定独立可用。保留原连接设置，不改共享默认值。
 
+**交付证据（P5）**　离线引文核验统一（[#67](https://github.com/thinksmart-systems/m3/pull/67)、C1 [#80](https://github.com/thinksmart-systems/m3/pull/80) `832942e`）、Alan Host 发布契约与独立首读后端接入（[#70](https://github.com/thinksmart-systems/m3/pull/70) `db214c7`、[#76](https://github.com/thinksmart-systems/m3/pull/76) `602ef11`、C3 [#88](https://github.com/thinksmart-systems/m3/pull/88) `7f341b9`）、独立首读离线评测集（C2 [#84](https://github.com/thinksmart-systems/m3/pull/84) `ecf7ee3`）；桌面陪读反例对照面板（C4 [#96](https://github.com/thinksmart-systems/m3/pull/96)）CI 收尾中。
+
 ## P6
 
 ### 检验自己的选股标准
@@ -111,6 +113,8 @@ M3 帮助长期股东发现少数值得读懂的企业，判断自己愿意付�
 **验收**　二月首次披露、五月更正，重放三月只能看见初版。加入一家后来退市的公司和一项失败试验，结果页必须保留两者。缺历史名单时标明范围受限。名单外公司可以参加比较，不能进入个人模拟组合。重复调参不可把看过的资料重新标成未见。
 
 **撤回**　暂停运行，保留登记、全部尝试及否定结论，不更改个人选股条件。
+
+**交付证据（P6）**　时点方法验证与防前视偏差引擎（[#66](https://github.com/thinksmart-systems/m3/pull/66)）、留出集密封与解封后污染拦截（D1 [#81](https://github.com/thinksmart-systems/m3/pull/81) `2f4b7fe`）、案例级审计桶与 `m3 study inspect`（D2 [#91](https://github.com/thinksmart-systems/m3/pull/91) `02456f6`）；桌面可视化待补。
 
 ## P7
 
@@ -122,6 +126,8 @@ M3 帮助长期股东发现少数值得读懂的企业，判断自己愿意付�
 
 **撤回**　停止新计算，保留各方案输入与结果。个人现金和持仓不受影响。
 
+**交付证据（P7）**　确定性四路互斥资金机会成本对比引擎 `m3 compare`（D4 [#95](https://github.com/thinksmart-systems/m3/pull/95) `9fc99e9`）；桌面对比可视化待补。
+
 ## P8
 
 ### 用有限的模拟资金持续复盘
@@ -131,6 +137,8 @@ M3 帮助长期股东发现少数值得读懂的企业，判断自己愿意付�
 **验收**　同一余额不足以支持两笔计划时不能透支。重复处理一次成交只影响一次余额。休眠错过的时间不补造交易。撤销资格暂停新增，既有持仓不自动卖出。核对期初、逐笔变化和期末，缺报价时标明估值不全。买入、没买和继续等待都能回到原始理由。
 
 **撤回**　冻结新模拟，导出逐笔账、余额和未处理事项。保留独立决定与比较结果，禁止用旧日志补造成交。
+
+**交付证据（P8）**　缺失/陈旧报价防成本替代与意图/成交分离（D3 [#92](https://github.com/thinksmart-systems/m3/pull/92) `2585d48`）、有限资金首笔模拟买入与精确 `Decimal` 现金/持仓对账账本 `m3 ledger`（D5 [#97](https://github.com/thinksmart-systems/m3/pull/97) `ebee65a`）；桌面组合记账视图待补。
 
 ## 跨阶段验收 · 一个判断能否被检验
 
