@@ -114,25 +114,40 @@ pub(super) fn resolve_revise_target(
     if parsed_key.kind == "open_question" {
         let prior_question = understanding::load_understanding(paths, &parsed_key.ticker)?
             .and_then(|rec| {
-                rec.history
+                let exact_ver = rec
+                    .history
                     .iter()
                     .find(|v| v.version == parsed_key.judgment_version)
-                    .and_then(|v| v.notes.next_question.clone())
                     .or_else(|| {
                         rec.active_draft
                             .as_ref()
                             .filter(|d| d.version == parsed_key.judgment_version)
-                            .and_then(|d| d.notes.next_question.clone())
                     })
                     .or_else(|| {
                         rec.draft_history
                             .iter()
                             .find(|d| d.version == parsed_key.judgment_version)
-                            .and_then(|d| d.notes.next_question.clone())
+                    })?;
+                exact_ver
+                    .notes
+                    .next_question
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|q| !q.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        // Mirror `resume_next_question`: if a draft version left `next_question`
+                        // blank, it inherited the latest prior confirmed version's question.
+                        rec.history
+                            .iter()
+                            .rev()
+                            .find(|v| v.version < parsed_key.judgment_version)
+                            .and_then(|v| v.notes.next_question.as_deref())
+                            .map(str::trim)
+                            .filter(|q| !q.is_empty())
+                            .map(str::to_owned)
                     })
-            })
-            .map(|q| q.trim().to_owned())
-            .filter(|q| !q.is_empty());
+            });
 
         ensure!(
             prior_question.is_some(),
