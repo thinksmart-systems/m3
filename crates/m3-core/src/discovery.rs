@@ -40,6 +40,8 @@ const DEFAULT_SCREEN_QUESTION: &str = "哪些非金融企业连续多年保持�
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DiscoveryScanState {
+    /// No initial filing scan has started yet (empty local lakehouse and no sync in progress).
+    NotStarted,
     /// Background or initial scan is in progress; partial results (if any) may be displayed.
     Scanning {
         scanned_companies: usize,
@@ -674,10 +676,7 @@ fn resolve_scan_state(
                 scanned_companies: 0,
             };
         }
-        return DiscoveryScanState::Scanning {
-            scanned_companies: 0,
-            total_companies: (summary.total_companies > 0).then_some(summary.total_companies),
-        };
+        return DiscoveryScanState::NotStarted;
     }
 
     if candidates.is_empty() {
@@ -705,6 +704,12 @@ fn build_coverage_summary(
 
     let mut coverage_gaps = Vec::new();
     match state {
+        DiscoveryScanState::NotStarted => {
+            coverage_gaps.push(
+                "尚未开始首次美股财报扫描；点击开始同步或运行 `m3 universe sync` 后将自动展示已核验候选。"
+                    .to_owned(),
+            );
+        }
         DiscoveryScanState::Offline { reason } => {
             coverage_gaps.push(format!("当前离线或无法连接数据源：{reason}"));
         }
@@ -949,10 +954,22 @@ mod tests {
     fn p1_empty_workspace_discovery_ignore_and_demo_never_mutate_personal_files() {
         let paths = empty_temp_paths("readonly");
 
-        // Fresh empty workspace: no watchlist.json, no dossiers/, no journal.json, no m3.duckdb.
+        // Fresh empty workspace with no running sync -> honest NotStarted (NEVER false Scanning!).
         let feed_empty = build_discovery_feed(&paths, None, &DiscoveryOptions::default()).unwrap();
+        assert_eq!(feed_empty.state, DiscoveryScanState::NotStarted);
+
+        // Explicitly signaling an active sync returns Scanning.
+        let feed_scanning = build_discovery_feed(
+            &paths,
+            None,
+            &DiscoveryOptions {
+                is_scanning: true,
+                ..DiscoveryOptions::default()
+            },
+        )
+        .unwrap();
         assert!(matches!(
-            feed_empty.state,
+            feed_scanning.state,
             DiscoveryScanState::Scanning { .. }
         ));
 
@@ -1003,10 +1020,7 @@ mod tests {
         assert!(paths.lake_db_path().exists());
         let feed_with_db =
             build_discovery_feed(&paths, None, &DiscoveryOptions::default()).unwrap();
-        assert!(matches!(
-            feed_with_db.state,
-            DiscoveryScanState::Scanning { .. }
-        ));
+        assert_eq!(feed_with_db.state, DiscoveryScanState::NotStarted);
         assert!(!paths.watchlist_path().exists());
         assert!(!paths.dossiers_dir().exists());
         assert!(!paths.journal_path().exists());

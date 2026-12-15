@@ -329,10 +329,11 @@ fn render_inbox_filter_bar(store: AppStore, filter_tabs: nsh_ui_sdk::TabsParts) 
 
 fn render_inbox_body(store: AppStore) -> View {
     let l = store.lang.get();
-    match store.inbox_view_mode.get() {
+    let sub = match store.inbox_view_mode.get() {
         InboxViewMode::Briefing => render_briefing_view(store, l),
         InboxViewMode::Stream => render_stream_view(store, l),
-    }
+    };
+    crate::views::today_review_panel::today_shared_top_shell(store, sub)
 }
 
 fn render_briefing_view(store: AppStore, l: UiLang) -> View {
@@ -1239,9 +1240,7 @@ fn render_stream_view(store: AppStore, l: UiLang) -> View {
             content = content.child(onboarding_card(store));
         }
         content = content
-            .child(crate::views::today_review_panel::today_with_discovery(
-                store,
-            ))
+            .child(crate::views::discovery_panel::discovery_panel(store))
             .child(render_inbox_empty_lake_state(store, l));
         return view()
             .flex_1()
@@ -1286,7 +1285,7 @@ fn render_stream_view(store: AppStore, l: UiLang) -> View {
             TriageVerdict::Noise => 2u8,
         });
 
-        let mut list_col = crate::views::today_review_panel::today_list_header(store);
+        let mut list_col = view().flex().flex_col();
 
         // 1. 证伪警报 & 能力圈实质异动
         if !alerts_material.is_empty() {

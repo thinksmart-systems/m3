@@ -96,7 +96,7 @@ fn m2_empty_workspace_discovery_loads_off_thread_without_mutating_watchlist() {
     run_in_core(&mut core, 3, move || {
         let m2 = m2_check.borrow().unwrap();
         let feed = m2.discovery_feed.get_untracked().unwrap();
-        assert!(matches!(feed.state, DiscoveryScanState::Scanning { .. }));
+        assert_eq!(feed.state, DiscoveryScanState::NotStarted);
         assert!(!feed.llm_required);
         assert!(!feed.mutates_personal_watchlist);
         // Toggle isolated read-only demo fixture.
@@ -357,6 +357,23 @@ fn m2_primary_nav_maps_cleanly_to_three_groups_preserving_all_workspace_tabs() {
         PrimaryNavGroup::PortfolioReview.default_tab(),
         WorkspaceTab::Journal
     );
+
+    // Primary sidebar entries are strictly 3 (`Today`, `Company`, `PortfolioReview`), while
+    // `Universe` and `Industry` are separated into the quieter secondary Tools section.
+    let primary = PrimaryNavGroup::primary_tabs();
+    let tools = PrimaryNavGroup::secondary_tool_tabs();
+    assert_eq!(
+        primary,
+        [
+            WorkspaceTab::Inbox,
+            WorkspaceTab::Baskets,
+            WorkspaceTab::Journal
+        ]
+    );
+    assert_eq!(tools, [WorkspaceTab::Universe, WorkspaceTab::Industry]);
+    for tab in tools {
+        assert!(!primary.contains(&tab));
+    }
 }
 
 #[test]

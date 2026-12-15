@@ -139,12 +139,16 @@ mod tests {
     fn cli_discovery_demo_and_empty_workspace_are_readonly() {
         let paths = temp_empty_workspace("demo");
 
-        // 1. Empty workspace without LLM or lakehouse -> distinct scanning state, zero mutations.
+        // 1. Empty workspace without LLM or running sync -> honest `not_started`, zero mutations.
         let empty_res = cmd_discovery(&paths, &[]).unwrap();
         assert_eq!(empty_res["ok"], true);
-        assert_eq!(empty_res["data"]["state"]["kind"], "scanning");
+        assert_eq!(empty_res["data"]["state"]["kind"], "not_started");
         assert_eq!(empty_res["data"]["llm_required"], false);
         assert_eq!(empty_res["data"]["mutates_personal_watchlist"], false);
+
+        // 1b. Explicit `--scanning` flag reports `scanning`.
+        let scanning_res = cmd_discovery(&paths, &["--scanning".to_owned()]).unwrap();
+        assert_eq!(scanning_res["data"]["state"]["kind"], "scanning");
 
         // 2. Offline hint -> distinct offline state.
         let offline_res = cmd_discovery(
