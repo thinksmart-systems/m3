@@ -60,11 +60,13 @@ fn research_runs_triage_briefings_and_notes_survive_duckdb_cleanup_and_rebuild()
         filing_date: Some("2026-10-01".to_owned()),
         quote: "Renewal rates in US & Canada remained 92.9%.".to_owned(),
         source_url: "https://www.sec.gov/Archives/edgar/data/909832/cost-10k.htm".to_owned(),
+        ..Default::default()
     };
     let triage = SignalTriageRecord {
         signal_id: "sig-cost-1".to_owned(),
         ticker: "COST".to_owned(),
         verdict: TriageVerdict::FalsificationAlert,
+        inference: Default::default(),
         headline: "Renewal rate dip watch".to_owned(),
         rationale: "Check international renewal trend.".to_owned(),
         matched_metrics: vec!["renewal_rate".to_owned()],
@@ -95,6 +97,7 @@ fn research_runs_triage_briefings_and_notes_survive_duckdb_cleanup_and_rebuild()
             signal_id: triage.signal_id.clone(),
             ticker: "COST".to_owned(),
             verdict: TriageVerdict::FalsificationAlert,
+            inference: Default::default(),
             headline: triage.headline.clone(),
             rationale: triage.rationale.clone(),
             fallback_no_metrics_warning: false,
@@ -183,6 +186,7 @@ fn legacy_duckdb_rows_are_exported_before_cleanup_and_corrupt_db_refuses_delete(
         signal_id: "legacy-sig-1".to_owned(),
         ticker: "AAPL".to_owned(),
         verdict: TriageVerdict::Material,
+        inference: Default::default(),
         headline: "Services margin expanded".to_owned(),
         rationale: "Gross margin rose 140 bps.".to_owned(),
         matched_metrics: vec!["gross_margin".to_owned()],
@@ -192,6 +196,7 @@ fn legacy_duckdb_rows_are_exported_before_cleanup_and_corrupt_db_refuses_delete(
             filing_date: Some("2026-10-30".to_owned()),
             quote: "Services gross margin reached 74.1%.".to_owned(),
             source_url: "https://www.sec.gov/aapl".to_owned(),
+            ..Default::default()
         }],
         fallback_no_metrics_warning: false,
         model_used: "legacy-model".to_owned(),
@@ -302,6 +307,7 @@ async fn same_day_daily_briefing_refresh_three_times_enforces_daily_cap_and_pres
         signal_id: "sig-daily-cap-1".to_owned(),
         ticker: "COST".to_owned(),
         verdict: TriageVerdict::Material,
+        inference: Default::default(),
         headline: "Membership fee update".to_owned(),
         rationale: "Pricing power confirmed.".to_owned(),
         matched_metrics: vec!["renewal_rate".to_owned()],
@@ -578,6 +584,7 @@ fn alan_mount_and_briefing_context_survive_duckdb_cleanup_without_rebuilding_db(
         signal_id: "sig-alan-1".to_owned(),
         ticker: "COST".to_owned(),
         verdict: TriageVerdict::Material,
+        inference: Default::default(),
         headline: "Costco fee update".to_owned(),
         rationale: "Positive moat check.".to_owned(),
         matched_metrics: vec![],

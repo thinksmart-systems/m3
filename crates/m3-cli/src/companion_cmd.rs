@@ -49,7 +49,7 @@ mod tests {
         let response = root.join("response");
         let approved = json!({
             "ticker":"ABC","question":"Renewals?","connection_policy":{"selected_profile":"offline"},
-            "approved_excerpts":[{"ticker":"ABC","excerpt_id":"x","source_ref":"Report",
+            "approved_excerpts":[{"ticker":"ABC","excerpt_id":"x","period":"FY2025","source_ref":"Report",
                 "text":"New stores","sha256":sha256_hex(b"New stores")}]
         });
         store::write_json_atomic(&scope, &approved)?;
@@ -67,7 +67,7 @@ mod tests {
         assert!(!root.join("workbench").exists());
         let reply = json!({
             "supporting_points":[],"counterevidence":["Expansion"],"unknowns":["Cohorts"],
-            "next_question":"Retention?","citations":[{"ticker":"ABC","excerpt_id":"x","quote":"New stores"}]
+            "next_question":"Retention?","citations":[{"ticker":"ABC","excerpt_id":"x","period":"FY2025","quote":"New stores"}]
         });
         store::write_json_atomic(&response, &reply)?;
         assert_eq!(verify("abc")?["data"]["status"], "completed");
@@ -75,7 +75,7 @@ mod tests {
         let data = &before["data"];
         assert_eq!(
             data["persisted_findings"][0]["output"]["citations"][0]["status"],
-            "verified_primary_source"
+            "verbatim_verified"
         );
         assert_eq!(data["chat_history"][0]["question"], "Renewals?");
         call(&["clear-chat", "ABC"])?;

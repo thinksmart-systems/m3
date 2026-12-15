@@ -24,11 +24,12 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::alan_client::{M3AlanBackend, M3WorkstreamKind, run_m3_single_turn};
+use crate::alan_companion::{InferenceStatus, SourceText, TextStatus, model_object};
 use crate::alan_connection;
 use crate::budget;
 use crate::i18n::UiLang;
 use crate::lake::LakeDb;
-use crate::lake_l1::{SignalInboxRow, SignalKind};
+use crate::lake_l1::{SignalEvidence, SignalInboxRow, SignalKind};
 use crate::model::{Bucket, Dossier, MungerReport, serde_decimal, serde_decimal_opt};
 use crate::store::{self, WorkspacePaths};
 
@@ -76,12 +77,22 @@ pub enum TriageVerdict {
     Noise,
     Material,
     FalsificationAlert,
+    NeedsVerification,
 }
 
 impl TriageVerdict {
+    pub fn priority(self) -> u8 {
+        match self {
+            Self::FalsificationAlert => 2,
+            Self::Material => 1,
+            Self::Noise | Self::NeedsVerification => 0,
+        }
+    }
+
     /// Canonical lowercase storage key.
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::NeedsVerification => "needs_verification",
             Self::Noise => "noise",
             Self::Material => "material",
             Self::FalsificationAlert => "falsification_alert",
@@ -100,19 +111,24 @@ impl FromStr for TriageVerdict {
 
     fn from_str(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "needs_verification" => Ok(Self::NeedsVerification),
             "noise" => Ok(Self::Noise),
             "material" => Ok(Self::Material),
             "falsification_alert" | "falsification" | "alert" => Ok(Self::FalsificationAlert),
             other => anyhow::bail!(
-                "unknown triage verdict '{other}'; expected noise|material|falsification_alert"
+                "unknown triage verdict '{other}'; expected noise|material|falsification_alert|needs_verification"
             ),
         }
     }
 }
 
-/// Primary filing or evidence quote attached to a [`SignalTriageRecord`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Legacy quotes have no verification metadata and require review.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriageQuote {
+    #[serde(default)]
+    pub ticker: String,
+    #[serde(default)]
+    pub status: TextStatus,
     pub section: String,
     #[serde(default)]
     pub filing_date: Option<String>,
@@ -127,6 +143,8 @@ pub struct SignalTriageRecord {
     pub signal_id: String,
     pub ticker: String,
     pub verdict: TriageVerdict,
+    #[serde(default)]
+    pub inference: InferenceStatus,
     pub headline: String,
     pub rationale: String,
     #[serde(default)]
@@ -152,6 +170,8 @@ pub struct TriageRunSummary {
     pub skipped_budget_or_quota: usize,
     pub skipped_no_connection: usize,
     pub dry_run: bool,
+    #[serde(default)]
+    pub needs_verification_count: usize,
     pub noise_count: usize,
     pub material_count: usize,
     pub falsification_alert_count: usize,
@@ -236,6 +256,8 @@ pub struct WatchdogHitItem {
     pub signal_id: String,
     pub ticker: String,
     pub verdict: TriageVerdict,
+    #[serde(default)]
+    pub inference: InferenceStatus,
     pub headline: String,
     pub rationale: String,
     pub fallback_no_metrics_warning: bool,
@@ -593,7 +615,8 @@ fn read_signal_triage_row(row: &duckdb::Row<'_>) -> duckdb::Result<SignalTriageR
     Ok(SignalTriageRecord {
         signal_id,
         ticker,
-        verdict: TriageVerdict::from_str(&verdict_raw).unwrap_or(TriageVerdict::Material),
+        verdict: TriageVerdict::from_str(&verdict_raw).unwrap_or(TriageVerdict::NeedsVerification),
+        inference: InferenceStatus::UnverifiedInference,
         headline,
         rationale,
         matched_metrics: serde_json::from_str(&matched_json).unwrap_or_default(),
@@ -653,6 +676,23 @@ fn read_circle_briefing_row(row: &duckdb::Row<'_>) -> duckdb::Result<CircleBrief
 /// `OUT`, `TOO HARD`, and non-Circle Discovery companies stay at 0 LLM tokens.
 pub fn is_proactive_triage_eligible(bucket: Option<Bucket>) -> bool {
     matches!(bucket, Some(Bucket::Watch | Bucket::Core))
+}
+
+// Signals can include another issuer's disclosures and generated warning/event summaries.
+fn approved_evidence(signal: &SignalInboxRow) -> impl Iterator<Item = &SignalEvidence> {
+    signal.evidence.iter().take(5).filter(|ev| {
+        ev.ticker.eq_ignore_ascii_case(signal.primary_ticker.trim())
+            && ev
+                .chunk_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+            && ev
+                .filing_date
+                .as_deref()
+                .is_some_and(|d| d.parse::<NaiveDate>().is_ok())
+            && !ev.section.trim().is_empty()
+            && !ev.quote.trim().is_empty()
+    })
 }
 
 /// Composes the L1.5 Circle Filing Watchdog triage prompt for a single signal.
@@ -758,27 +798,12 @@ pub fn compose_l15_triage_prompt(
         "确定性底表快照: （暂无计算报告）".to_owned()
     };
 
-    let evidence_block = if signal.evidence.is_empty() {
-        "一手公告/新闻证据切片: （无原文切片）".to_owned()
-    } else {
-        let lines: Vec<String> = signal
-            .evidence
-            .iter()
-            .take(5)
-            .enumerate()
-            .map(|(i, ev)| {
-                format!(
-                    "  [{}] section={} | date={} | url={}\n      quote: \"{}\"",
-                    i + 1,
-                    ev.section,
-                    ev.filing_date.as_deref().unwrap_or("—"),
-                    ev.source_url,
-                    ev.quote.trim()
-                )
-            })
-            .collect();
-        format!("一手公告/新闻证据切片:\n{}", lines.join("\n"))
-    };
+    let evidence_block = approved_evidence(signal)
+        .map(|ev| {
+            serde_json::json!({"ticker": ev.ticker, "section": ev.section,
+            "filing_date": ev.filing_date, "source_url": ev.source_url, "quote": ev.quote})
+        })
+        .collect::<Vec<_>>();
 
     let prompt = format!(
         "你是 Project-M3 的 Alan L1.5 能力圈公告守望者 (Watchdog)。\n\
@@ -792,7 +817,8 @@ pub fn compose_l15_triage_prompt(
          - summary: {}\n\n\
          {report_summary}\n\n\
          {metrics_block}\n\n\
-         {evidence_block}\n\n\
+         可引用的原文切片：{}\n\n\
+         仅引用上述切片，逐字复制出处与连续原文；转述标记 paraphrase=true，无引用请返回空数组。\n\
          请仅输出一个合法 JSON 对象（不要加多余解释），字段格式如下：\n\
          {{\n\
            \"verdict\": \"noise | material | falsification_alert\",\n\
@@ -800,31 +826,70 @@ pub fn compose_l15_triage_prompt(
            \"rationale\": \"结合原文引文与证伪锚点的简明理由\",\n\
            \"matched_metrics\": [\"命中的证伪指标或预警条目\"],\n\
            \"suggested_metrics\": [\"建议补充到档案的可检验证伪指标\"],\n\
-           \"quotes\": [{{\"section\": \"...\", \"filing_date\": \"...\", \"quote\": \"原文逐字摘录\", \"source_url\": \"...\"}}]\n\
+           \"quotes\": [{{\"ticker\": \"{ticker}\", \"paraphrase\": false, \"section\": \"...\", \"filing_date\": \"...\", \"quote\": \"原文逐字摘录\", \"source_url\": \"...\"}}]\n\
          }}",
         signal.signal_id,
         signal.kind.as_str(),
         signal.title,
         signal.summary,
+        serde_json::Value::Array(evidence_block),
     );
 
     (prompt, fallback_no_metrics_warning)
 }
 
-#[derive(Debug, Deserialize)]
-struct RawTriageJson {
-    #[serde(default)]
-    verdict: Option<String>,
-    #[serde(default)]
-    headline: Option<String>,
-    #[serde(default)]
-    rationale: Option<String>,
-    #[serde(default)]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawTriageJson<'a> {
+    verdict: Option<TriageVerdict>,
+    headline: String,
+    rationale: String,
     matched_metrics: Vec<String>,
-    #[serde(default)]
     suggested_metrics: Vec<String>,
-    #[serde(default)]
-    quotes: Vec<TriageQuote>,
+    #[serde(borrow)]
+    quotes: Vec<&'a serde_json::value::RawValue>,
+}
+
+// The model can declare a paraphrase, never its own verification status.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawQuote {
+    ticker: String,
+    section: String,
+    filing_date: Option<String>,
+    quote: String,
+    source_url: String,
+    paraphrase: bool,
+}
+
+impl RawQuote {
+    fn check(self, signal: &SignalInboxRow) -> TriageQuote {
+        let status = approved_evidence(signal)
+            .filter(|ev| ev.section == self.section && ev.source_url == self.source_url)
+            .map(|ev| {
+                SourceText {
+                    ticker: &ev.ticker,
+                    period: ev.filing_date.as_deref().unwrap_or_default(),
+                    text: &ev.quote,
+                }
+                .check(
+                    &self.ticker,
+                    self.filing_date.as_deref().unwrap_or_default(),
+                    &self.quote,
+                    self.paraphrase,
+                )
+            })
+            .find(|status| *status != TextStatus::NeedsVerification)
+            .unwrap_or_default();
+        TriageQuote {
+            ticker: self.ticker,
+            status,
+            section: self.section,
+            filing_date: self.filing_date,
+            quote: self.quote,
+            source_url: self.source_url,
+        }
+    }
 }
 
 /// Parses Alan's L1.5 triage response into a [`SignalTriageRecord`], never panicking on malformed output.
@@ -838,162 +903,43 @@ pub fn parse_l15_triage_response(
     created_at_ms: u64,
 ) -> SignalTriageRecord {
     let ticker = signal.primary_ticker.trim().to_ascii_uppercase();
-    let parsed_opt = extract_json_object(raw)
-        .and_then(|slice| serde_json::from_str::<RawTriageJson>(slice).ok());
-
-    let fallback_quotes: Vec<TriageQuote> = signal
-        .evidence
-        .iter()
-        .take(3)
-        .filter(|ev| !ev.quote.trim().is_empty())
-        .map(|ev| TriageQuote {
-            section: ev.section.clone(),
-            filing_date: ev.filing_date.clone(),
-            quote: ev.quote.trim().to_owned(),
-            source_url: ev.source_url.clone(),
+    let raw = raw.trim();
+    let json = raw
+        .strip_prefix("```json")
+        .or_else(|| raw.strip_prefix("```"))
+        .and_then(|s| s.strip_suffix("```"))
+        .map(str::trim)
+        .unwrap_or(raw);
+    let (parsed, quotes) = model_object::<RawTriageJson>(json)
+        .and_then(|parsed| {
+            let quotes = parsed
+                .quotes
+                .iter()
+                .map(|q| model_object::<RawQuote>(q.get()))
+                .collect::<Option<Vec<_>>>()?;
+            Some((parsed, quotes))
         })
-        .collect();
-
-    if let Some(parsed) = parsed_opt {
-        let verdict = parsed
-            .verdict
-            .as_deref()
-            .and_then(|v| TriageVerdict::from_str(v).ok())
-            .unwrap_or_else(|| infer_verdict_from_text(raw, signal.kind));
-        let headline = parsed
-            .headline
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| signal.title.clone());
-        let rationale = parsed
-            .rationale
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| signal.summary.clone());
-        let matched_metrics = clean_string_list(parsed.matched_metrics);
-        let suggested_metrics = clean_string_list(parsed.suggested_metrics);
-        let quotes: Vec<TriageQuote> = parsed
-            .quotes
-            .into_iter()
-            .filter(|q| !q.quote.trim().is_empty())
-            .map(|mut q| {
-                q.section = q.section.trim().to_owned();
-                q.quote = q.quote.trim().to_owned();
-                q.source_url = q.source_url.trim().to_owned();
-                q
-            })
-            .collect();
-
-        return SignalTriageRecord {
-            signal_id: signal.signal_id.clone(),
-            ticker,
-            verdict,
-            headline,
-            rationale,
-            matched_metrics,
-            suggested_metrics,
-            quotes: if quotes.is_empty() {
-                fallback_quotes
-            } else {
-                quotes
-            },
-            fallback_no_metrics_warning,
-            model_used: model_used.to_owned(),
-            tokens_used,
-            cost_usd: cost_usd.normalize(),
-            created_at_ms,
-        };
-    }
-
-    let cleaned_raw = raw.trim();
+        .unwrap_or_default();
+    let summary = |text: &str, fallback: &str| match text.trim() {
+        "" => fallback.to_owned(),
+        text => text.to_owned(),
+    };
     SignalTriageRecord {
         signal_id: signal.signal_id.clone(),
         ticker,
-        verdict: infer_verdict_from_text(cleaned_raw, signal.kind),
-        headline: signal.title.clone(),
-        rationale: if cleaned_raw.is_empty() {
-            signal.summary.clone()
-        } else {
-            truncate_chars(cleaned_raw, 600)
-        },
-        matched_metrics: Vec::new(),
-        suggested_metrics: Vec::new(),
-        quotes: fallback_quotes,
+        verdict: parsed.verdict.unwrap_or(TriageVerdict::NeedsVerification),
+        inference: InferenceStatus::UnverifiedInference,
+        headline: summary(&parsed.headline, &signal.title),
+        rationale: summary(&parsed.rationale, &signal.summary),
+        matched_metrics: clean_string_list(parsed.matched_metrics),
+        suggested_metrics: clean_string_list(parsed.suggested_metrics),
+        quotes: quotes.into_iter().map(|q| q.check(signal)).collect(),
         fallback_no_metrics_warning,
         model_used: model_used.to_owned(),
         tokens_used,
         cost_usd: cost_usd.normalize(),
         created_at_ms,
     }
-}
-
-fn infer_verdict_from_text(raw: &str, kind: SignalKind) -> TriageVerdict {
-    let lower = raw.to_ascii_lowercase();
-    if lower.contains("falsification_alert") || lower.contains("falsification") {
-        TriageVerdict::FalsificationAlert
-    } else if lower.contains("material") {
-        TriageVerdict::Material
-    } else if lower.contains("noise") {
-        TriageVerdict::Noise
-    } else if kind == SignalKind::RedFlag {
-        TriageVerdict::Material
-    } else {
-        TriageVerdict::Noise
-    }
-}
-
-fn extract_json_object(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    let stripped = if let Some(after_fence) = trimmed.strip_prefix("```json") {
-        after_fence
-            .trim_start()
-            .strip_suffix("```")
-            .unwrap_or(after_fence)
-            .trim()
-    } else if let Some(after_fence) = trimmed.strip_prefix("```") {
-        after_fence
-            .trim_start()
-            .strip_suffix("```")
-            .unwrap_or(after_fence)
-            .trim()
-    } else {
-        trimmed
-    };
-
-    let start = stripped.find('{')?;
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (rel_idx, ch) in stripped[start..].char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && in_string {
-            escaped = true;
-            continue;
-        }
-        if ch == '"' {
-            in_string = !in_string;
-            continue;
-        }
-        if in_string {
-            continue;
-        }
-        if ch == '{' {
-            depth += 1;
-        } else if ch == '}' {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                return Some(&stripped[start..=start + rel_idx]);
-            }
-        }
-    }
-    None
 }
 
 fn clean_string_list(items: Vec<String>) -> Vec<String> {
@@ -1056,6 +1002,7 @@ pub async fn run_l15_circle_triage_with_backend(
         skipped_budget_or_quota: 0,
         skipped_no_connection: 0,
         dry_run,
+        needs_verification_count: 0,
         noise_count: 0,
         material_count: 0,
         falsification_alert_count: 0,
@@ -1116,17 +1063,8 @@ pub async fn run_l15_circle_triage_with_backend(
                 rationale: truncate_chars(&prompt, 240),
                 matched_metrics: Vec::new(),
                 suggested_metrics: Vec::new(),
-                quotes: sig
-                    .evidence
-                    .iter()
-                    .take(2)
-                    .map(|ev| TriageQuote {
-                        section: ev.section.clone(),
-                        filing_date: ev.filing_date.clone(),
-                        quote: ev.quote.clone(),
-                        source_url: ev.source_url.clone(),
-                    })
-                    .collect(),
+                inference: InferenceStatus::UnverifiedInference,
+                quotes: Vec::new(),
                 fallback_no_metrics_warning: fallback_warning,
                 model_used: "dry_run".to_owned(),
                 tokens_used: 0,
@@ -1206,6 +1144,7 @@ fn tally_record(summary: &mut TriageRunSummary, record: &SignalTriageRecord) {
     summary.tokens_used = summary.tokens_used.saturating_add(record.tokens_used);
     summary.cost_usd = (summary.cost_usd + record.cost_usd).normalize();
     match record.verdict {
+        TriageVerdict::NeedsVerification => summary.needs_verification_count += 1,
         TriageVerdict::Noise => summary.noise_count += 1,
         TriageVerdict::Material => summary.material_count += 1,
         TriageVerdict::FalsificationAlert => summary.falsification_alert_count += 1,
@@ -1347,7 +1286,10 @@ pub fn build_deterministic_briefing(
         .into_iter()
         .filter(|rec| {
             rec.created_at_ms >= window_start_ms
-                && rec.verdict != TriageVerdict::Noise
+                && matches!(
+                    rec.verdict,
+                    TriageVerdict::Material | TriageVerdict::FalsificationAlert
+                )
                 && is_proactive_triage_eligible(
                     bucket_by_ticker
                         .get(&rec.ticker.trim().to_ascii_uppercase())
@@ -1358,6 +1300,7 @@ pub fn build_deterministic_briefing(
             signal_id: rec.signal_id,
             ticker: rec.ticker,
             verdict: rec.verdict,
+            inference: rec.inference,
             headline: rec.headline,
             rationale: rec.rationale,
             fallback_no_metrics_warning: rec.fallback_no_metrics_warning,
@@ -1366,8 +1309,9 @@ pub fn build_deterministic_briefing(
         })
         .collect();
     watchdog_hits.sort_by(|a, b| {
-        verdict_priority(b.verdict)
-            .cmp(&verdict_priority(a.verdict))
+        b.verdict
+            .priority()
+            .cmp(&a.verdict.priority())
             .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
             .then_with(|| a.ticker.cmp(&b.ticker))
     });
@@ -1416,14 +1360,6 @@ pub fn build_deterministic_briefing(
         filing_deltas,
         watchdog_hits,
     })
-}
-
-fn verdict_priority(verdict: TriageVerdict) -> u8 {
-    match verdict {
-        TriageVerdict::FalsificationAlert => 2,
-        TriageVerdict::Material => 1,
-        TriageVerdict::Noise => 0,
-    }
 }
 
 /// Synchronous wrapper for [`generate_and_save_briefing`] for CLI and blocking callers.
@@ -1561,7 +1497,7 @@ fn compose_briefing_summary_prompt(briefing: &CircleBriefing, lang: UiLang) -> S
         }
     }
     if !briefing.watchdog_hits.is_empty() {
-        lines.push("Alan L1.5 Watchdog Hits:".to_owned());
+        lines.push("Alan L1.5 Watchdog Hits (unverified inferences):".to_owned());
         for hit in briefing.watchdog_hits.iter().take(10) {
             lines.push(format!(
                 "- {} [{}]: {} — {}",
@@ -1908,6 +1844,7 @@ mod tests {
             signal_id: "sig-1".to_owned(),
             ticker: "aapl".to_owned(),
             verdict: TriageVerdict::FalsificationAlert,
+            inference: Default::default(),
             headline: "Services margin hit".to_owned(),
             rationale: "Matched metric".to_owned(),
             matched_metrics: vec!["Services gross margin < 68%".to_owned()],
@@ -1917,6 +1854,7 @@ mod tests {
                 filing_date: Some("2026-11-01".to_owned()),
                 quote: "Services gross margin fell to 66.5%.".to_owned(),
                 source_url: "https://sec.gov/aapl".to_owned(),
+                ..Default::default()
             }],
             fallback_no_metrics_warning: false,
             model_used: "gpt-5.4".to_owned(),
@@ -2027,21 +1965,69 @@ mod tests {
         assert_eq!(rec.verdict, TriageVerdict::Noise);
         assert_eq!(rec.headline, "Routine 8-K");
         assert!(rec.fallback_no_metrics_warning);
-        // Falls back to signal evidence quote when model omitted quotes.
-        assert_eq!(rec.quotes.len(), 1);
+        assert!(rec.quotes.is_empty());
 
-        let broken = "Potential falsification_alert: gross margin fell sharply.";
-        let rec_broken = parse_l15_triage_response(
-            broken,
-            &sig,
-            false,
-            "gpt-5.4",
-            100,
-            Decimal::ZERO,
-            1_795_000_000_000,
+        for broken in [
+            "Potential falsification_alert: gross margin fell sharply.",
+            r#"{"headline":"material"}"#,
+            r#"{"verdict":"noise","quotes":[["MCO","item_5_02","2026-11-25","CFO"]]}"#,
+            r#"{"verdict":"noise","quotes":[{"status":"verbatim_verified","quote":"fake"}]}"#,
+        ] {
+            let rec = parse_l15_triage_response(broken, &sig, false, "mock", 100, Decimal::ZERO, 1);
+            assert_eq!(rec.verdict, TriageVerdict::NeedsVerification);
+            assert!(rec.quotes.is_empty());
+        }
+    }
+
+    #[test]
+    fn filing_match_verifies_only_the_text_and_never_the_inference() -> Result<()> {
+        use TextStatus::*;
+        use serde_json::json;
+        let mut sig = sample_signal("sig-citations", "MCO", SignalKind::RedFlag);
+        let mut prior = sig.evidence[0].clone();
+        prior.filing_date = Some("2025-11-25".into());
+        prior.quote = "CFO was appointed".into();
+        sig.evidence.push(prior);
+        let cite = |ticker, date, quote, paraphrase| {
+            json!({
+                "ticker":ticker, "section":"item_5_02", "filing_date":date,
+                "source_url":sig.evidence[0].source_url, "quote":quote, "paraphrase":paraphrase
+            })
+        };
+        let date = "2026-11-25";
+        let exact = "CFO resigned effective immediately";
+        let raw = json!({"verdict":"material","rationale":"The CFO kept the job.","quotes":[
+            cite("MCO", date, exact, false),
+            cite("OTHER", date, exact, false),
+            cite("MCO", "2025-11-25", exact, false),
+            cite("MCO", date, "CFO was appointed", false),
+            cite("MCO", date, "CFO resigned immediately", false),
+            cite("MCO", date, "CFO resigned effective tomorrow", false),
+            cite("MCO", date, "The CFO left", true),
+        ]});
+        let parse = |sig: &SignalInboxRow| {
+            parse_l15_triage_response(&raw.to_string(), sig, false, "mock", 1, Decimal::ZERO, 1)
+        };
+        let rec = parse(&sig);
+        assert_eq!(rec.inference, InferenceStatus::UnverifiedInference);
+        assert_eq!(rec.quotes[0].status, VerbatimVerified);
+        assert!(
+            rec.quotes[1..6]
+                .iter()
+                .all(|q| q.status == NeedsVerification)
         );
-        assert_eq!(rec_broken.verdict, TriageVerdict::FalsificationAlert);
-        assert_eq!(rec_broken.quotes.len(), 1);
+        assert_eq!(rec.quotes[6].status, Paraphrase);
+        let conn = Connection::open_in_memory()?;
+        upsert_signal_triage(&conn, &rec)?;
+        assert_eq!(get_signal_triage(&conn, &sig.signal_id)?, Some(rec));
+        let mut summary = sig.clone();
+        summary.evidence[0].chunk_id = None;
+        assert_eq!(parse(&summary).quotes[0].status, NeedsVerification);
+        sig.evidence[0].ticker = "OTHER".into();
+        assert_eq!(parse(&sig).quotes[0].status, NeedsVerification);
+        let (prompt, _) = compose_l15_triage_prompt(&sig, None, None);
+        assert!(!prompt.contains(exact));
+        Ok(())
     }
 
     #[tokio::test]
@@ -2191,6 +2177,7 @@ mod tests {
                 signal_id: "sig-cost-mat".to_owned(),
                 ticker: "COST".to_owned(),
                 verdict: TriageVerdict::Material,
+                inference: Default::default(),
                 headline: "Membership pricing update".to_owned(),
                 rationale: "Positive pricing power signal".to_owned(),
                 matched_metrics: vec![],

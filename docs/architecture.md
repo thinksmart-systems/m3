@@ -12,7 +12,7 @@
 | [示例](../crates/m3-core/src/starter.rs)预设核心公司。[桌面分拣](../apps/m3-nsh/src/stores/app_store.rs)可先改状态和名单再启动研究 | 只想阅读却改变归类，任务忙时信号已显示研究中 | P1、P2 |
 | [费曼确认](../crates/m3-core/src/feynman.rs)看待审核标记和时间。[条件编辑](../crates/m3-core/src/store.rs)可改变条款而保留旧时间 | 老签字似乎覆盖新条件。账本中的另一份证伪文字未必被监测 | P2 |
 | [估价](../crates/m3-core/src/calculator.rs)默认使用估值下沿。[简报](../crates/m3-core/src/proactive.rs)先截全库结果再筛范围 | 默认价格被误解为个人计划，重要公告可能被遗漏 | P3、P4 |
-| [对话加载](../apps/m3-nsh/src/stores/app_store.rs)会重建旧证据卡。[分拣](../crates/m3-core/src/proactive.rs)接受模型提供的引文 | 旧判断旁可能出现今天的数据，原文与转述难区分 | P5 |
+| [对话加载](../apps/m3-nsh/src/stores/app_store.rs)会重建旧证据卡 | 旧判断旁可能出现今天的数据 | P5 |
 | [财报提取](../crates/m3-core/src/edgar/extract.rs)优先同期最新修订，[行情池](../crates/m3-core/src/universe/scoring.rs)按当前质量和自选确定 | 今天的快照无法证明三年前知道什么 | P6 |
 | [记录决定](../crates/m3-core/src/store.rs)只追加日志。[净值展示](../apps/m3-nsh/src/views/journal.rs)另读现金和持仓，缺报价时可用成本 | 记过一次买入意向，无法据此计算真实可比的模拟收益 | P7、P8 |
 
@@ -64,7 +64,7 @@
 
 **当前接入**　[客户端](../crates/m3-core/src/alan_client.rs)通过 `alan-app-sdk` 启动独立的 `alan host serve`，将 [M3 文件服务](../crates/m3-core/src/m3_fs/mod.rs)挂载到 `/mnt/m3`。现有任务区分挂载和写入权限，文件服务仍可提供观察名单、决策日志和多家公司档案。只读挂载本身不能保证反方看不到本人判断。
 
-[单公司陪读](../crates/m3-core/src/alan_companion.rs)另有[离线核验入口](agent-interface.md)。它能检查引文是否逐字出现在给定片段中。片段本身是否来自真实原件、上下文能否支持推论、反方有没有受到本人立场影响，需分别验证。独立首读时还须排除可选的 `prior_understanding`，并检查问题措辞是否泄露立场。
+[单公司陪读](../crates/m3-core/src/alan_companion.rs)另有[离线核验入口](agent-interface.md)。它与[分拣](../crates/m3-core/src/proactive.rs)共用逐字核验，限定公司、期间与获准片段，分拣按披露日期区分来源。片段本身是否来自真实原件、上下文能否支持推论、反方有没有受到本人立场影响，需分别验证。独立首读时还须排除可选的 `prior_understanding`，并检查问题措辞是否泄露立场。
 
 **目标约束**　Alan 管理研究任务，M3 持有财务事实、研究记录与本人判断。复用同一套 Alan 接入，按任务控制可见材料。
 

@@ -9974,11 +9974,11 @@ mod tests {
             citations_json: "[]".into(),
         })
         .unwrap();
-
         let rec = SignalTriageRecord {
             signal_id: "sig-nov-1".into(),
             ticker: "mco".into(),
             verdict: TriageVerdict::Material,
+            inference: Default::default(),
             headline: "Material filing".into(),
             rationale: "Issuance rose.".into(),
             matched_metrics: vec!["margin".into()],

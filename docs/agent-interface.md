@@ -141,17 +141,17 @@ m3 monitor check QHMS --input-file disclosures.json
 `scope.json` 中的 `sha256` 是对片段 `text` 原始 UTF-8 字节计算的小写十六进制摘要。片段 ID 在本次授权内唯一，`source_ref` 仅作出处标记。可选的 `evidence_snapshot_id` 必须指向工作区内可验证的同公司快照。可选的 `prior_understanding` 仅含 `ticker`、`version`、`change_summary`。
 
 ```json
-{"ticker":"ABC","question":"What could explain growth?","connection_policy":{"selected_profile":"offline"},"approved_excerpts":[{"ticker":"ABC","excerpt_id":"x","source_ref":"Report","text":"New stores","sha256":"ff280aaccc8b678eaef5f1084e974e5cb38e6439fc83497e93f43e4ae14a9fdf"}]}
+{"ticker":"ABC","question":"What could explain growth?","connection_policy":{"selected_profile":"offline"},"approved_excerpts":[{"ticker":"ABC","excerpt_id":"x","period":"FY2025","source_ref":"Report","text":"New stores","sha256":"ff280aaccc8b678eaef5f1084e974e5cb38e6439fc83497e93f43e4ae14a9fdf"}]}
 ```
 
-`response.json` 必须提供全部五个字段。引用须包含同公司代码、片段 ID 和非空连续原文。
+`response.json` 必须提供全部五个字段。引用须包含同公司代码、片段 ID、与获准片段完全相同的非空 `period` 和非空连续原文。转述请显式指定 `"paraphrase":true`。
 
 ```json
-{"supporting_points":[],"counterevidence":["Expansion"],"unknowns":["Cohorts"],"next_question":"Retention?","citations":[{"ticker":"ABC","excerpt_id":"x","quote":"New stores"}]}
+{"supporting_points":[],"counterevidence":["Expansion"],"unknowns":["Cohorts"],"next_question":"Retention?","citations":[{"ticker":"ABC","excerpt_id":"x","period":"FY2025","quote":"New stores"}]}
 ```
 
 - `ok` 表示命令是否执行成功。核验结果见 `data.status`。仅 `completed` 追加写入 `workbench/companion/<TICKER>.json`。格式错误、缺少引用、引文不符或越权均返回 `needs_verification`，保留此前记录。
-- `data.output.citations[].status` 逐条标记 `verified_primary_source`、`unverified_needs_check` 或 `cross_company_rejected`。授权材料越界见 `data.rejected_read`。核验只证明引文与获准片段逐字一致，原件真实性由提供者确认，模型观点仍属草稿。
+- `data.output.citations[].status` 逐条标记 `verbatim_verified`（逐字一致）、`paraphrase`（转述）或 `needs_verification`（待核查，包括缺少期间的历史记录）。仅逐字核验通过才附上核验来源并允许新结果存档。授权材料越界见 `data.rejected_read`。原件真实性由提供者确认，`data.output.inference` 始终为 `unverified_inference`。
 - `show` 读取记录，`clear-chat` 仅清空 `chat_history`。核验通过的来源、反例、未知、下一问和快照链接保留在 `persisted_findings`。本人判断始终独立存放。
 - 只有调用内核模型后端才检查额度。`quota_state` 默认 `unknown`，仅 `known_available` 可提交。额度耗尽、连接退役或要求付费回退均停止，`allow_paid_fallback` 默认 `false`。
 
@@ -203,7 +203,8 @@ m3 study show roic-1
 - `m3 inbox list [--status unread|all|watch|too_hard|researching|archived] [--kind discovery|ripple|strike|red_flag] [--limit N]`：返回 `{ "status_filter", "kind_filter", "summary", "count", "signals" }`，每条 `SignalInboxRow` 包含可溯源 `evidence` 卡片（`doc_type`、`section`、`filing_date`、`quote`、`source_url`、`similarity`）。
 - `m3 inbox triage <SIGNAL_ID> --status unread|researching|watch|too_hard|archived [--promote-watch]`：更新信号分拣状态；传入 `--promote-watch` 时同步将 `primary_ticker` 加入 `workbench/watchlist.json`（`WATCH` 篮子）并刷新 DuckDB `in_watchlist` 标记。不会触碰任何 `human_judgment` 栏位。
 - `m3 briefing [show] [--period daily|weekly]` / `m3 briefing run [--period daily|weekly] [--no-llm]` / `m3 briefing list [--period daily|weekly] [--limit N]`：生成或读取平静日/周报（确定性 3 段骨架 + 可选 Alan 总结，平静期 0 Token）。
-- `m3 triage [status] [--ticker SYM] [--verdict noise|material|falsification_alert] [--limit N]` / `m3 triage run [--limit N] [--dry-run]`：查询或执行 L1.5 能力圈公告看门狗分拣（受每日配额与月度预算门控）。
+- `m3 triage [status] [--ticker SYM] [--verdict noise|material|falsification_alert|needs_verification] [--limit N]` / `m3 triage run [--limit N] [--dry-run]`：查询或执行 L1.5 能力圈公告看门狗分拣（受每日配额与月度预算门控）。
+  分拣只核对提示中本公司带日期的原文切片。引文需匹配 `ticker`、`filing_date`（披露日期）、`section` 与 `source_url`。分拣与简报的 `quotes[].status` 和 `inference` 沿用陪读分类。旧引文默认待核查。缺少结构化结论或响应格式错误时，`verdict` 为 `needs_verification`，不从散文推断结论或补填引文。
 - `m3 falsification <TICKER> [list | add <TEXT> | remove <INDEX>]`：显式管理 `Dossier.human_judgment.falsification_metrics`（不会自动签署 `feynman_checked_at` 或修改 `my_stance`）。
 
 #### `m3 research`、`m3 budget` 与 `m3 themes` 子命令契约

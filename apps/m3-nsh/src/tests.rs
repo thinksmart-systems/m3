@@ -3116,12 +3116,14 @@ fn strike_zone_counts_and_filters_require_core_in_bucket_only() {
             updated_at_ms: 1,
         },
     ];
-    let triages = vec![
-        SignalTriageRecord {
-            signal_id: "sig-c".into(),
-            ticker: "CORE1".into(),
+    let triages = inbox_signals
+        .iter()
+        .map(|signal| SignalTriageRecord {
+            signal_id: signal.signal_id.clone(),
+            ticker: signal.primary_ticker.clone(),
             verdict: TriageVerdict::FalsificationAlert,
-            headline: "Core falsification".into(),
+            inference: Default::default(),
+            headline: signal.summary.clone(),
             rationale: "test".into(),
             matched_metrics: vec![],
             suggested_metrics: vec![],
@@ -3131,23 +3133,8 @@ fn strike_zone_counts_and_filters_require_core_in_bucket_only() {
             tokens_used: 0,
             cost_usd: Decimal::ZERO,
             created_at_ms: 1,
-        },
-        SignalTriageRecord {
-            signal_id: "sig-w".into(),
-            ticker: "WATCH1".into(),
-            verdict: TriageVerdict::FalsificationAlert,
-            headline: "Watch falsification".into(),
-            rationale: "test".into(),
-            matched_metrics: vec![],
-            suggested_metrics: vec![],
-            quotes: vec![],
-            fallback_no_metrics_warning: false,
-            model_used: "mock".into(),
-            tokens_used: 0,
-            cost_usd: Decimal::ZERO,
-            created_at_ms: 1,
-        },
-    ];
+        })
+        .collect::<Vec<_>>();
 
     // Tray counts falsification alerts for WATCH + IN, but Strike Zone ONLY for IN (Core).
     let (alerts, strikes) = count_circle_tray_badges(&reports, &inbox_signals, &triages);

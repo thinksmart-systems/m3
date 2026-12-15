@@ -3,7 +3,7 @@ use crate::{
     Ticker, WorkspacePaths, evidence_snapshot, latent::sha256_hex, store,
     understanding::UnderstandingVersion,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -36,17 +36,68 @@ pub struct ConnectionPolicy {
 pub struct ApprovedExcerpt {
     pub excerpt_id: String,
     pub ticker: Ticker,
+    #[serde(default)]
+    pub period: String,
     pub source_ref: String,
     pub text: String,
     pub sha256: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TextStatus {
+    VerbatimVerified,
+    Paraphrase,
+    #[default]
+    #[serde(alias = "verified_primary_source")] // Legacy findings lacked period checks.
+    NeedsVerification,
+}
+
+/// Applies to all model conclusions, even when every citation matches.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InferenceStatus {
+    #[default]
+    UnverifiedInference,
+}
+
+pub(crate) struct SourceText<'a> {
+    pub ticker: &'a str,
+    pub period: &'a str,
+    pub text: &'a str,
+}
+
+impl SourceText<'_> {
+    pub fn check(&self, ticker: &str, period: &str, quote: &str, paraphrase: bool) -> TextStatus {
+        if !self.ticker.eq_ignore_ascii_case(ticker)
+            || ticker.trim().is_empty()
+            || self.period != period
+            || period.trim().is_empty()
+            || quote.trim().is_empty()
+        {
+            return TextStatus::NeedsVerification;
+        }
+        if paraphrase {
+            TextStatus::Paraphrase
+        } else if self.text.contains(quote) {
+            TextStatus::VerbatimVerified
+        } else {
+            TextStatus::NeedsVerification
+        }
+    }
+}
+
 impl ApprovedExcerpt {
-    fn matches(&self, c: &ProposedCitation) -> bool {
-        self.ticker == c.ticker
-            && self.excerpt_id == c.excerpt_id
-            && !c.quote.trim().is_empty()
-            && self.text.contains(&c.quote)
+    fn check(&self, c: &ProposedCitation) -> TextStatus {
+        if self.excerpt_id != c.excerpt_id {
+            return TextStatus::NeedsVerification;
+        }
+        SourceText {
+            ticker: self.ticker.as_str(),
+            period: &self.period,
+            text: &self.text,
+        }
+        .check(c.ticker.as_str(), &c.period, &c.quote, c.paraphrase)
     }
 
     fn valid(&self) -> bool {
@@ -90,16 +141,15 @@ pub struct ApprovedCompanionScope {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum CitationStatus {
-    VerifiedPrimarySource,
+pub enum ReadRejection {
     UnverifiedNeedsCheck,
     CrossCompanyRejected,
 }
 
-use CitationStatus::*;
+use ReadRejection::*;
 
 impl ApprovedCompanionScope {
-    fn validate(&self) -> Result<(), CitationStatus> {
+    fn validate(&self) -> Result<(), ReadRejection> {
         let mut ids = HashSet::new();
         if self.question.trim().is_empty() || self.approved_excerpts.is_empty() {
             return Err(UnverifiedNeedsCheck);
@@ -125,7 +175,7 @@ impl ApprovedCompanionScope {
         &self,
         ticker: &Ticker,
         id: &str,
-    ) -> Result<&ApprovedExcerpt, CitationStatus> {
+    ) -> Result<&ApprovedExcerpt, ReadRejection> {
         if ticker != &self.ticker {
             return Err(CrossCompanyRejected);
         }
@@ -146,14 +196,18 @@ impl ApprovedCompanionScope {
 pub struct ProposedCitation {
     pub ticker: Ticker,
     pub excerpt_id: String,
+    #[serde(default)]
+    pub period: String,
     pub quote: String,
+    #[serde(default)]
+    pub paraphrase: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CheckedCitation {
     pub citation: ProposedCitation,
-    pub status: CitationStatus,
+    pub status: TextStatus,
     pub source: Option<ApprovedExcerpt>,
 }
 
@@ -165,6 +219,8 @@ pub struct CompanionOutput<C = ProposedCitation> {
     pub unknowns: Vec<String>,
     pub next_question: String,
     pub citations: Vec<C>,
+    #[serde(default)]
+    pub inference: InferenceStatus,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -185,7 +241,7 @@ use CompanionRunStatus::*;
 #[derive(Debug, Serialize)]
 pub struct CompanionRun {
     pub status: CompanionRunStatus,
-    pub rejected_read: Option<CitationStatus>,
+    pub rejected_read: Option<ReadRejection>,
     pub output: Option<CompanionOutput<CheckedCitation>>,
 }
 
@@ -198,7 +254,7 @@ impl CompanionRun {
         }
     }
 
-    fn rejected(reason: CitationStatus) -> Self {
+    fn rejected(reason: ReadRejection) -> Self {
         Self {
             rejected_read: Some(reason),
             ..Self::stopped(NeedsVerification)
@@ -206,18 +262,20 @@ impl CompanionRun {
     }
 }
 
+// Serde also decodes named structs from positional arrays. Require keyed objects on the wire.
+pub(crate) fn model_object<'a, T: Deserialize<'a>>(raw: &'a str) -> Option<T> {
+    if !raw.trim_start().starts_with('{') {
+        return None;
+    }
+    serde_json::from_str(raw).ok()
+}
+
 pub fn verify_companion_output(scope: &ApprovedCompanionScope, raw_output: &str) -> CompanionRun {
     if let Err(reason) = scope.validate() {
         return CompanionRun::rejected(reason);
     }
-    // Serde also decodes named structs from positional arrays. Require keyed objects on the wire.
-    fn object<'a, T: Deserialize<'a>>(raw: &'a str) -> Option<T> {
-        if !raw.trim_start().starts_with('{') {
-            return None;
-        }
-        serde_json::from_str(raw).ok()
-    }
-    let Some(output) = object::<CompanionOutput<&serde_json::value::RawValue>>(raw_output) else {
+    let Some(output) = model_object::<CompanionOutput<&serde_json::value::RawValue>>(raw_output)
+    else {
         return CompanionRun::stopped(NeedsVerification);
     };
     let mut status = Completed;
@@ -233,16 +291,24 @@ pub fn verify_companion_output(scope: &ApprovedCompanionScope, raw_output: &str)
         status = NeedsVerification;
     }
     let mut citations = Vec::new();
+    let mut rejected_read = None;
     for raw in output.citations {
-        let Some(citation) = object::<ProposedCitation>(raw.get()) else {
+        let Some(citation) = model_object::<ProposedCitation>(raw.get()) else {
             return CompanionRun::stopped(NeedsVerification);
         };
         let (verdict, source) = match scope.read_excerpt(&citation.ticker, &citation.excerpt_id) {
-            Ok(e) if e.matches(&citation) => (VerifiedPrimarySource, Some(e.clone())),
-            Ok(_) => (UnverifiedNeedsCheck, None),
-            Err(reason) => (reason, None),
+            Ok(e) => match e.check(&citation) {
+                TextStatus::VerbatimVerified => (TextStatus::VerbatimVerified, Some(e.clone())),
+                other => (other, None),
+            },
+            Err(reason) => {
+                if rejected_read != Some(CrossCompanyRejected) {
+                    rejected_read = Some(reason);
+                }
+                (TextStatus::NeedsVerification, None)
+            }
         };
-        if verdict != VerifiedPrimarySource {
+        if verdict != TextStatus::VerbatimVerified {
             status = NeedsVerification;
         }
         citations.push(CheckedCitation {
@@ -253,13 +319,14 @@ pub fn verify_companion_output(scope: &ApprovedCompanionScope, raw_output: &str)
     }
     CompanionRun {
         status,
-        rejected_read: None,
+        rejected_read,
         output: Some(CompanionOutput {
             supporting_points: output.supporting_points,
             counterevidence: output.counterevidence,
             unknowns: output.unknowns,
             next_question: output.next_question,
             citations,
+            inference: InferenceStatus::UnverifiedInference,
         }),
     }
 }
@@ -306,7 +373,7 @@ impl CompanionModelBackend for MockCompanionBackend {
 fn check_snapshot(
     paths: &WorkspacePaths,
     scope: &ApprovedCompanionScope,
-) -> Result<(), CitationStatus> {
+) -> Result<(), ReadRejection> {
     if let Some(id) = &scope.evidence_snapshot_id {
         let snapshot = evidence_snapshot::verify_evidence_snapshot(paths, id)
             .map_err(|_| UnverifiedNeedsCheck)?;
@@ -421,12 +488,21 @@ pub fn load_companion(paths: &WorkspacePaths, ticker: &str) -> Result<CompanionR
         let citations = &finding.output.citations;
         ensure!(!citations.is_empty(), "missing stored citations");
         for c in citations {
-            let valid = c
-                .source
-                .as_ref()
-                .is_some_and(|e| e.valid() && e.matches(&c.citation));
+            let e = c.source.as_ref().context("missing stored source")?;
+            // Preserve pre-period records for review without granting a verified label.
+            let legacy = c.status == TextStatus::NeedsVerification
+                && e.period.is_empty()
+                && c.citation.period.is_empty()
+                && e.ticker == ticker
+                && e.excerpt_id == c.citation.excerpt_id
+                && !c.citation.quote.trim().is_empty()
+                && e.text.contains(&c.citation.quote);
             ensure!(
-                valid && c.status == VerifiedPrimarySource && c.citation.ticker == ticker,
+                e.valid()
+                    && c.citation.ticker == ticker
+                    && (legacy
+                        || (c.status == TextStatus::VerbatimVerified
+                            && e.check(&c.citation) == c.status)),
                 "invalid stored citation"
             );
         }
@@ -497,12 +573,11 @@ pub fn verify_and_save_companion(
 mod tests {
     use super::*;
     use crate::understanding::*;
-    use anyhow::Context;
     use serde_json::json;
 
     const RAW: &str = r#"{"supporting_points":["Renewals"],"counterevidence":["New clubs"],
         "unknowns":["Mature cohort"],"next_question":"Does the old cohort renew?",
-        "citations":[{"ticker":"QHMS","excerpt_id":"s1","quote":"fees rose"}]}"#;
+        "citations":[{"ticker":"QHMS","excerpt_id":"s1","period":"FY2025","quote":"fees rose"}]}"#;
 
     fn fixture(
         label: &str,
@@ -512,7 +587,7 @@ mod tests {
         let text = "Membership fees rose.";
         let scope = serde_json::from_value(json!({
             "ticker":"QHMS","question":"Why?",
-            "approved_excerpts":[{"excerpt_id":"s1","ticker":"QHMS","source_ref":"10-K §1",
+            "approved_excerpts":[{"excerpt_id":"s1","period":"FY2025","ticker":"QHMS","source_ref":"10-K §1",
                 "text":text,"sha256":sha256_hex(text.as_bytes())}],
             "connection_policy":{"selected_profile":"chosen","quota_state":"known_available"}
         }))?;
@@ -529,6 +604,7 @@ mod tests {
         let (paths, scope, mut backend) = fixture("quotes")?;
         let mut out: serde_json::Value = serde_json::from_str(RAW)?;
         let cases = [
+            ("QHMS", "s1", "Membership rose."),
             ("QHMS", "s1", "fees fell"),
             ("QHMS", "s1", "fees  rose"),
             ("QHMS", "s1", " "),
@@ -537,25 +613,78 @@ mod tests {
         ];
         let proposals = out["citations"].as_array_mut().context("proposals")?;
         for (ticker, id, quote) in cases {
-            proposals.push(json!({"ticker":ticker,"excerpt_id":id,"quote":quote}));
+            proposals
+                .push(json!({"ticker":ticker,"excerpt_id":id,"period":"FY2025","quote":quote}));
         }
+        proposals
+            .push(json!({"ticker":"QHMS","excerpt_id":"s1","period":"FY2024","quote":"fees rose"}));
+        proposals.push(json!({"ticker":"QHMS","excerpt_id":"s1","quote":"fees rose"}));
         backend.reply = Ok(out.to_string());
         let run = run_companion(&paths, &scope, &mut backend)?;
         assert_eq!(run.status, NeedsVerification);
         let citations = run.output.context("missing checks")?.citations;
-        assert_eq!(citations[0].status, VerifiedPrimarySource);
+        assert_eq!(citations[0].status, TextStatus::VerbatimVerified);
         assert!(
-            citations[1..5]
+            citations[1..]
                 .iter()
-                .all(|c| c.status == UnverifiedNeedsCheck && c.source.is_none())
+                .all(|c| c.status == TextStatus::NeedsVerification && c.source.is_none())
         );
-        assert_eq!(citations[5].status, CrossCompanyRejected);
+        assert_eq!(run.rejected_read, Some(CrossCompanyRejected));
         out["citations"] = json!([["QHMS", "s1", "fees rose"]]);
         for raw in ["VERIFIED buy", "{}", &out.to_string()] {
             let run = verify_companion_output(&scope, raw);
             assert_eq!(run.status, NeedsVerification);
         }
         assert!(!paths.workbench_dir.exists());
+        fs::remove_dir_all(paths.repo_root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn matching_text_does_not_confirm_the_conclusion_or_promote_a_paraphrase() -> Result<()> {
+        let (paths, scope, _) = fixture("inference")?;
+        let mut out: serde_json::Value = serde_json::from_str(RAW)?;
+        out["supporting_points"] = json!(["Membership fees fell."]);
+        let run = verify_and_save_companion(&paths, &scope, out.to_string())?;
+        assert_eq!(run.status, Completed);
+        let saved = load_companion(&paths, "QHMS")?;
+        let output = &saved.persisted_findings[0].output;
+        assert_eq!(output.citations[0].status, TextStatus::VerbatimVerified);
+        assert_eq!(output.inference, InferenceStatus::UnverifiedInference);
+
+        out["citations"][0]["paraphrase"] = json!(true);
+        let run = verify_and_save_companion(&paths, &scope, out.to_string())?;
+        assert_eq!(run.status, NeedsVerification);
+        let output = run.output.context("missing paraphrase")?;
+        assert_eq!(output.citations[0].status, TextStatus::Paraphrase);
+        assert!(output.citations[0].source.is_none());
+        assert_eq!(load_companion(&paths, "QHMS")?.persisted_findings.len(), 1);
+        fs::remove_dir_all(paths.repo_root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_findings_remain_readable_without_a_verified_label() -> Result<()> {
+        let (paths, scope, _) = fixture("legacy")?;
+        verify_and_save_companion(&paths, &scope, RAW)?;
+        let file = companion_dir(&paths)?.join("QHMS.json");
+        let mut stored: serde_json::Value = store::read_json(&file)?;
+        let output = &mut stored["persisted_findings"][0]["output"];
+        output
+            .as_object_mut()
+            .context("output")?
+            .remove("inference");
+        let c = &mut output["citations"][0];
+        c["status"] = json!("verified_primary_source");
+        for key in ["source", "citation"] {
+            c[key].as_object_mut().context("citation")?.remove("period");
+        }
+        store::write_json_atomic(&file, &stored)?;
+        let record = clear_companion_chat_history(&paths, "QHMS")?;
+        let output = &record.persisted_findings[0].output;
+        assert_eq!(output.citations[0].status, TextStatus::NeedsVerification);
+        assert_eq!(output.inference, InferenceStatus::UnverifiedInference);
+        assert!(load_companion(&paths, "QHMS")?.chat_history.is_empty());
         fs::remove_dir_all(paths.repo_root)?;
         Ok(())
     }
