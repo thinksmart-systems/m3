@@ -561,6 +561,32 @@ pub(crate) fn complete_revision_on_confirm(
     }
 }
 
+pub(crate) fn complete_revision_on_valuation_save(
+    store: AppStore,
+    saved_root: &std::path::Path,
+    ws_epoch: u64,
+    ticker: &str,
+    saved: &m3_core::valuation_plan::ValuationPlanVersion,
+) {
+    let live_paths = store.paths.get_untracked();
+    if live_paths.repo_root != saved_root || store.m2.current_workspace_epoch() != ws_epoch {
+        return;
+    }
+    let reason = if saved.waiting_plan.waiting_reason.trim().is_empty() {
+        format!("Saved revised valuation plan v{}", saved.version)
+    } else {
+        saved.waiting_plan.waiting_reason.trim().to_owned()
+    };
+    let _ = store.m2.complete_pending_revision_after_valuation_save(
+        live_paths,
+        ticker,
+        saved.version,
+        &reason,
+        store.universe_syncing,
+        store.inbox_catching_up,
+    );
+}
+
 fn dispatch_resolution(
     store: AppStore,
     item_key: &str,

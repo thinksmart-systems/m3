@@ -401,6 +401,7 @@ fn submit_valuation_plan(store: AppStore, editor: ValuationEditorState) {
     editor.form_error.set(None);
     let paths = store.paths.get_untracked();
     let saved_root = paths.repo_root.clone();
+    let ws_epoch = store.m2.current_workspace_epoch();
     let paths_reload = paths.clone();
     let ticker_reload = active_ticker.clone();
     let l = store.lang.get_untracked();
@@ -420,6 +421,13 @@ fn submit_valuation_plan(store: AppStore, editor: ValuationEditorState) {
             }
             match res {
                 Ok(saved) => {
+                    crate::views::today_review_panel::complete_revision_on_valuation_save(
+                        store,
+                        &saved_root,
+                        ws_epoch,
+                        &ticker_reload,
+                        &saved,
+                    );
                     if still_bound {
                         editor.form_error.set(None);
                         editor.open.set(false);
