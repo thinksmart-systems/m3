@@ -1,18 +1,33 @@
+#![deny(clippy::float_arithmetic)]
 //! Workspace provenance verification and cross-period comparability checks for `operating_monitor`.
 //!
-//! Ensures unverified external imports, fabricated SHA-256 digests, wrong-ticker evidence,
-//! incompatible units (`percent` vs `ratio`), or changed denominators/definitions are NEVER
-//! promoted to `PremiseChallenged` and NEVER pause a valuation plan.
+//! Enforces content-level provenance verification (`H1`):
+//! - File existence + SHA-256 + ticker identity alone is NEVER sufficient to drive
+//!   `PremiseChallenged` or pause a valuation plan.
+//! - Observations referencing an `EvidenceSnapshot` must reconstruct the exact `(metric,
+//!   fiscal_period, Decimal value)` from that verified snapshot's structured `fiscal_periods`
+//!   (respecting calculator share-basis guards).
+//! - Observations referencing a file under `data/munger/lake/raw/sec/` must parse as a structured
+//!   disclosure artifact whose content contains a matching `(ticker, metric, fiscal_period, value,
+//!   unit, denominator, definition_id)` record.
+//! - Multi-period custom observations require explicit comparable `unit` AND `denominator`/basis
+//!   (all-`None` metadata is NEVER treated as comparable).
+//! - Any observation that fails content verification or comparability downgrades to
+//!   `NeedsManualVerification` (preserving `manual_note`), never produces `PremiseChallenged`,
+//!   never writes `active_challenges`, and never pauses a valuation plan.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::Result;
+use rust_decimal::Decimal;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::evidence_snapshot;
-use crate::operating_monitor::{MetricObservation, OperatingMetricKind};
+use crate::evidence_snapshot::{self, EvidenceSnapshot};
+use crate::model::serde_decimal_opt;
+use crate::operating_monitor::{MetricObservation, OperatingMetricKind, Period};
 use crate::store::{self, WorkspacePaths};
 
 struct VerifiedSnapshotEntry {
@@ -20,11 +35,151 @@ struct VerifiedSnapshotEntry {
     source_sha256: Option<String>,
     content_sha256: String,
     preserved_sha256: Option<String>,
+    /// Reconstructable `(metric, canonical_period)` -> `(exact_decimal_value, unit)` entries
+    /// derived strictly from this verified snapshot's structured `fiscal_periods`.
+    reconstructed_metrics: BTreeMap<(OperatingMetricKind, Period), (Decimal, String)>,
+}
+
+/// Structured disclosure record inside a verified JSON artifact under `data/munger/lake/raw/sec/`.
+#[derive(Debug, Deserialize)]
+struct StructuredFilingDisclosure {
+    #[serde(default)]
+    ticker: Option<String>,
+    metric: OperatingMetricKind,
+    fiscal_period: String,
+    #[serde(default, with = "serde_decimal_opt")]
+    value: Option<Decimal>,
+    #[serde(default)]
+    unit: Option<String>,
+    #[serde(default)]
+    denominator: Option<String>,
+    #[serde(default)]
+    definition_id: Option<String>,
+}
+
+/// Top-level structured disclosure envelope supported for verified artifacts under
+/// `data/munger/lake/raw/sec/`.
+#[derive(Debug, Deserialize)]
+struct StructuredFilingEnvelope {
+    #[serde(default)]
+    ticker: Option<String>,
+    disclosures: Vec<StructuredFilingDisclosure>,
+}
+
+fn extract_snapshot_metrics(
+    snap: &EvidenceSnapshot,
+) -> BTreeMap<(OperatingMetricKind, Period), (Decimal, String)> {
+    let mut out = BTreeMap::new();
+    let currency = snap.report_summary.currency.trim().to_ascii_lowercase();
+    let per_share_unit = if currency.is_empty() {
+        "usd_per_share".to_owned()
+    } else {
+        format!("{currency}_per_share")
+    };
+
+    for period in &snap.report_summary.fiscal_periods {
+        let parsed = Period::parse(period.label.trim()).ok().or_else(|| {
+            let end = period.period_end.trim();
+            if end.len() >= 4 && end[..4].bytes().all(|b| b.is_ascii_digit()) {
+                Period::parse(&format!("FY{}", &end[..4])).ok()
+            } else {
+                None
+            }
+        });
+        let Some(parsed_period) = parsed else {
+            continue;
+        };
+
+        // 1. OwnerEarningsPerShare (preserving calculator share-basis guards)
+        let share_basis_rejected = snap.report_summary.share_basis_mismatched
+            || !crate::calculator::guards_from_provenance(
+                &snap.ticker,
+                &snap.report_summary.provenance_summary,
+                period.diluted_shares.unwrap_or(Decimal::ZERO),
+                None,
+            )
+            .share_basis_valid;
+        if !share_basis_rejected
+            && let (Some(oe), Some(shares)) = (period.strict_owner_earnings, period.diluted_shares)
+            && shares > Decimal::ZERO
+            && let Some(oe_per_share) = oe.checked_div(shares)
+        {
+            out.insert(
+                (OperatingMetricKind::OwnerEarningsPerShare, parsed_period),
+                (oe_per_share, per_share_unit.clone()),
+            );
+        }
+
+        // 2. ROIC (%)
+        if let Some(roic) = period.roic_pct {
+            out.insert(
+                (OperatingMetricKind::Roic, parsed_period),
+                (roic, "percent".to_owned()),
+            );
+        }
+
+        // 3. Gross Margin (%)
+        if let Some(gm) = period.gross_margin_pct {
+            out.insert(
+                (OperatingMetricKind::GrossMargin, parsed_period),
+                (gm, "percent".to_owned()),
+            );
+        }
+    }
+
+    out
+}
+
+fn decimal_eq(a: Decimal, b: Decimal) -> bool {
+    a.normalize() == b.normalize()
+}
+
+fn verify_obs_against_snapshot_entry(
+    entry: &VerifiedSnapshotEntry,
+    obs: &MetricObservation,
+) -> Result<(), String> {
+    let Some(obs_val) = obs.value else {
+        return Err("latest value missing".to_owned());
+    };
+    let Ok(obs_period) = Period::parse(obs.fiscal_period.trim()) else {
+        return Err(format!(
+            "unverified observation content: invalid fiscal_period `{}`",
+            obs.fiscal_period
+        ));
+    };
+    let Some((expected_val, expected_unit)) = entry
+        .reconstructed_metrics
+        .get(&(obs.metric.clone(), obs_period))
+    else {
+        return Err(format!(
+            "unverified observation content: verified evidence snapshot does not contain `{:?}` for fiscal period `{}`",
+            obs.metric, obs.fiscal_period
+        ));
+    };
+    if !decimal_eq(*expected_val, obs_val) {
+        return Err(format!(
+            "unverified observation content: `{:?}` for `{}` in snapshot is `{}`, not `{}`",
+            obs.metric,
+            obs.fiscal_period,
+            expected_val.normalize(),
+            obs_val.normalize()
+        ));
+    }
+    if let Some(obs_unit) = normalize_unit(obs.unit.as_deref())
+        && let Some(exp_unit) = normalize_unit(Some(expected_unit.as_str()))
+        && obs_unit != exp_unit
+    {
+        return Err(format!(
+            "unverified observation content: unit `{obs_unit}` does not match snapshot unit `{exp_unit}`"
+        ));
+    }
+    Ok(())
 }
 
 /// Pre-loaded index of cryptographically verified workspace evidence snapshots.
 pub(crate) struct ProvenanceIndex {
     by_snapshot_id: BTreeMap<String, VerifiedSnapshotEntry>,
+    snapshot_ids_by_sha256: BTreeMap<String, Vec<String>>,
     tickers_by_sha256: BTreeMap<String, Vec<String>>,
     ciks_by_ticker: BTreeMap<String, BTreeSet<String>>,
 }
@@ -32,6 +187,7 @@ pub(crate) struct ProvenanceIndex {
 impl ProvenanceIndex {
     pub(crate) fn load(paths: &WorkspacePaths) -> Result<Self> {
         let mut by_snapshot_id = BTreeMap::new();
+        let mut snapshot_ids_by_sha256: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut tickers_by_sha256: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut ciks_by_ticker: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
@@ -86,6 +242,7 @@ impl ProvenanceIndex {
                     .raw_sec_preserved_ref
                     .as_ref()
                     .map(|r| r.sha256.trim().to_ascii_lowercase());
+                let reconstructed_metrics = extract_snapshot_metrics(&snap);
 
                 for digest in [
                     source_sha.as_deref(),
@@ -99,6 +256,10 @@ impl ProvenanceIndex {
                     if !owners.iter().any(|t| t == &ticker) {
                         owners.push(ticker.clone());
                     }
+                    let ids = snapshot_ids_by_sha256.entry(digest.to_owned()).or_default();
+                    if !ids.iter().any(|id| id == &snap.snapshot_id) {
+                        ids.push(snap.snapshot_id.clone());
+                    }
                 }
 
                 by_snapshot_id.insert(
@@ -108,6 +269,7 @@ impl ProvenanceIndex {
                         source_sha256: source_sha,
                         content_sha256: content_sha,
                         preserved_sha256: preserved_sha,
+                        reconstructed_metrics,
                     },
                 );
             }
@@ -115,6 +277,7 @@ impl ProvenanceIndex {
 
         Ok(Self {
             by_snapshot_id,
+            snapshot_ids_by_sha256,
             tickers_by_sha256,
             ciks_by_ticker,
         })
@@ -148,7 +311,8 @@ impl ProvenanceIndex {
             ));
         }
 
-        // Path A1: Explicit evidence snapshot reference (`ev-...`).
+        // Path A1: Explicit evidence snapshot reference (`ev-...`) — must match both
+        // cryptographic identity AND reconstructable structured metric/period/value content.
         if source_ref.starts_with("ev-") {
             let Some(entry) = self.by_snapshot_id.get(source_ref) else {
                 return Err(with_note(format!(
@@ -169,24 +333,15 @@ impl ProvenanceIndex {
                     "unverified observation: evidence snapshot `{source_ref}` SHA-256 does not match source_sha256"
                 )));
             }
-            return Ok(());
+            return verify_obs_against_snapshot_entry(entry, obs).map_err(with_note);
         }
 
-        // Path A2: Match against any cryptographically verified workspace evidence snapshot.
-        if let Some(owners) = self.tickers_by_sha256.get(&sha) {
-            if owners.iter().any(|t| t == &canonical_ticker) {
-                return Ok(());
-            }
-            return Err(with_note(format!(
-                "wrong-ticker provenance: source_sha256 belongs to {}, not {canonical_ticker}",
-                owners.join(", ")
-            )));
-        }
-
-        // Path B: Direct verified file under `data/munger/lake/raw/sec/`.
+        // Path B: Direct verified structured filing artifact under `data/munger/lake/raw/sec/`.
+        // Checked before Path A2 so explicit raw-file references always validate the file's
+        // actual structured disclosure content.
         let known_ciks = self.ciks_by_ticker.get(&canonical_ticker);
         if let Some(reason) =
-            try_verify_raw_sec_file(paths, &canonical_ticker, known_ciks, source_ref, &sha)
+            try_verify_raw_sec_file(paths, &canonical_ticker, known_ciks, source_ref, &sha, obs)
         {
             return match reason {
                 RawSecMatch::Verified => Ok(()),
@@ -194,9 +349,39 @@ impl ProvenanceIndex {
             };
         }
 
+        // Path A2: Match against a cryptographically verified workspace evidence snapshot by SHA-256,
+        // still requiring content-level reconstruction of `(metric, fiscal_period, value)`!
+        if let Some(owners) = self.tickers_by_sha256.get(&sha) {
+            if !owners.iter().any(|t| t == &canonical_ticker) {
+                return Err(with_note(format!(
+                    "wrong-ticker provenance: source_sha256 belongs to {}, not {canonical_ticker}",
+                    owners.join(", ")
+                )));
+            }
+            let mut last_err = None;
+            if let Some(ids) = self.snapshot_ids_by_sha256.get(&sha) {
+                for id in ids {
+                    if let Some(entry) = self.by_snapshot_id.get(id)
+                        && entry.ticker == canonical_ticker
+                    {
+                        match verify_obs_against_snapshot_entry(entry, obs) {
+                            Ok(()) => return Ok(()),
+                            Err(err) => last_err = Some(err),
+                        }
+                    }
+                }
+            }
+            return Err(with_note(last_err.unwrap_or_else(|| {
+                format!(
+                    "unverified observation content: snapshot for {canonical_ticker} does not contain matching structured disclosure for `{:?}` `{}`",
+                    obs.metric, obs.fiscal_period
+                )
+            })));
+        }
+
         let sha_prefix: String = sha.chars().take(16).collect();
         Err(with_note(format!(
-            "unverified external observation: source_ref `{source_ref}` / source_sha256 `{sha_prefix}` does not match any verified workspace evidence snapshot or raw SEC file for {canonical_ticker}"
+            "unverified external observation: source_ref `{source_ref}` / source_sha256 `{sha_prefix}` does not match any verified workspace evidence snapshot or structured filing artifact for {canonical_ticker}"
         )))
     }
 }
@@ -224,12 +409,92 @@ fn extract_cik_from_filename(file_name_upper: &str) -> Option<String> {
     crate::edgar::normalize_cik(&digits).ok()
 }
 
+fn verify_structured_filing_content(
+    bytes: &[u8],
+    canonical_ticker: &str,
+    source_ref: &str,
+    obs: &MetricObservation,
+) -> Result<(), String> {
+    let Some(obs_val) = obs.value else {
+        return Err("latest value missing".to_owned());
+    };
+    let Ok(obs_period) = Period::parse(obs.fiscal_period.trim()) else {
+        return Err(format!(
+            "unverified observation content: invalid fiscal_period `{}`",
+            obs.fiscal_period
+        ));
+    };
+
+    let (envelope_ticker, rows): (Option<String>, Vec<StructuredFilingDisclosure>) = if let Ok(
+        env,
+    ) =
+        serde_json::from_slice::<StructuredFilingEnvelope>(bytes)
+    {
+        (env.ticker, env.disclosures)
+    } else if let Ok(list) = serde_json::from_slice::<Vec<StructuredFilingDisclosure>>(bytes) {
+        (None, list)
+    } else {
+        return Err(format!(
+            "unverified observation content: `{source_ref}` does not contain a structured `disclosures` array matching `{:?}` for `{}`",
+            obs.metric, obs.fiscal_period
+        ));
+    };
+
+    let obs_unit = normalize_unit(obs.unit.as_deref());
+    let obs_denom = normalize_token(obs.denominator.as_deref());
+    let obs_def = normalize_token(obs.definition_id.as_deref());
+
+    for row in &rows {
+        if let Some(t) = row.ticker.as_deref().or(envelope_ticker.as_deref())
+            && !t.trim().eq_ignore_ascii_case(canonical_ticker)
+        {
+            continue;
+        }
+        if row.metric != obs.metric {
+            continue;
+        }
+        let Ok(row_period) = Period::parse(row.fiscal_period.trim()) else {
+            continue;
+        };
+        if row_period != obs_period {
+            continue;
+        }
+        let Some(row_val) = row.value else {
+            continue;
+        };
+        if !decimal_eq(row_val, obs_val) {
+            continue;
+        }
+        if normalize_unit(row.unit.as_deref()) != obs_unit {
+            continue;
+        }
+        if normalize_token(row.denominator.as_deref()) != obs_denom {
+            continue;
+        }
+        if normalize_token(row.definition_id.as_deref()) != obs_def {
+            continue;
+        }
+        return Ok(());
+    }
+
+    Err(format!(
+        "unverified observation content: `{source_ref}` does not contain a matching structured disclosure for {canonical_ticker} `{:?}` `{}` = `{}` (unit={:?}, denominator={:?}, definition_id={:?})",
+        obs.metric,
+        obs.fiscal_period,
+        obs_val.normalize(),
+        obs_unit,
+        obs_denom,
+        obs_def
+    ))
+}
+
 fn try_verify_raw_sec_file(
     paths: &WorkspacePaths,
     canonical_ticker: &str,
     known_ciks: Option<&BTreeSet<String>>,
     source_ref: &str,
     expected_sha: &str,
+    obs: &MetricObservation,
 ) -> Option<RawSecMatch> {
     if !source_ref.starts_with("data/munger/lake/raw/sec/") {
         return None;
@@ -326,10 +591,13 @@ fn try_verify_raw_sec_file(
             "wrong-ticker provenance: raw SEC file `{source_ref}` is not bound to {canonical_ticker}"
         )));
     }
-    Some(RawSecMatch::Verified)
+    match verify_structured_filing_content(&bytes, canonical_ticker, source_ref, obs) {
+        Ok(()) => Some(RawSecMatch::Verified),
+        Err(msg) => Some(RawSecMatch::Failed(msg)),
+    }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {
@@ -358,8 +626,11 @@ fn normalize_token(raw: Option<&str>) -> Option<String> {
 /// Checks unit, denominator/basis, and definition_id comparability across `rows`.
 /// Returns `Some(reason)` when the observations are NOT comparable and must downgrade to
 /// `NeedsManualVerification`.
+///
+/// For multi-period custom metrics, explicit `unit` and `denominator`/basis are required
+/// (all-`None` comparability metadata is NEVER treated as comparable).
 pub(crate) fn check_series_comparability(
-    _metric: &OperatingMetricKind,
+    metric: &OperatingMetricKind,
     rows: &[&MetricObservation],
 ) -> Option<String> {
     if rows.len() < 2 {
@@ -369,6 +640,26 @@ pub(crate) fn check_series_comparability(
     let first_unit = normalize_unit(first.unit.as_deref());
     let first_denom = normalize_token(first.denominator.as_deref());
     let first_def = normalize_token(first.definition_id.as_deref());
+
+    if matches!(metric, OperatingMetricKind::CustomDisclosedMetric { .. }) {
+        if first_unit.is_none() {
+            return Some(format!(
+                "missing comparability unit on multi-period custom metric ({}): explicit unit is required before challenging a premise",
+                first.fiscal_period
+            ));
+        }
+        if first_denom.is_none() {
+            return Some(format!(
+                "missing comparability denominator/basis on multi-period custom metric ({}): explicit denominator is required before challenging a premise",
+                first.fiscal_period
+            ));
+        }
+    } else if first_unit.is_none() && first_denom.is_none() && first_def.is_none() {
+        return Some(format!(
+            "missing comparability metadata (unit/denominator/definition_id) on multi-period series ({}): explicit basis is required",
+            first.fiscal_period
+        ));
+    }
 
     for row in &rows[1..] {
         let u = normalize_unit(row.unit.as_deref());
@@ -404,4 +695,261 @@ pub(crate) fn check_series_comparability(
     }
 
     None
+}
+
+#[cfg(test)]
+pub(crate) fn bind_structured_disclosures(
+    paths: &WorkspacePaths,
+    ticker: &str,
+    filename: &str,
+    rows: &mut [MetricObservation],
+) -> Result<()> {
+    let rel = format!("data/munger/lake/raw/sec/{filename}");
+    let full = paths.repo_root.join(&rel);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let disclosures: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "ticker": ticker.to_ascii_uppercase(),
+                "metric": r.metric,
+                "fiscal_period": r.fiscal_period,
+                "value": r.value.map(|v| v.normalize().to_string()),
+                "unit": r.unit,
+                "denominator": r.denominator,
+                "definition_id": r.definition_id,
+            })
+        })
+        .collect();
+    let payload = serde_json::to_vec_pretty(&serde_json::json!({
+        "ticker": ticker.to_ascii_uppercase(),
+        "disclosures": disclosures,
+    }))?;
+    fs::write(&full, &payload)?;
+    let digest = sha256_hex(&payload);
+    for r in rows {
+        r.source_ref = rel.clone();
+        r.source_sha256 = digest.clone();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::operating_monitor::{
+        ComparisonOp, ConditionCheckMode, OperatingCondition, OperatingConditionVerdict,
+        define_operating_condition, evaluate_operating_conditions,
+    };
+    use crate::valuation_plan::{
+        OwnerWaitingPlan, SaveValuationPlanRequest, load_valuation_history, save_valuation_plan,
+    };
+
+    const NOW_H1: u64 = 1_740_787_200_000; // 2025-03-01 UTC
+
+    fn h1_workspace() -> Result<WorkspacePaths> {
+        let root = store::atomic_temp_path(&std::env::temp_dir().join("m3-h1-provenance"));
+        fs::create_dir(&root)?;
+        let paths = WorkspacePaths::from_root(root);
+        save_valuation_plan(
+            &paths,
+            &SaveValuationPlanRequest {
+                ticker: "QHMS".into(),
+                expected_version: 0,
+                scenarios: vec![],
+                waiting_plan: OwnerWaitingPlan {
+                    willing_price: Some(Decimal::from(40)),
+                    ..Default::default()
+                },
+                formula_description: None,
+            },
+        )?;
+        Ok(paths)
+    }
+
+    fn define_renewal(paths: &WorkspacePaths) -> Result<OperatingMetricKind> {
+        let metric = OperatingMetricKind::CustomDisclosedMetric {
+            name: "member_renewal_rate".into(),
+        };
+        define_operating_condition(
+            paths,
+            OperatingCondition {
+                condition_id: "renewal_2_drops".into(),
+                ticker: "QHMS".into(),
+                linked_judgment_version: None,
+                description: "Existing-member renewal drops 2 consecutive years".into(),
+                source_wording: None,
+                check_mode: ConditionCheckMode::AutoCheckable,
+                metric: metric.clone(),
+                op: ComparisonOp::DropsConsecutivePeriods { periods: 2 },
+                threshold: None,
+                disclosed_required: true,
+                created_at_ms: 0,
+            },
+        )?;
+        Ok(metric)
+    }
+
+    #[test]
+    fn h1_audit_repro_unstructured_comment_file_with_valid_sha_never_pauses_plan() -> Result<()> {
+        let p = h1_workspace()?;
+        let metric = define_renewal(&p)?;
+
+        // Exact H1 audit repro: valid same-ticker JSON file with valid SHA-256, but NO renewal
+        // disclosures inside (`{"ticker":"QHMS","comment":"no renewal data"}`).
+        let rel = "data/munger/lake/raw/sec/QHMS_comment.json";
+        let full = p.repo_root.join(rel);
+        fs::create_dir_all(full.parent().expect("parent"))?;
+        let bytes = br#"{"ticker":"QHMS","comment":"no renewal data"}"#;
+        fs::write(&full, bytes)?;
+        let valid_sha = sha256_hex(bytes);
+
+        let rows = [("FY2022", 92), ("FY2023", 91), ("FY2024", 90)].map(|(period, val)| {
+            MetricObservation {
+                ticker: "QHMS".into(),
+                metric: metric.clone(),
+                fiscal_period: period.into(),
+                disclosed_at_date: "2025-02-01".into(),
+                value: Some(Decimal::from(val)),
+                source_sha256: valid_sha.clone(),
+                source_ref: rel.into(),
+                filing_version: None,
+                unit: Some("percent".into()),
+                denominator: Some("existing_members".into()),
+                definition_id: Some("same_cohort_v1".into()),
+                manual_note: Some("Imported from synthetic audit file".into()),
+            }
+        });
+
+        let report = evaluate_operating_conditions(&p, "QHMS", &rows, NOW_H1)?;
+        assert_eq!(report.paused_plan_version, None);
+        assert!(report.active_challenges.is_empty());
+        assert!(matches!(
+            &report.results[0].verdict,
+            OperatingConditionVerdict::NeedsManualVerification { reason, .. }
+                if reason.contains("unverified observation content")
+                    && reason.contains("Imported from synthetic audit file")
+        ));
+        let history = load_valuation_history(&p, "QHMS")?.expect("plan");
+        assert_eq!(history.current_version, 1);
+        assert!(!history.versions[0].waiting_plan.needs_review);
+
+        fs::remove_dir_all(p.repo_root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn h1_wrong_period_in_structured_file_and_all_none_comparability_never_pause_plan() -> Result<()>
+    {
+        let p = h1_workspace()?;
+        let metric = define_renewal(&p)?;
+
+        // 1. Structured file only discloses FY2021..FY2023, while observation claims FY2024.
+        let mut wrong_period_rows =
+            [("FY2022", 92), ("FY2023", 91), ("FY2024", 90)].map(|(period, val)| {
+                MetricObservation {
+                    ticker: "QHMS".into(),
+                    metric: metric.clone(),
+                    fiscal_period: period.into(),
+                    disclosed_at_date: "2025-02-01".into(),
+                    value: Some(Decimal::from(val)),
+                    source_sha256: String::new(),
+                    source_ref: String::new(),
+                    filing_version: None,
+                    unit: Some("percent".into()),
+                    denominator: Some("existing_members".into()),
+                    definition_id: Some("same_cohort_v1".into()),
+                    manual_note: None,
+                }
+            });
+        let mut file_rows = wrong_period_rows.clone();
+        file_rows[2].fiscal_period = "FY2021".into();
+        bind_structured_disclosures(&p, "QHMS", "QHMS_wrong_period.json", &mut file_rows)?;
+        for (obs, bound) in wrong_period_rows.iter_mut().zip(file_rows.iter()) {
+            obs.source_ref = bound.source_ref.clone();
+            obs.source_sha256 = bound.source_sha256.clone();
+        }
+        let r_wrong_period = evaluate_operating_conditions(&p, "QHMS", &wrong_period_rows, NOW_H1)?;
+        assert_eq!(r_wrong_period.paused_plan_version, None);
+        assert!(r_wrong_period.active_challenges.is_empty());
+        assert!(matches!(
+            &r_wrong_period.results[0].verdict,
+            OperatingConditionVerdict::NeedsManualVerification { reason, .. }
+                if reason.contains("unverified observation content")
+        ));
+
+        // 2. All-None unit/denominator/definition_id on multi-period custom observations MUST NOT
+        //    be treated as comparable even when structured file content matches!
+        let mut none_meta_rows =
+            [("FY2022", 92), ("FY2023", 91), ("FY2024", 90)].map(|(period, val)| {
+                MetricObservation {
+                    ticker: "QHMS".into(),
+                    metric: metric.clone(),
+                    fiscal_period: period.into(),
+                    disclosed_at_date: "2025-02-01".into(),
+                    value: Some(Decimal::from(val)),
+                    source_sha256: String::new(),
+                    source_ref: String::new(),
+                    filing_version: None,
+                    unit: None,
+                    denominator: None,
+                    definition_id: None,
+                    manual_note: None,
+                }
+            });
+        bind_structured_disclosures(&p, "QHMS", "QHMS_none_meta.json", &mut none_meta_rows)?;
+        let r_none_meta = evaluate_operating_conditions(&p, "QHMS", &none_meta_rows, NOW_H1)?;
+        assert_eq!(r_none_meta.paused_plan_version, None);
+        assert!(r_none_meta.active_challenges.is_empty());
+        assert!(matches!(
+            &r_none_meta.results[0].verdict,
+            OperatingConditionVerdict::NeedsManualVerification { reason, .. }
+                if reason.contains("missing comparability unit")
+        ));
+
+        // 3. Genuine verified reconstructable series with explicit unit + denominator triggers
+        //    PremiseChallenged and pauses the plan exactly once.
+        let mut genuine_rows =
+            [("FY2022", 92), ("FY2023", 91), ("FY2024", 90)].map(|(period, val)| {
+                MetricObservation {
+                    ticker: "QHMS".into(),
+                    metric: metric.clone(),
+                    fiscal_period: period.into(),
+                    disclosed_at_date: "2025-02-01".into(),
+                    value: Some(Decimal::from(val)),
+                    source_sha256: String::new(),
+                    source_ref: String::new(),
+                    filing_version: None,
+                    unit: Some("percent".into()),
+                    denominator: Some("existing_members".into()),
+                    definition_id: Some("same_cohort_v1".into()),
+                    manual_note: None,
+                }
+            });
+        bind_structured_disclosures(&p, "QHMS", "QHMS_genuine.json", &mut genuine_rows)?;
+        for _ in 0..2 {
+            let r_ok = evaluate_operating_conditions(&p, "QHMS", &genuine_rows, NOW_H1)?;
+            assert_eq!(r_ok.paused_plan_version, Some(2));
+            assert!(matches!(
+                r_ok.results[0].verdict,
+                OperatingConditionVerdict::PremiseChallenged { observed_value, .. }
+                    if observed_value == Decimal::from(90)
+            ));
+        }
+        let history = load_valuation_history(&p, "QHMS")?.expect("plan");
+        assert_eq!(history.current_version, 2);
+        assert!(
+            history
+                .versions
+                .last()
+                .expect("v2")
+                .waiting_plan
+                .needs_review
+        );
+
+        fs::remove_dir_all(p.repo_root)?;
+        Ok(())
+    }
 }

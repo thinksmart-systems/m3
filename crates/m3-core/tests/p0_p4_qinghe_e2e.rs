@@ -222,6 +222,50 @@ fn qhms_report(now: u64, raw_sha256: &str) -> MungerReport {
     }
 }
 
+fn bind_structured_disclosures_e2e(
+    paths: &WorkspacePaths,
+    ticker: &str,
+    filename: &str,
+    rows: &mut [MetricObservation],
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let rel = format!("data/munger/lake/raw/sec/{filename}");
+    let full = paths.repo_root.join(&rel);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let disclosures: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "ticker": ticker.to_ascii_uppercase(),
+                "metric": r.metric,
+                "fiscal_period": r.fiscal_period,
+                "value": r.value.map(|v| v.normalize().to_string()),
+                "unit": r.unit,
+                "denominator": r.denominator,
+                "definition_id": r.definition_id,
+            })
+        })
+        .collect();
+    let payload = serde_json::to_vec_pretty(&serde_json::json!({
+        "ticker": ticker.to_ascii_uppercase(),
+        "disclosures": disclosures,
+    }))?;
+    fs::write(&full, &payload)?;
+    let digest = Sha256::digest(&payload);
+    let mut sha = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut sha, "{b:02x}");
+    }
+    for r in rows {
+        r.source_ref = rel.clone();
+        r.source_sha256 = sha.clone();
+    }
+    Ok(sha)
+}
+
 #[test]
 fn qinghe_membership_store_full_p0_through_p4_acceptance_flow() -> Result<()> {
     let paths = temp_ws("qinghe-p0-p4");
@@ -426,63 +470,61 @@ fn qinghe_membership_store_full_p0_through_p4_acceptance_flow() -> Result<()> {
     );
 
     // 5. Period-2 filing arrives: operating_monitor detects PremiseChallenged (2 consecutive drops
-    //    in member_renewal_rate with primary-source SHA-256), pauses plan, and price drops to 39.
-    let filing_sha = "b".repeat(64);
-    for sha in ["c".repeat(64), "d".repeat(64), filing_sha.clone()] {
-        let _ = capture_evidence_snapshot(&paths, &qhms_report(now, &sha))?;
-    }
+    //    in member_renewal_rate with structured verified disclosure content), pauses plan, and price drops to 39.
     let metric = OperatingMetricKind::CustomDisclosedMetric {
         name: "member_renewal_rate".to_owned(),
     };
-    let monitor_report = evaluate_operating_conditions(
+    let mut renewal_obs = [
+        MetricObservation {
+            ticker: "QHMS".to_owned(),
+            metric: metric.clone(),
+            fiscal_period: "2025Q4".to_owned(),
+            disclosed_at_date: "2026-02-15".to_owned(),
+            value: Some(Decimal::new(925, 1)),
+            source_sha256: String::new(),
+            source_ref: String::new(),
+            filing_version: None,
+            unit: Some("percent".to_owned()),
+            denominator: Some("existing_members".to_owned()),
+            definition_id: Some("same_cohort_v1".to_owned()),
+            manual_note: None,
+        },
+        MetricObservation {
+            ticker: "QHMS".to_owned(),
+            metric: metric.clone(),
+            fiscal_period: "2026Q1".to_owned(),
+            disclosed_at_date: "2026-05-10".to_owned(),
+            value: Some(Decimal::new(901, 1)),
+            source_sha256: String::new(),
+            source_ref: String::new(),
+            filing_version: None,
+            unit: Some("percent".to_owned()),
+            denominator: Some("existing_members".to_owned()),
+            definition_id: Some("same_cohort_v1".to_owned()),
+            manual_note: None,
+        },
+        MetricObservation {
+            ticker: "QHMS".to_owned(),
+            metric,
+            fiscal_period: "2026Q2".to_owned(),
+            disclosed_at_date: "2026-08-12".to_owned(),
+            value: Some(Decimal::new(874, 1)),
+            source_sha256: String::new(),
+            source_ref: String::new(),
+            filing_version: None,
+            unit: Some("percent".to_owned()),
+            denominator: Some("existing_members".to_owned()),
+            definition_id: Some("same_cohort_v1".to_owned()),
+            manual_note: None,
+        },
+    ];
+    let filing_sha = bind_structured_disclosures_e2e(
         &paths,
         "QHMS",
-        &[
-            MetricObservation {
-                ticker: "QHMS".to_owned(),
-                metric: metric.clone(),
-                fiscal_period: "2025Q4".to_owned(),
-                disclosed_at_date: "2026-02-15".to_owned(),
-                value: Some(Decimal::new(925, 1)),
-                source_sha256: "c".repeat(64),
-                source_ref: "FY2025 10-K p.14".to_owned(),
-                filing_version: None,
-                unit: Some("percent".to_owned()),
-                denominator: Some("existing_members".to_owned()),
-                definition_id: Some("same_cohort_v1".to_owned()),
-                manual_note: None,
-            },
-            MetricObservation {
-                ticker: "QHMS".to_owned(),
-                metric: metric.clone(),
-                fiscal_period: "2026Q1".to_owned(),
-                disclosed_at_date: "2026-05-10".to_owned(),
-                value: Some(Decimal::new(901, 1)),
-                source_sha256: "d".repeat(64),
-                source_ref: "2026Q1 10-Q p.11".to_owned(),
-                filing_version: None,
-                unit: Some("percent".to_owned()),
-                denominator: Some("existing_members".to_owned()),
-                definition_id: Some("same_cohort_v1".to_owned()),
-                manual_note: None,
-            },
-            MetricObservation {
-                ticker: "QHMS".to_owned(),
-                metric,
-                fiscal_period: "2026Q2".to_owned(),
-                disclosed_at_date: "2026-08-12".to_owned(),
-                value: Some(Decimal::new(874, 1)),
-                source_sha256: filing_sha.clone(),
-                source_ref: "2026Q2 10-Q p.12".to_owned(),
-                filing_version: None,
-                unit: Some("percent".to_owned()),
-                denominator: Some("existing_members".to_owned()),
-                definition_id: Some("same_cohort_v1".to_owned()),
-                manual_note: None,
-            },
-        ],
-        now + 2_000,
+        "QHMS_p2_renewal_disclosures.json",
+        &mut renewal_obs,
     )?;
+    let monitor_report = evaluate_operating_conditions(&paths, "QHMS", &renewal_obs, now + 2_000)?;
     assert_eq!(monitor_report.paused_plan_version, Some(2));
     assert!(matches!(
         &monitor_report.results[0].verdict,
@@ -516,12 +558,9 @@ fn qinghe_membership_store_full_p0_through_p4_acceptance_flow() -> Result<()> {
             .as_deref()
             .is_some_and(|s| s.contains("renewal rate"))
     );
-    assert!(
-        op_item
-            .new_evidence
-            .as_deref()
-            .is_some_and(|s| s.contains("2026Q2 10-Q p.12") && s.contains(&filing_sha[..16]))
-    );
+    assert!(op_item.new_evidence.as_deref().is_some_and(|s| {
+        s.contains("QHMS_p2_renewal_disclosures.json") && s.contains(&filing_sha[..16])
+    }));
     assert!(op_item.plan_paused_for_review);
     let paused_plan_item = &q_39.pending_items[plan_idx];
     assert!(paused_plan_item.plan_paused_for_review);
@@ -676,7 +715,6 @@ fn qinghe_membership_store_full_p0_through_p4_acceptance_flow() -> Result<()> {
 fn operating_monitor_preserves_challenged_history_and_distinct_condition_ids() -> Result<()> {
     let paths = temp_ws("op-monitor-history-and-ids");
     let now = store::now_ms();
-    let sha = "e".repeat(64);
     let metric = OperatingMetricKind::CapexToOcf;
 
     // Register two distinct condition IDs whose naive `:` -> `_` sanitization would collide.
@@ -702,28 +740,54 @@ fn operating_monitor_preserves_challenged_history_and_distinct_condition_ids() -
         )?;
     }
 
-    for s in ["e".repeat(64), "f".repeat(64)] {
-        let _ = capture_evidence_snapshot(&paths, &qhms_report(now, &s))?;
-    }
-    let _ = evaluate_operating_conditions(
-        &paths,
-        "QHMS",
-        &[MetricObservation {
+    let mut capex_all = [
+        MetricObservation {
             ticker: "QHMS".to_owned(),
-            metric,
+            metric: metric.clone(),
             fiscal_period: "2026Q2".to_owned(),
             disclosed_at_date: "2026-08-12".to_owned(),
             value: Some(Decimal::new(72, 2)),
-            source_sha256: sha,
-            source_ref: "2026Q2 10-Q".to_owned(),
+            source_sha256: String::new(),
+            source_ref: String::new(),
             filing_version: None,
-            unit: None,
+            unit: Some("ratio".to_owned()),
             denominator: None,
             definition_id: None,
             manual_note: None,
-        }],
-        now,
-    )?;
+        },
+        MetricObservation {
+            ticker: "QHMS".to_owned(),
+            metric: metric.clone(),
+            fiscal_period: "2026Q3".to_owned(),
+            disclosed_at_date: "2026-11-10".to_owned(),
+            value: Some(Decimal::new(35, 2)),
+            source_sha256: String::new(),
+            source_ref: String::new(),
+            filing_version: None,
+            unit: Some("ratio".to_owned()),
+            denominator: None,
+            definition_id: None,
+            manual_note: None,
+        },
+        MetricObservation {
+            ticker: "QHMS".to_owned(),
+            metric,
+            fiscal_period: "2026Q4".to_owned(),
+            disclosed_at_date: "2026-08-12".to_owned(),
+            value: Some(Decimal::new(85, 2)),
+            source_sha256: String::new(),
+            source_ref: String::new(),
+            filing_version: None,
+            unit: Some("ratio".to_owned()),
+            denominator: None,
+            definition_id: None,
+            manual_note: None,
+        },
+    ];
+    let _ =
+        bind_structured_disclosures_e2e(&paths, "QHMS", "QHMS_capex_series.json", &mut capex_all)?;
+    let _ =
+        evaluate_operating_conditions(&paths, "QHMS", std::slice::from_ref(&capex_all[0]), now)?;
 
     // Subsequent non-preview check with EMPTY observations returns NeedsManualVerification,
     // but MUST NOT erase prior challenged verdicts from `challenged_history` or Today!
@@ -834,20 +898,7 @@ fn operating_monitor_preserves_challenged_history_and_distinct_condition_ids() -
     let repeat_same = evaluate_operating_conditions(
         &paths,
         "QHMS",
-        &[MetricObservation {
-            ticker: "QHMS".to_owned(),
-            metric: OperatingMetricKind::CapexToOcf,
-            fiscal_period: "2026Q2".to_owned(),
-            disclosed_at_date: "2026-08-12".to_owned(),
-            value: Some(Decimal::new(72, 2)),
-            source_sha256: "e".repeat(64),
-            source_ref: "2026Q2 10-Q".to_owned(),
-            filing_version: None,
-            unit: None,
-            denominator: None,
-            definition_id: None,
-            manual_note: None,
-        }],
+        std::slice::from_ref(&capex_all[0]),
         now + 3_500,
     )?;
     assert_eq!(repeat_same.paused_plan_version, None);
@@ -866,44 +917,18 @@ fn operating_monitor_preserves_challenged_history_and_distinct_condition_ids() -
     let intact_report = evaluate_operating_conditions(
         &paths,
         "QHMS",
-        &[MetricObservation {
-            ticker: "QHMS".to_owned(),
-            metric: OperatingMetricKind::CapexToOcf,
-            fiscal_period: "2026Q3".to_owned(),
-            disclosed_at_date: "2026-11-10".to_owned(),
-            value: Some(Decimal::new(35, 2)),
-            source_sha256: "f".repeat(64),
-            source_ref: "2026Q3 10-Q".to_owned(),
-            filing_version: None,
-            unit: None,
-            denominator: None,
-            definition_id: None,
-            manual_note: None,
-        }],
+        std::slice::from_ref(&capex_all[1]),
         now + 4_000,
     )?;
     assert!(intact_report.active_challenges.is_empty());
     assert_eq!(intact_report.challenged_history.len(), 2);
 
-    // A NEW observation from the SAME source_sha256 with a different observed_value/evidence_ref
+    // A NEW observation from the SAME source_sha256 with a different observed_value
     // MUST produce a distinct verdict fingerprint so prior resolution cannot silently suppress it!
     let _ = evaluate_operating_conditions(
         &paths,
         "QHMS",
-        &[MetricObservation {
-            ticker: "QHMS".to_owned(),
-            metric: OperatingMetricKind::CapexToOcf,
-            fiscal_period: "2026Q4".to_owned(),
-            disclosed_at_date: "2026-08-12".to_owned(),
-            value: Some(Decimal::new(85, 2)),
-            source_sha256: "e".repeat(64),
-            source_ref: "2026Q2 10-Q footnote 9".to_owned(),
-            filing_version: None,
-            unit: None,
-            denominator: None,
-            definition_id: None,
-            manual_note: None,
-        }],
+        std::slice::from_ref(&capex_all[2]),
         now + 5_000,
     )?;
     let q_new_evidence = build_today_review_from_workspace(&paths, now + 5_500)?;
