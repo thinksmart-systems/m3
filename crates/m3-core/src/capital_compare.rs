@@ -5,8 +5,8 @@
 //! Compares four strictly mutually exclusive deployments of the exact same capital amount,
 //! start date, end date, and optional cashflow schedule using pure `rust_decimal::Decimal`:
 //! 1. [`CapitalOptionKind::HoldCash`] — hold cash with explicit risk-free yield (or 0%) and zero fees.
-//! 2. [`CapitalOptionKind::OriginalPlanA`] — active confirmed `HumanDirect` understanding + bound
-//!    [`ValuationPlanVersion`](crate::valuation_plan::ValuationPlanVersion).
+//! 2. [`CapitalOptionKind::OriginalPlanA`] — follow the historical waiting plan only on a verified
+//!    willing-price hit with a valid bound confirmation. Paused plans remain in cash.
 //! 3. [`CapitalOptionKind::AlternativeCompanyB`] — active confirmed `HumanDirect` understanding
 //!    (unconfirmed, revoked, `NotYet`, or `No` companies are rejected fail-closed).
 //! 4. [`CapitalOptionKind::BroadIndexBenchmark`] — fixed broad-index ETF reference (e.g. `SPY` /
@@ -17,10 +17,8 @@
 
 use crate::domain_types::Ticker;
 use crate::store::{WorkspacePaths, now_ms};
-use crate::understanding::{self, CompanyUnderstandingRecord, UnderstandingVersion};
-use crate::valuation_plan::{
-    self, PlanQuote, PlanValidityReason, ValuationPlanVersion, evaluate_plan_status,
-};
+use crate::understanding::{self, CompanyUnderstandingRecord, JudgmentStatus};
+use crate::valuation_plan::{self, PlanQuote, PlanValidityReason, evaluate_plan_status};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -28,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Schema version for [`CapitalCompareReport`].
-pub const CAPITAL_COMPARE_SCHEMA_VERSION: u32 = 1;
+pub const CAPITAL_COMPARE_SCHEMA_VERSION: u32 = 2;
 
 const BPS_DIVISOR: i64 = 10_000;
 const PCT_MULTIPLIER: i64 = 100;
@@ -71,6 +69,9 @@ pub struct AssetPeriodInput {
     pub start_price: Option<Decimal>,
     #[serde(default)]
     pub end_price: Option<Decimal>,
+    /// Verified intermediate observations, keyed by canonical YYYY-MM-DD (Plan A only).
+    #[serde(default)]
+    pub price_path: BTreeMap<String, Decimal>,
     /// Execution prices for dates referenced in [`CapitalCompareInputFile::cashflows`].
     #[serde(default)]
     pub price_at_cashflow: BTreeMap<String, Decimal>,
@@ -133,6 +134,9 @@ pub struct CapitalCompareRequest {
     pub start_date: String,
     pub end_date: String,
     pub plan_a_ticker: String,
+    /// Defaults to the last plan available on start_date (UTC).
+    #[serde(default)]
+    pub plan_a_version: Option<u64>,
     pub alt_b_ticker: String,
     pub benchmark_ticker: String,
     pub inputs: CapitalCompareInputFile,
@@ -163,6 +167,32 @@ pub enum OptionOutcome {
     },
 }
 
+/// The trigger decision is independent of whether the ending valuation is complete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PlanExecutionStatus {
+    PausedNoPurchase,
+    NeverReachedWillingPrice,
+    Incomplete,
+    Triggered {
+        trigger_date: String,
+        trigger_price: Decimal,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanExecution {
+    #[serde(flatten)]
+    pub status: PlanExecutionStatus,
+    pub willing_price: Option<Decimal>,
+    pub plan_created_at_ms: u64,
+    pub judgment_confirmed_at_ms: Option<u64>,
+    pub plan_evidence_snapshot_id: Option<String>,
+    pub paused_by_plan_version: Option<u64>,
+    /// Positive dated prices used for the decision. Excludes stale end quotes.
+    pub observations: BTreeMap<String, Decimal>,
+}
+
 /// Result for one of the four mutually exclusive alternatives.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapitalCompareOptionResult {
@@ -182,6 +212,8 @@ pub struct CapitalCompareOptionResult {
     pub plan_validity_reason: Option<PlanValidityReason>,
     #[serde(default)]
     pub plan_investment_eligible: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_execution: Option<PlanExecution>,
     #[serde(default)]
     pub source_note: Option<String>,
     pub outcome: OptionOutcome,
@@ -276,29 +308,19 @@ pub fn compare_four_way_capital(
         validate_and_sort_cashflows(&request.inputs.cashflows, start_date, end_date)?;
     let eval_ms = request.inputs.as_of_ms.unwrap_or_else(now_ms);
 
-    // Fail-closed gate 1: Original Plan A must have active confirmed HumanDirect understanding
-    // AND a ValuationPlanVersion bound to that active judgment version.
-    let (u_a_record, u_a_ver) =
-        require_confirmed_owner_understanding(paths, plan_a.as_str(), "plan_a")?;
-    let plan_a_ver = require_bound_valuation_plan(paths, plan_a.as_str(), u_a_ver.version)?;
-
-    // Fail-closed gate 2: Alternative Company B must also have active confirmed HumanDirect
-    // understanding (`Confirmed + HumanDirect + Understood + Yes`).
-    let (_u_b_record, u_b_ver) =
-        require_confirmed_owner_understanding(paths, alt_b.as_str(), "alt_b")?;
-
-    // Evaluate Plan A's valuation plan status against its fresh end price (or Missing if gap/stale).
-    let plan_a_input = normalized_assets.get(plan_a.as_str());
-    let plan_a_quote = match plan_a_input {
-        Some(inp) if !is_end_quote_stale(inp, request.inputs.max_quote_age_ms, eval_ms) => inp
-            .end_price
-            .filter(|p| *p > Decimal::ZERO)
-            .map(PlanQuote::Current)
-            .unwrap_or(PlanQuote::Missing),
-        _ => PlanQuote::Missing,
-    };
-    let plan_a_status =
-        evaluate_plan_status(&plan_a_ver, Some(&u_a_record), &plan_a_quote, eval_ms)?;
+    let start_ms = day_end_ms(start_date)?;
+    let b_record = historical_understanding(paths, alt_b.as_str(), start_ms)?
+        .context("alt_b has no understanding record")?;
+    let u_b_ver = b_record
+        .history
+        .last()
+        .context("missing alt_b judgment at start_date")?;
+    ensure!(
+        understanding::is_owner_eligible(&b_record)
+            && u_b_ver.confirmed_at_ms.is_some_and(|t| t <= start_ms),
+        "alt_b ({}) requires active Confirmed + HumanDirect + Understood + Yes understanding at start_date",
+        alt_b.as_str()
+    );
 
     // Option 1: Hold Cash
     let cash_outcome = evaluate_cash_option(
@@ -322,38 +344,23 @@ pub fn compare_four_way_capital(
         plan_version: None,
         plan_validity_reason: None,
         plan_investment_eligible: None,
+        plan_execution: None,
         source_note: request.inputs.cash.source_note.clone(),
         outcome: cash_outcome,
     };
 
     // Option 2: Original Plan A
-    let plan_a_outcome = evaluate_equity_option(
+    let plan_a_result = evaluate_original_plan(
+        paths,
+        request,
         plan_a.as_str(),
-        request.capital_amount_usd,
         start_date,
         end_date,
         &sorted_cashflows,
-        plan_a_input,
-        request.inputs.max_quote_age_ms,
+        normalized_assets.get(plan_a.as_str()),
         eval_ms,
+        &cash_result.outcome,
     )?;
-    let plan_a_result = CapitalCompareOptionResult {
-        kind: CapitalOptionKind::OriginalPlanA,
-        ticker: Some(plan_a.as_str().to_owned()),
-        label: format!("Original Plan A ({})", plan_a.as_str()),
-        allocation_eligible: true,
-        eligibility_note: format!(
-            "Verified active confirmed understanding v{} bound to valuation plan v{}.",
-            u_a_ver.version, plan_a_ver.version
-        ),
-        judgment_version: Some(u_a_ver.version),
-        evidence_snapshot_id: u_a_ver.evidence_snapshot_id.clone(),
-        plan_version: Some(plan_a_ver.version),
-        plan_validity_reason: Some(plan_a_status.validity_reason),
-        plan_investment_eligible: Some(plan_a_status.investment_eligible),
-        source_note: plan_a_input.and_then(|i| i.source_note.clone()),
-        outcome: plan_a_outcome,
-    };
 
     // Option 3: Alternative Company B
     let alt_b_input = normalized_assets.get(alt_b.as_str());
@@ -366,6 +373,7 @@ pub fn compare_four_way_capital(
         alt_b_input,
         request.inputs.max_quote_age_ms,
         eval_ms,
+        None,
     )?;
     let alt_b_result = CapitalCompareOptionResult {
         kind: CapitalOptionKind::AlternativeCompanyB,
@@ -381,6 +389,7 @@ pub fn compare_four_way_capital(
         plan_version: None,
         plan_validity_reason: None,
         plan_investment_eligible: None,
+        plan_execution: None,
         source_note: alt_b_input.and_then(|i| i.source_note.clone()),
         outcome: alt_b_outcome,
     };
@@ -396,6 +405,7 @@ pub fn compare_four_way_capital(
         bench_input,
         request.inputs.max_quote_age_ms,
         eval_ms,
+        None,
     )?;
     let bench_result = CapitalCompareOptionResult {
         kind: CapitalOptionKind::BroadIndexBenchmark,
@@ -409,6 +419,7 @@ pub fn compare_four_way_capital(
         plan_version: None,
         plan_validity_reason: None,
         plan_investment_eligible: None,
+        plan_execution: None,
         source_note: bench_input.and_then(|i| i.source_note.clone()),
         outcome: bench_outcome,
     };
@@ -495,81 +506,268 @@ fn validate_and_sort_cashflows(
     Ok(dated.into_iter().map(|(_, _, cf)| cf).collect())
 }
 
-fn require_confirmed_owner_understanding(
+fn day_end_ms(date: NaiveDate) -> Result<u64> {
+    let time = date
+        .and_hms_milli_opt(23, 59, 59, 999)
+        .context("invalid UTC date")?;
+    u64::try_from(time.and_utc().timestamp_millis()).context("date predates Unix epoch")
+}
+
+fn historical_understanding(
     paths: &WorkspacePaths,
     ticker: &str,
-    role: &str,
-) -> Result<(CompanyUnderstandingRecord, UnderstandingVersion)> {
-    let record = understanding::load_understanding(paths, ticker)?.with_context(|| {
-        format!(
-            "{role} ({ticker}) is not eligible for capital comparison: no understanding record exists"
-        )
-    })?;
-    if !understanding::is_owner_eligible(&record) {
-        let detail = record
-            .history
-            .last()
-            .map(|v| {
-                format!(
-                    "latest v{} is status={:?}, origin={:?}, understanding={:?}, willing_to_own={:?}",
-                    v.version, v.status, v.origin, v.understanding, v.willing_to_own
-                )
-            })
-            .unwrap_or_else(|| "no confirmed understanding history exists".to_owned());
-        bail!(
-            "{role} ({ticker}) is not eligible for capital comparison: requires active Confirmed + HumanDirect + Understood + Yes understanding ({detail})"
-        );
+    until: u64,
+) -> Result<Option<CompanyUnderstandingRecord>> {
+    let mut record = understanding::load_understanding(paths, ticker)?;
+    if let Some(r) = &mut record {
+        // Confirmation and revocation mark the preceding confirmation
+        // Superseded in place. Undo only a later replacement in this local view.
+        let replaced_later = r.history.last().is_some_and(|v| v.created_at_ms > until);
+        r.history.retain(|v| v.created_at_ms <= until);
+        if replaced_later
+            && let Some(last) = r.history.last_mut()
+            && last.status == JudgmentStatus::Superseded
+            && last.confirmed_at_ms.is_some_and(|ms| ms <= until)
+            && last.revoked_at_ms.is_none()
+        {
+            last.status = JudgmentStatus::Confirmed;
+        }
+        r.current_version = r.history.last().map_or(0, |v| v.version);
     }
-    let latest =
-        record.history.last().cloned().with_context(|| {
-            format!("{role} ({ticker}) missing confirmed understanding version")
-        })?;
-    Ok((record, latest))
+    Ok(record)
 }
 
-fn require_bound_valuation_plan(
+#[allow(clippy::too_many_arguments)]
+fn evaluate_original_plan(
     paths: &WorkspacePaths,
+    request: &CapitalCompareRequest,
     ticker: &str,
-    active_judgment_version: u64,
-) -> Result<ValuationPlanVersion> {
-    let history = valuation_plan::load_valuation_history(paths, ticker)?.with_context(|| {
-        format!(
-            "plan_a ({ticker}) has no saved valuation plan; save a ValuationPlanVersion bound to understanding v{active_judgment_version} first"
-        )
-    })?;
-    let latest = history.versions.last().cloned().with_context(|| {
-        format!(
-            "plan_a ({ticker}) has no saved valuation plan; save a ValuationPlanVersion bound to understanding v{active_judgment_version} first"
-        )
-    })?;
-    ensure!(
-        latest.waiting_plan.linked_judgment_version == Some(active_judgment_version),
-        "plan_a ({ticker}) valuation plan v{} is linked to judgment {:?}, expected active confirmed understanding v{active_judgment_version}",
-        latest.version,
-        latest.waiting_plan.linked_judgment_version
-    );
-    Ok(latest)
-}
-
-fn is_end_quote_stale(
-    input: &AssetPeriodInput,
-    max_quote_age_ms: Option<u64>,
+    start: NaiveDate,
+    end: NaiveDate,
+    flows: &[CashflowEvent],
+    input: Option<&AssetPeriodInput>,
     eval_ms: u64,
-) -> bool {
-    if input.end_quote_stale {
-        return true;
-    }
-    if let Some(max_age) = max_quote_age_ms {
-        match input.end_quote_timestamp_ms {
-            None => return true,
-            Some(ts) => {
-                if eval_ms.saturating_sub(ts) > max_age {
-                    return true;
+    cash: &OptionOutcome,
+) -> Result<CapitalCompareOptionResult> {
+    use PlanExecutionStatus as Execution;
+    use PlanValidityReason as Reason;
+    let start_ms = day_end_ms(start)?;
+    let end_ms = day_end_ms(end)?;
+    let history = valuation_plan::load_valuation_history(paths, ticker)?
+        .with_context(|| format!("plan_a ({ticker}) has no saved valuation plan"))?;
+    let plan = history
+        .versions
+        .iter()
+        .rev()
+        .find(|v| {
+            v.created_at_ms <= start_ms && request.plan_a_version.is_none_or(|pin| v.version == pin)
+        })
+        .with_context(|| {
+            format!(
+                "plan_a ({ticker}): no matching plan for --plan-a-version {:?} as of {start}",
+                request.plan_a_version
+            )
+        })?;
+    let waiting = &plan.waiting_plan;
+    // A later pause in the window must block even a pinned earlier revision.
+    let pause = history.versions.iter().find(|v| {
+        v.version >= plan.version && v.created_at_ms <= end_ms && v.waiting_plan.needs_review
+    });
+    let record = historical_understanding(paths, ticker, end_ms)?;
+    let bound = record.as_ref().and_then(|r| {
+        r.history.iter().find(|v| {
+            Some(v.version) == waiting.linked_judgment_version
+                && v.created_at_ms <= plan.created_at_ms
+                && v.confirmed_at_ms.is_some_and(|ms| ms <= plan.created_at_ms)
+        })
+    });
+    // The bound confirmation must still be active through the window. A newer
+    // confirmation cannot retroactively qualify the pinned plan.
+    let status = evaluate_plan_status(plan, record.as_ref(), &PlanQuote::Missing, end_ms)?;
+    let mut reason = if waiting.linked_judgment_version.is_none() {
+        Reason::Unlinked
+    } else if bound.is_none() || status.validity_reason == Reason::InvalidJudgment {
+        Reason::InvalidJudgment
+    } else if pause.is_some() {
+        Reason::NeedsReview
+    } else if waiting.willing_price.is_none() {
+        Reason::NoThreshold
+    } else {
+        status.validity_reason
+    };
+    let mut observations = BTreeMap::new();
+    let mut gaps = Vec::new();
+    let mut decision = Execution::PausedNoPurchase;
+    if reason == Reason::MissingQuote {
+        let empty = AssetPeriodInput::default();
+        let inp = input.unwrap_or(&empty);
+        let mut end_gaps = Vec::new();
+        let end_price = verified_end_price(
+            ticker,
+            inp,
+            request.inputs.max_quote_age_ms,
+            eval_ms,
+            &mut end_gaps,
+        );
+        observations = plan_observations(ticker, inp, start, end, end_price, flows, &mut gaps)?;
+        let limit = waiting.willing_price.context("missing plan threshold")?;
+        let hit = observations.iter().find(|(_, p)| **p <= limit);
+        if start < end
+            && inp.price_path.is_empty()
+            && inp.start_price.is_some_and(|p| p > limit)
+            && hit.is_none_or(|(date, _)| *date == end.to_string())
+        {
+            gaps.push(format!(
+                "missing_intermediate_price_path:{ticker}:cannot confirm whether willing_price {limit} was reached"
+            ));
+        }
+        // A stale closing mark precludes a return, but cannot erase a
+        // verified earlier trigger. The equity valuation reports its own gaps.
+        if hit.is_none() || !gaps.is_empty() {
+            gaps.extend(end_gaps);
+        }
+        if gaps.is_empty() {
+            let (date, &price) = hit
+                .or_else(|| observations.last_key_value())
+                .context("missing observation")?;
+            let check = evaluate_plan_status(
+                plan,
+                record.as_ref(),
+                &PlanQuote::Current(price),
+                day_end_ms(parse_canonical_date(date, "observation")?)?,
+            )?;
+            reason = check.validity_reason;
+            decision = if check.investment_eligible {
+                Execution::Triggered {
+                    trigger_date: date.clone(),
+                    trigger_price: price,
                 }
-            }
+            } else {
+                Execution::NeverReachedWillingPrice
+            };
+        } else {
+            decision = Execution::Incomplete;
         }
     }
-    false
+    let execution = PlanExecution {
+        status: decision,
+        willing_price: waiting.willing_price,
+        plan_created_at_ms: plan.created_at_ms,
+        judgment_confirmed_at_ms: bound.and_then(|v| v.confirmed_at_ms),
+        plan_evidence_snapshot_id: waiting.evidence_snapshot_id.clone(),
+        paused_by_plan_version: pause.map(|v| v.version),
+        observations,
+    };
+    let outcome = match execution.status {
+        Execution::PausedNoPurchase | Execution::NeverReachedWillingPrice => {
+            let mut outcome = cash.clone();
+            if let OptionOutcome::Complete { shares_held, .. } = &mut outcome {
+                *shares_held = Some(Decimal::ZERO);
+            }
+            outcome
+        }
+        Execution::Incomplete => {
+            let (gross, net) = capital_totals(request.capital_amount_usd, flows);
+            OptionOutcome::Incomplete {
+                starting_capital_usd: request.capital_amount_usd,
+                gross_contributed_capital_usd: gross,
+                net_contributed_capital_usd: net,
+                data_gaps: gaps,
+            }
+        }
+        Execution::Triggered { .. } => evaluate_equity_option(
+            ticker,
+            request.capital_amount_usd,
+            start,
+            end,
+            flows,
+            input,
+            request.inputs.max_quote_age_ms,
+            eval_ms,
+            Some((&execution, request.inputs.cash.annual_yield_pct)),
+        )?,
+    };
+    Ok(CapitalCompareOptionResult {
+        kind: CapitalOptionKind::OriginalPlanA,
+        ticker: Some(ticker.to_owned()),
+        label: format!("Follow Original Plan A ({ticker})"),
+        allocation_eligible: reason == Reason::Eligible,
+        eligibility_note: format!("Plan v{} as of {start}: {reason:?}.", plan.version),
+        judgment_version: waiting.linked_judgment_version,
+        evidence_snapshot_id: bound.and_then(|v| v.evidence_snapshot_id.clone()),
+        plan_version: Some(plan.version),
+        plan_validity_reason: Some(reason),
+        plan_investment_eligible: Some(reason == Reason::Eligible),
+        plan_execution: Some(execution),
+        source_note: input.and_then(|i| i.source_note.clone()),
+        outcome,
+    })
+}
+
+fn plan_observations(
+    ticker: &str,
+    input: &AssetPeriodInput,
+    start: NaiveDate,
+    end: NaiveDate,
+    end_price: Option<Decimal>,
+    flows: &[CashflowEvent],
+    gaps: &mut Vec<String>,
+) -> Result<BTreeMap<String, Decimal>> {
+    let mut prices = BTreeMap::new();
+    if let Some(p) = input.start_price.filter(|p| *p > Decimal::ZERO) {
+        prices.insert(start.to_string(), p);
+    } else {
+        gaps.push(format!("missing_start_price:{ticker}"));
+    }
+    for (key, &price) in &input.price_path {
+        let date = parse_canonical_date(key, "price_path")?;
+        ensure!(
+            key == &date.to_string() && start < date && date < end && price > Decimal::ZERO,
+            "{ticker}: price_path requires a positive price strictly inside the window ({key})"
+        );
+        prices.insert(key.clone(), price);
+    }
+    if let Some(p) = end_price {
+        ensure!(
+            prices.insert(end.to_string(), p).is_none_or(|v| v == p),
+            "{ticker}: conflicting prices for {end}"
+        );
+    }
+    let last = end.to_string();
+    for cf in flows {
+        if cf.date == last && end_price.is_none() {
+            continue;
+        }
+        if let Some(&p) = input.price_at_cashflow.get(&cf.date) {
+            ensure!(
+                p > Decimal::ZERO && prices.insert(cf.date.clone(), p).is_none_or(|v| v == p),
+                "{ticker}: invalid or conflicting price for {}",
+                cf.date
+            );
+        }
+    }
+    Ok(prices)
+}
+
+fn verified_end_price(
+    ticker: &str,
+    input: &AssetPeriodInput,
+    max_age: Option<u64>,
+    eval_ms: u64,
+    gaps: &mut Vec<String>,
+) -> Option<Decimal> {
+    let price = input.end_price.filter(|p| *p > Decimal::ZERO);
+    if price.is_none() {
+        gaps.push(format!("missing_end_price:{ticker}"));
+    }
+    let issue = match (max_age, input.end_quote_timestamp_ms) {
+        _ if input.end_quote_stale => "stale_end_quote",
+        (Some(_), None) => "missing_end_quote_timestamp",
+        (Some(max), Some(ts)) if eval_ms.saturating_sub(ts) > max => "stale_end_quote",
+        _ => return price,
+    };
+    gaps.push(format!("{issue}:{ticker}"));
+    None
 }
 
 fn capital_totals(starting_capital: Decimal, cashflows: &[CashflowEvent]) -> (Decimal, Decimal) {
@@ -584,6 +782,38 @@ fn capital_totals(starting_capital: Decimal, cashflows: &[CashflowEvent]) -> (De
     (gross, net)
 }
 
+/// Simple interest accrues only on unspent principal. Withdrawing interest
+/// or using it for an entry never reduces lifetime earned yield.
+#[derive(Default)]
+struct WaitingCash {
+    principal: Decimal,
+    interest: Decimal,
+    earned: Decimal,
+}
+
+impl WaitingCash {
+    fn accrue(&mut self, from: NaiveDate, to: NaiveDate, apr: Decimal) {
+        let rate = apr / Decimal::from(PCT_MULTIPLIER);
+        let yield_usd = self.principal * rate * Decimal::from((to - from).num_days())
+            / Decimal::from(DAYS_PER_YEAR);
+        self.interest += yield_usd;
+        self.earned += yield_usd;
+    }
+
+    fn balance(&self) -> Decimal {
+        self.principal + self.interest
+    }
+
+    /// Return the portion of a withdrawal that must be funded by selling shares.
+    fn apply(&mut self, amount: Decimal) -> Decimal {
+        let principal = self.principal + amount;
+        self.principal = principal.max(Decimal::ZERO);
+        let interest = self.interest + principal.min(Decimal::ZERO);
+        self.interest = interest.max(Decimal::ZERO);
+        interest.min(Decimal::ZERO)
+    }
+}
+
 fn evaluate_cash_option(
     starting_capital: Decimal,
     start_date: NaiveDate,
@@ -592,15 +822,10 @@ fn evaluate_cash_option(
     annual_yield_pct: Decimal,
 ) -> OptionOutcome {
     let (gross_contributed, net_contributed) = capital_totals(starting_capital, cashflows);
-    let yield_rate = annual_yield_pct / Decimal::from(PCT_MULTIPLIER);
-    let days_per_year = Decimal::from(DAYS_PER_YEAR);
-
-    // Track principal, unwithdrawn interest balance, and lifetime earned interest separately so
-    // cashflow boundaries never capitalize interest and withdrawing interest never erases earned
-    // yield from the report.
-    let mut principal = starting_capital;
-    let mut unwithdrawn_yield = Decimal::ZERO;
-    let mut lifetime_yield_earned = Decimal::ZERO;
+    let mut cash = WaitingCash {
+        principal: starting_capital,
+        ..Default::default()
+    };
     let mut prev_date = start_date;
 
     for cf in cashflows {
@@ -612,36 +837,20 @@ fn evaluate_cash_option(
                 data_gaps: vec![format!("invalid_cashflow_date:{}", cf.date)],
             };
         };
-        let elapsed_days = (cf_date - prev_date).num_days().max(0);
-        let seg_yield = principal * yield_rate * Decimal::from(elapsed_days) / days_per_year;
-        unwithdrawn_yield += seg_yield;
-        lifetime_yield_earned += seg_yield;
-        let next_principal = principal + cf.amount_usd;
-        if next_principal >= Decimal::ZERO {
-            principal = next_principal;
-        } else {
-            let deficit = -next_principal;
-            if deficit > unwithdrawn_yield {
-                return OptionOutcome::Incomplete {
-                    starting_capital_usd: starting_capital,
-                    gross_contributed_capital_usd: gross_contributed,
-                    net_contributed_capital_usd: net_contributed,
-                    data_gaps: vec![format!("insufficient_cash_for_withdrawal:{}", cf.date)],
-                };
-            }
-            principal = Decimal::ZERO;
-            unwithdrawn_yield -= deficit;
+        cash.accrue(prev_date, cf_date, annual_yield_pct);
+        if cash.apply(cf.amount_usd) < Decimal::ZERO {
+            return OptionOutcome::Incomplete {
+                starting_capital_usd: starting_capital,
+                gross_contributed_capital_usd: gross_contributed,
+                net_contributed_capital_usd: net_contributed,
+                data_gaps: vec![format!("insufficient_cash_for_withdrawal:{}", cf.date)],
+            };
         }
         prev_date = cf_date;
     }
-
-    let tail_days = (end_date - prev_date).num_days().max(0);
-    let tail_yield = principal * yield_rate * Decimal::from(tail_days) / days_per_year;
-    unwithdrawn_yield += tail_yield;
-    lifetime_yield_earned += tail_yield;
-
-    let ending_value_usd = (principal + unwithdrawn_yield).round_dp(4);
-    let cash_yield_earned_usd = lifetime_yield_earned.round_dp(4);
+    cash.accrue(prev_date, end_date, annual_yield_pct);
+    let ending_value_usd = cash.balance().round_dp(4);
+    let cash_yield_earned_usd = cash.earned.round_dp(4);
     let net_gain_usd = (ending_value_usd - net_contributed).round_dp(4);
     let total_return_pct = if gross_contributed > Decimal::ZERO {
         (net_gain_usd * Decimal::from(PCT_MULTIPLIER) / gross_contributed).round_dp(4)
@@ -673,6 +882,7 @@ fn evaluate_equity_option(
     asset_input: Option<&AssetPeriodInput>,
     max_quote_age_ms: Option<u64>,
     eval_ms: u64,
+    plan: Option<(&PlanExecution, Decimal)>,
 ) -> Result<OptionOutcome> {
     let (gross_contributed, net_contributed) = capital_totals(starting_capital, cashflows);
     let Some(inp) = asset_input else {
@@ -733,25 +943,76 @@ fn evaluate_equity_option(
     }
 
     let mut data_gaps = Vec::new();
-    let start_price = match inp.start_price {
-        Some(p) if p > Decimal::ZERO => Some(p),
-        _ => {
-            data_gaps.push(format!("missing_start_price:{ticker}"));
-            None
+    let mut waiting = WaitingCash::default();
+    let mut orders = Vec::new();
+    let mut entry_capital = starting_capital;
+    let mut entry_date = start_date;
+    let mut entry_price = inp.start_price;
+    let mut prices = &inp.price_at_cashflow;
+    if let Some((execution, apr)) = plan {
+        let PlanExecutionStatus::Triggered {
+            trigger_date,
+            trigger_price,
+        } = &execution.status
+        else {
+            bail!("plan requires a verified trigger");
+        };
+        entry_date = parse_canonical_date(trigger_date, "trigger_date")?;
+        entry_price = Some(*trigger_price);
+        prices = &execution.observations;
+        let limit = execution.willing_price.context("missing willing price")?;
+        // Merge shared flows with observed dates. Cash waits until the first
+        // eligible observation, including for subsequent contributions.
+        waiting.principal = starting_capital;
+        let mut prev = start_date;
+        let mut pending = cashflows.iter().peekable();
+        for (date, &price) in prices {
+            let day = parse_canonical_date(date, "observation")?;
+            while let Some(cf) = pending.next_if(|cf| cf.date <= *date) {
+                let cf_date = parse_canonical_date(&cf.date, "cashflow.date")?;
+                waiting.accrue(prev, cf_date, apr);
+                prev = cf_date;
+                let deficit = waiting.apply(cf.amount_usd);
+                if deficit < Decimal::ZERO {
+                    if cf_date <= entry_date {
+                        data_gaps.push(format!("insufficient_cash_for_withdrawal:{}", cf.date));
+                    } else {
+                        orders.push(CashflowEvent {
+                            amount_usd: deficit,
+                            ..cf.clone()
+                        });
+                    }
+                }
+            }
+            if price <= limit || day == end_date {
+                waiting.accrue(prev, day, apr);
+                prev = day;
+                if price <= limit {
+                    let amount = waiting.balance();
+                    waiting.apply(-amount);
+                    if day == entry_date {
+                        entry_capital = amount;
+                    } else if amount > Decimal::ZERO {
+                        orders.push(CashflowEvent {
+                            date: date.clone(),
+                            amount_usd: amount,
+                            note: None,
+                        });
+                    }
+                }
+            }
         }
-    };
-    let end_price = match inp.end_price {
-        Some(p) if p > Decimal::ZERO => Some(p),
-        _ => {
-            data_gaps.push(format!("missing_end_price:{ticker}"));
-            None
-        }
-    };
+    }
+    let start_price = entry_price.filter(|p| *p > Decimal::ZERO);
+    if start_price.is_none() {
+        data_gaps.push(format!("missing_start_price:{ticker}"));
+    }
+    let end_price = verified_end_price(ticker, inp, max_quote_age_ms, eval_ms, &mut data_gaps);
     let aggregate_dps = if !dated_dividends.is_empty() {
         Some(Decimal::ZERO)
     } else {
         match inp.dividends_per_share {
-            Some(d) if !cashflows.is_empty() && d > Decimal::ZERO => {
+            Some(d) if (!cashflows.is_empty() || entry_date > start_date) && d > Decimal::ZERO => {
                 data_gaps.push(format!("missing_dated_dividend_schedule:{ticker}"));
                 None
             }
@@ -762,22 +1023,14 @@ fn evaluate_equity_option(
             }
         }
     };
-    if inp.end_quote_stale {
-        data_gaps.push(format!("stale_end_quote:{ticker}"));
-    } else if let Some(max_age) = max_quote_age_ms {
-        match inp.end_quote_timestamp_ms {
-            None => data_gaps.push(format!("missing_end_quote_timestamp:{ticker}")),
-            Some(ts) if eval_ms.saturating_sub(ts) > max_age => {
-                data_gaps.push(format!("stale_end_quote:{ticker}"));
-            }
-            Some(_) => {}
-        }
-    }
+    let cashflows = if plan.is_some() {
+        dated_dividends.retain(|(day, _, _)| *day > entry_date);
+        orders.as_slice()
+    } else {
+        cashflows
+    };
     for cf in cashflows {
-        let ok = inp
-            .price_at_cashflow
-            .get(&cf.date)
-            .is_some_and(|p| *p > Decimal::ZERO);
+        let ok = prices.get(&cf.date).is_some_and(|p| *p > Decimal::ZERO);
         if !ok {
             data_gaps.push(format!("missing_cashflow_price:{ticker}:{}", cf.date));
         }
@@ -802,8 +1055,8 @@ fn evaluate_equity_option(
     };
 
     let bps_div = Decimal::from(BPS_DIVISOR);
-    let init_fee = (starting_capital * inp.entry_fee_bps / bps_div) + inp.entry_fee_flat_usd;
-    if init_fee >= starting_capital {
+    let init_fee = (entry_capital * inp.entry_fee_bps / bps_div) + inp.entry_fee_flat_usd;
+    if init_fee >= entry_capital {
         return Ok(OptionOutcome::Incomplete {
             starting_capital_usd: starting_capital,
             gross_contributed_capital_usd: gross_contributed,
@@ -811,7 +1064,7 @@ fn evaluate_equity_option(
             data_gaps: vec![format!("entry_fee_exceeds_capital:{ticker}")],
         });
     }
-    let mut shares = (starting_capital - init_fee) / sp;
+    let mut shares = (entry_capital - init_fee) / sp;
     let mut total_fees = init_fee;
     let mut lifetime_dividends_received = Decimal::ZERO;
     let mut available_dividend_cash = Decimal::ZERO;
@@ -826,7 +1079,7 @@ fn evaluate_equity_option(
             available_dividend_cash += div_cash;
             div_idx += 1;
         }
-        let Some(&cf_price) = inp.price_at_cashflow.get(&cf.date) else {
+        let Some(&cf_price) = prices.get(&cf.date) else {
             return Ok(OptionOutcome::Incomplete {
                 starting_capital_usd: starting_capital,
                 gross_contributed_capital_usd: gross_contributed,
@@ -905,7 +1158,8 @@ fn evaluate_equity_option(
     };
     total_fees += exit_fee;
 
-    let ending_value_usd = (gross_equity_value + available_dividend_cash - exit_fee).round_dp(4);
+    let ending_value_usd =
+        (gross_equity_value + available_dividend_cash + waiting.balance() - exit_fee).round_dp(4);
     let fees_paid_usd = total_fees.round_dp(4);
     let dividends_received_usd = lifetime_dividends_received.round_dp(4);
     let net_gain_usd = (ending_value_usd - net_contributed).round_dp(4);
@@ -922,7 +1176,7 @@ fn evaluate_equity_option(
         shares_held: Some(shares.round_dp(6)),
         fees_paid_usd,
         dividends_received_usd,
-        cash_yield_earned_usd: Decimal::ZERO,
+        cash_yield_earned_usd: waiting.earned.round_dp(4),
         ending_value_usd,
         net_gain_usd,
         total_return_pct,

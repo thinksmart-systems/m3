@@ -106,6 +106,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--start",
     "--end",
     "--plan-a",
+    "--plan-a-version",
     "--alt-b",
     "--benchmark",
     "--inputs",
@@ -681,11 +682,15 @@ including repeats under a new ID for the same question, hypothesis and window.
 
 USAGE:
   m3 compare capital --amount <USD> --start <YYYY-MM-DD> --end <YYYY-MM-DD>
-    --plan-a <TICKER> --alt-b <TICKER> [--benchmark SPY] --inputs <PATH>
+    --plan-a <TICKER> [--plan-a-version <N>] --alt-b <TICKER> [--benchmark SPY] --inputs <PATH>
 
 Compares Hold Cash, Original Plan A (confirmed understanding + bound valuation plan),
 Confirmed Company B (confirmed understanding), and a fixed broad-index ETF benchmark
 over the exact same capital, start/end dates, and cashflow schedule using Decimal math.
+Plan A defaults to the latest version available on --start (UTC). Pin an existing
+version with --plan-a-version. Paused plans stay in cash. Above the willing price,
+supply assets.<TICKER>.price_path (intermediate YYYY-MM-DD to price) in --inputs.
+Missing paths give incomplete results. Only the first eligible price triggers entry.
 Strictly read-only (never mutates cash, positions, journal, or watchlist); the benchmark
 is a reference yardstick only (allocation_eligible = false).
 "
