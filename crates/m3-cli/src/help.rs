@@ -667,13 +667,16 @@ Inspection never opens a holdout or adds companies to a personal list.
 Rules combine min_avg_5y_roic, min_incremental_roic, min_owner_earnings_per_share
 and max_net_debt_to_ebit. Input is a JSON array (see docs/agent-interface.md).
 Provide evidence_snapshot_id on each filing and subsequent operating outcome.
-Missing evidence limits conclusions. Invalid evidence rejects the run.
+Missing evidence limits conclusions. Invalid filing snapshots reject the run.
 Full coverage requires both flags and evidence for the historical roster and
-delistings. Each JSON object needs source_ref and a 64-hex sha256.
+delistings. Each JSON object needs a workspace-relative source_ref (regular file,
+1 byte to 16 MiB, no symlinks) and its nonzero 64-hex sha256. Unverified files
+limit conclusions at registration and on replay.
 By default holdout outcomes and delistings are masked and holdout as-of dates
 are rejected. --open-holdout (alias --inspect-holdout) permanently records access.
 Only the first opening is independent_holdout. All other runs are exploratory,
-including repeats under a new ID for the same question, hypothesis and window.
+including reuse in the same window of either the holdout events or the question
+and hypothesis (ignoring punctuation, whitespace and case), even under a new ID.
 "
         }
         "compare" => {
