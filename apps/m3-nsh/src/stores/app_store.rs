@@ -2696,7 +2696,7 @@ impl AppStore {
                     let l = self.lang.get_untracked();
                     match res {
                         Ok(report) => {
-                            self.reload_inbox_from_lake();
+                            super::sync_review_bridge::refresh_today_after_l1_catchup(self);
                             self.set_info_notice(match l {
                                 UiLang::Zh => format!(
                                     "L1 事件流追平完成 · 新增公告 {} / 新闻 {} / 索引 {} 片段 / 信号 {}（未读 {} · {} Flagship Token）",

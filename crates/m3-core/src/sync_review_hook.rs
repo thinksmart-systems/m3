@@ -37,8 +37,10 @@ pub struct SyncReviewHookReport {
 }
 
 /// Runs the production post-sync hook after `store::sync_all` finishes:
-/// - Writes per-company `SecFilingEvents` and `DailyPrice` coverage entries (preserving prior
-///   `last_success_ms` on partial failures).
+/// - Writes per-company `DailyPrice` coverage entries (preserving prior `last_success_ms` on
+///   partial failures). Note: `SecFilingEvents` coverage is recorded strictly by
+///   [`record_sec_submissions_coverage`] after an actual SEC submissions check succeeds — never
+///   from XBRL Company Facts alone.
 /// - Captures verified `EvidenceSnapshot`s for tickers whose financial reports refreshed.
 /// - Runs `operating_monitor_auto::auto_check_operating_conditions` idempotently for tracked
 ///   tickers with operating conditions.
@@ -65,31 +67,9 @@ pub fn run_post_sync_review_hook(
             continue;
         }
 
-        // 1. Record SecFilingEvents coverage (Complete or PartialFailure preserving last_success_ms).
-        let sec_cov_status = if ticker_status.financials_ok {
-            CompanyCoverageStatus::Complete
-        } else {
-            CompanyCoverageStatus::PartialFailure {
-                reason: sec_failure_reason(ticker_status),
-            }
-        };
-        match record_company_coverage(
-            paths,
-            CompanySourceCoverage::new(
-                ticker.clone(),
-                CoverageSource::SecFilingEvents,
-                checked_through_date.clone(),
-                sync_ms,
-                sec_cov_status,
-            ),
-        ) {
-            Ok(_) => report.coverage_recorded += 1,
-            Err(err) => report
-                .non_fatal_warnings
-                .push(format!("{ticker} sec coverage record failed: {err:#}")),
-        }
-
-        // 2. Record DailyPrice coverage (Complete or PartialFailure preserving last_success_ms).
+        // 1. Record DailyPrice coverage (Complete or PartialFailure preserving last_success_ms).
+        //    SecFilingEvents is intentionally NOT marked Complete here: SEC submissions / 8-K /
+        //    proxy filing checks are recorded by `record_sec_submissions_coverage`.
         let price_cov_status = if ticker_status.price_ok {
             CompanyCoverageStatus::Complete
         } else {
@@ -178,9 +158,56 @@ pub fn run_post_sync_review_hook(
     Ok(report)
 }
 
-/// Records `PartialFailure` coverage for every tracked watchlist company when `store::sync_all`
-/// fails before producing a per-ticker [`SyncStatusFile`] (e.g. offline/DNS error), preserving
-/// each company's prior `last_success_ms`.
+/// Records per-company `SecFilingEvents` coverage strictly after an actual SEC submissions check
+/// (`events::incremental_sec_catchup`) succeeds or fails, preserving each company's prior
+/// `last_success_ms` on `PartialFailure`.
+pub fn record_sec_submissions_coverage(
+    paths: &WorkspacePaths,
+    outcomes: &[(String, std::result::Result<(), String>)],
+    now_ms_val: u64,
+) -> Result<usize> {
+    let sync_ms = if now_ms_val > 0 { now_ms_val } else { now_ms() };
+    let checked_through_date = today_review::coverage_date_for_ms(sync_ms);
+    let mut recorded = 0usize;
+    for (raw_ticker, outcome) in outcomes {
+        let ticker = raw_ticker.trim().to_ascii_uppercase();
+        if ticker.is_empty() {
+            continue;
+        }
+        let status = match outcome {
+            Ok(()) => CompanyCoverageStatus::Complete,
+            Err(reason) => {
+                let trimmed = reason.trim();
+                CompanyCoverageStatus::PartialFailure {
+                    reason: if trimmed.is_empty() {
+                        "SEC submissions check failed".to_owned()
+                    } else {
+                        trimmed.to_owned()
+                    },
+                }
+            }
+        };
+        if record_company_coverage(
+            paths,
+            CompanySourceCoverage::new(
+                ticker,
+                CoverageSource::SecFilingEvents,
+                checked_through_date.clone(),
+                sync_ms,
+                status,
+            ),
+        )
+        .is_ok()
+        {
+            recorded += 1;
+        }
+    }
+    Ok(recorded)
+}
+
+/// Records `PartialFailure` `DailyPrice` coverage for every tracked watchlist company when
+/// `store::sync_all` fails before producing a per-ticker [`SyncStatusFile`] (e.g. offline/DNS
+/// error), preserving each company's prior `last_success_ms`.
 pub fn record_total_sync_failure_coverage(
     paths: &WorkspacePaths,
     reason: &str,
@@ -202,36 +229,24 @@ pub fn record_total_sync_failure_coverage(
         if ticker.is_empty() {
             continue;
         }
-        for source in [CoverageSource::SecFilingEvents, CoverageSource::DailyPrice] {
-            if record_company_coverage(
-                paths,
-                CompanySourceCoverage::new(
-                    ticker.clone(),
-                    source,
-                    checked_through_date.clone(),
-                    sync_ms,
-                    CompanyCoverageStatus::PartialFailure {
-                        reason: msg.clone(),
-                    },
-                ),
-            )
-            .is_ok()
-            {
-                recorded += 1;
-            }
+        if record_company_coverage(
+            paths,
+            CompanySourceCoverage::new(
+                ticker,
+                CoverageSource::DailyPrice,
+                checked_through_date.clone(),
+                sync_ms,
+                CompanyCoverageStatus::PartialFailure {
+                    reason: msg.clone(),
+                },
+            ),
+        )
+        .is_ok()
+        {
+            recorded += 1;
         }
     }
     Ok(recorded)
-}
-
-fn sec_failure_reason(status: &SyncTickerStatus) -> String {
-    status
-        .error
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| "SEC financials sync failed".to_owned())
 }
 
 fn price_failure_reason(status: &SyncTickerStatus) -> String {
@@ -398,7 +413,8 @@ mod tests {
         let t2: u64 = t1 + 3_600_000; // 1 hour later
         let t3: u64 = t2 + 3_600_000; // retry 1 hour later
 
-        // 1. Initial sync succeeds for both COST and QHMS.
+        // 1. Initial sync_all succeeds for both COST and QHMS, recording DailyPrice only.
+        //    Without an actual SEC submissions check, Today MUST NOT claim AllQuietVerified!
         let status_ok = SyncStatusFile {
             schema_version: 1,
             synced_at_ms: t1,
@@ -420,35 +436,41 @@ mod tests {
             benchmark_error: None,
         };
         let hook1 = run_post_sync_review_hook(&paths, &status_ok)?;
-        assert_eq!(hook1.coverage_recorded, 4);
+        assert_eq!(hook1.coverage_recorded, 2);
+        let q_before_sec = build_today_review_from_workspace(&paths, t1 + 60_000)?;
+        assert!(
+            matches!(
+                q_before_sec.quiet_state,
+                TodayQuietState::CoverageIncomplete { .. }
+            ),
+            "sync_all alone must never mark SecFilingEvents complete before SEC submissions are checked"
+        );
+
+        // Once SEC submissions catch-up succeeds for both COST and QHMS, Today reaches AllQuietVerified.
+        let sec_ok = record_sec_submissions_coverage(
+            &paths,
+            &[("COST".to_owned(), Ok(())), ("QHMS".to_owned(), Ok(()))],
+            t1,
+        )?;
+        assert_eq!(sec_ok, 2);
         let q1 = build_today_review_from_workspace(&paths, t1 + 60_000)?;
         assert!(matches!(
             q1.quiet_state,
             TodayQuietState::AllQuietVerified { .. }
         ));
 
-        // 2. Second sync fails for QHMS (offline timeout) while COST succeeds.
-        let status_partial = SyncStatusFile {
-            schema_version: 1,
-            synced_at_ms: t2,
-            tickers: vec![
-                SyncTickerStatus {
-                    ticker: "COST".to_owned(),
-                    financials_ok: true,
-                    price_ok: true,
-                    error: None,
-                },
-                SyncTickerStatus {
-                    ticker: "QHMS".to_owned(),
-                    financials_ok: false,
-                    price_ok: false,
-                    error: Some("SEC EDGAR request timed out (offline)".to_owned()),
-                },
+        // 2. Second SEC submissions check fails for QHMS (offline timeout) while COST succeeds.
+        let _ = record_sec_submissions_coverage(
+            &paths,
+            &[
+                ("COST".to_owned(), Ok(())),
+                (
+                    "QHMS".to_owned(),
+                    Err("SEC EDGAR request timed out (offline)".to_owned()),
+                ),
             ],
-            benchmark_ok: true,
-            benchmark_error: None,
-        };
-        let _ = run_post_sync_review_hook(&paths, &status_partial)?;
+            t2,
+        )?;
 
         // QHMS coverage entry records PartialFailure AND preserves prior t1 last_success_ms!
         let ledger = load_company_coverage(&paths)?;
@@ -482,6 +504,11 @@ mod tests {
         assert!(cov.missing_or_failed_tickers[0].reason.contains("offline"));
 
         // 3. Retry succeeds for both -> Today returns to AllQuietVerified.
+        let _ = record_sec_submissions_coverage(
+            &paths,
+            &[("COST".to_owned(), Ok(())), ("QHMS".to_owned(), Ok(()))],
+            t3,
+        )?;
         let status_retry = SyncStatusFile {
             synced_at_ms: t3,
             ..status_ok

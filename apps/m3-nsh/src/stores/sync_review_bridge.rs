@@ -38,6 +38,16 @@ pub(crate) fn run_sync_with_review_hook(
     }
 }
 
+/// Refreshes Today review state on the UI thread after L1 SEC submissions catch-up finishes.
+pub(crate) fn refresh_today_after_l1_catchup(store: AppStore) {
+    store.reload_inbox_from_lake();
+    store.m2.refresh_today_review_guarded(
+        store.paths.get_untracked(),
+        store.universe_syncing.get_untracked(),
+        false,
+    );
+}
+
 /// Applies sync completion on the UI thread, guarding against workspace switches mid-sync,
 /// reloading reports, and refreshing the P4 Today queue so updated coverage and any newly
 /// challenged operating condition appear immediately without CLI commands.
@@ -70,7 +80,7 @@ pub(crate) fn apply_sync_completion(
                 store.universe_syncing.get_untracked(),
                 store.inbox_catching_up.get_untracked(),
             );
-            if failed.is_empty() {
+            if failed.is_empty() && hook.non_fatal_warnings.is_empty() {
                 let mut notice = match l {
                     UiLang::Zh => format!("同步完成 · 已更新 {} 家标的", status.tickers.len()),
                     UiLang::En => {
@@ -86,14 +96,28 @@ pub(crate) fn apply_sync_completion(
                 }
                 store.set_info_notice(notice);
             } else {
-                store.set_error_notice(format!(
-                    "{}: {}",
-                    l.t(
-                        "部分标的同步异常（已保留旧缓存）",
-                        "Partial sync errors (cached data preserved)"
-                    ),
-                    failed.join(", ")
-                ));
+                let mut parts = Vec::new();
+                if !failed.is_empty() {
+                    parts.push(format!(
+                        "{}: {}",
+                        l.t(
+                            "部分标的同步异常（已保留旧缓存）",
+                            "Partial sync errors (cached data preserved)"
+                        ),
+                        failed.join(", ")
+                    ));
+                }
+                if !hook.non_fatal_warnings.is_empty() {
+                    parts.push(format!(
+                        "{}: {}",
+                        l.t(
+                            "同步后自动复核警告（部分证据未核验）",
+                            "Post-sync review warnings (some evidence unchecked)"
+                        ),
+                        hook.non_fatal_warnings.join(" | ")
+                    ));
+                }
+                store.set_error_notice(parts.join(" · "));
             }
             if store.pending_progressive_l0_after_sync.get_untracked() {
                 store.pending_progressive_l0_after_sync.set(false);
@@ -438,6 +462,11 @@ mod tests {
         let hook1 = sync_review_hook::run_post_sync_review_hook(&paths, &status1)
             .ok()
             .unwrap_or_else(|| panic!("hook1"));
+        let _ = sync_review_hook::record_sec_submissions_coverage(
+            &paths,
+            &[("COST".to_owned(), Ok(())), ("QHMS".to_owned(), Ok(()))],
+            now,
+        );
         let root_1 = paths.repo_root.clone();
         let st_1 = st;
         let s1 = status1.clone();
@@ -486,6 +515,14 @@ mod tests {
         let hook_fail = sync_review_hook::run_post_sync_review_hook(&paths, &status_fail)
             .ok()
             .unwrap_or_else(|| panic!("hook_fail"));
+        let _ = sync_review_hook::record_sec_submissions_coverage(
+            &paths,
+            &[
+                ("COST".to_owned(), Ok(())),
+                ("QHMS".to_owned(), Err("offline timeout".to_owned())),
+            ],
+            now + 1_000,
+        );
         let root_2 = paths.repo_root.clone();
         let st_2 = st;
         run_in_core(&mut core, 3, move || {
@@ -524,6 +561,11 @@ mod tests {
         let hook_next = sync_review_hook::run_post_sync_review_hook(&paths, &status_next)
             .ok()
             .unwrap_or_else(|| panic!("hook_next"));
+        let _ = sync_review_hook::record_sec_submissions_coverage(
+            &paths,
+            &[("COST".to_owned(), Ok(())), ("QHMS".to_owned(), Ok(()))],
+            t_next,
+        );
         assert_eq!(hook_next.newly_challenged_tickers, vec!["QHMS".to_owned()]);
         assert_eq!(
             hook_next.manual_verification_tickers,
@@ -561,6 +603,38 @@ mod tests {
                 .flatten()
                 .map(|h| h.current_version),
             Some(2)
+        );
+
+        // 4. Non-fatal post-sync warnings must surface as an error notice (never silent success).
+        let warn_hook = SyncReviewHookReport {
+            sync_ms: t_next,
+            non_fatal_warnings: vec!["QHMS snapshot capture skipped: checksum mismatch".to_owned()],
+            ..SyncReviewHookReport::default()
+        };
+        let root_4 = paths.repo_root.clone();
+        let st_4 = st;
+        let s_warn = SyncStatusFile {
+            schema_version: 1,
+            synced_at_ms: t_next,
+            tickers: vec![SyncTickerStatus {
+                ticker: "QHMS".to_owned(),
+                financials_ok: true,
+                price_ok: true,
+                error: None,
+            }],
+            benchmark_ok: true,
+            benchmark_error: None,
+        };
+        call_id += 1;
+        run_in_core(&mut core, call_id, move || {
+            apply_sync_completion(st_4, &root_4, Ok((s_warn, warn_hook)));
+        });
+        call_id += 1;
+        let notice = run_in_core(&mut core, call_id, move || st.notice.get_untracked());
+        let notice_msg = notice.as_ref().map(|n| n.0.as_str()).unwrap_or_default();
+        assert!(
+            notice_msg.contains("checksum mismatch") && notice.as_ref().is_some_and(|n| n.1),
+            "expected post-sync warning as error notice, got: {notice:?}"
         );
 
         let _ = fs::remove_dir_all(&paths.repo_root);

@@ -305,9 +305,14 @@ fn catchup_events_with_env<F: FnMut(&str)>(
             &mut last_sec_req,
             &mut report.errors_sample,
         ) {
-            Ok((checked, ingested)) => {
+            Ok((checked, ingested, sec_outcomes)) => {
                 report.sec_ciks_checked = checked;
                 report.sec_filings_ingested += ingested;
+                let _ = crate::sync_review_hook::record_sec_submissions_coverage(
+                    paths,
+                    &sec_outcomes,
+                    env.now_ms,
+                );
                 if ingested > 0
                     && let Err(err) = db.export_filings_parquet(paths)
                 {
@@ -600,6 +605,8 @@ fn bootstrap_from_submissions_zip(
     Ok(Some(ingested))
 }
 
+type SecCatchupOutcomes = Vec<(String, std::result::Result<(), String>)>;
+
 fn incremental_sec_catchup(
     db: &LakeDb,
     client: &Client,
@@ -608,7 +615,7 @@ fn incremental_sec_catchup(
     env: &CatchupEnv,
     last_sec_req: &mut Option<Instant>,
     errors: &mut Vec<String>,
-) -> Result<(usize, usize)> {
+) -> Result<(usize, usize, SecCatchupOutcomes)> {
     let wm = db.read_watermark(WM_L1_CATCHUP)?;
     let prev_cursor = wm
         .as_ref()
@@ -619,14 +626,19 @@ fn incremental_sec_catchup(
     let (selected, next_cursor) =
         select_watchlist_first_rotation(candidates, prev_cursor, max_ciks);
     if selected.is_empty() {
-        return Ok((0, 0));
+        return Ok((0, 0, Vec::new()));
     }
 
-    let mut checked = 0usize;
-    let mut new_filings: Vec<LakeFilingRow> = Vec::new();
-    let mut new_events: Vec<LakeEventRow> = Vec::new();
-    let mut rate_limited = false;
-
+    let (mut checked, mut new_filings, mut new_events, mut sec_outcomes, mut rate_limited) =
+        (0usize, Vec::new(), Vec::new(), Vec::new(), false);
+    let mut record_err = |row: &UniverseRow, res: std::result::Result<(), String>| {
+        if row.in_watchlist {
+            sec_outcomes.push((row.ticker.clone(), res.clone()));
+        }
+        if let Err(msg) = res {
+            push_error_sample(errors, msg);
+        }
+    };
     for row in selected {
         let Ok(norm_cik) = edgar::normalize_cik(&row.cik) else {
             continue;
@@ -636,66 +648,66 @@ fn incremental_sec_catchup(
             env.sec_submissions_base_url.trim_end_matches('/')
         );
         enforce_rate_limit(last_sec_req, env.sec_rate_limit_ms);
-
         let resp = match client.get(&url).send() {
             Ok(r) => r,
             Err(err) => {
-                push_error_sample(
-                    errors,
-                    format!("SEC fetch {norm_cik} ({}): {err}", row.ticker),
+                record_err(
+                    row,
+                    Err(format!("SEC fetch {norm_cik} ({}): {err}", row.ticker)),
                 );
                 continue;
             }
         };
         let status = resp.status();
         if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::FORBIDDEN {
-            push_error_sample(
-                errors,
-                format!(
+            record_err(
+                row,
+                Err(format!(
                     "SEC HTTP {status} for {} ({norm_cik}); halting pass",
                     row.ticker
-                ),
+                )),
             );
             rate_limited = true;
             break;
         }
         if !status.is_success() {
-            push_error_sample(
-                errors,
-                format!("SEC HTTP {status} for {} ({norm_cik})", row.ticker),
+            record_err(
+                row,
+                Err(format!("SEC HTTP {status} for {} ({norm_cik})", row.ticker)),
             );
             continue;
         }
         let body = match resp.bytes() {
             Ok(b) => b,
             Err(err) => {
-                push_error_sample(
-                    errors,
-                    format!("SEC body {} ({norm_cik}): {err}", row.ticker),
+                record_err(
+                    row,
+                    Err(format!("SEC body {} ({norm_cik}): {err}", row.ticker)),
                 );
                 continue;
             }
         };
         checked += 1;
-
         let (parsed_filings, parsed_events) =
             match parse_submissions_json_bytes(&body, &norm_cik, &row.ticker, env) {
                 Ok(v) => v,
                 Err(err) => {
-                    push_error_sample(
-                        errors,
-                        format!("parse SEC submission {} ({norm_cik}): {err:#}", row.ticker),
+                    record_err(
+                        row,
+                        Err(format!(
+                            "parse SEC submission {} ({norm_cik}): {err:#}",
+                            row.ticker
+                        )),
                     );
                     continue;
                 }
             };
-
+        record_err(row, Ok(()));
         let existing_accs: HashSet<String> = db
             .list_filings_for_cik(&norm_cik, 500)?
             .into_iter()
             .map(|f| f.accession_no)
             .collect();
-
         let mut added_accs: HashSet<String> = HashSet::new();
         for filing in parsed_filings {
             if !existing_accs.contains(&filing.accession_no) {
@@ -710,7 +722,6 @@ fn incremental_sec_catchup(
             }
         }
     }
-
     let ingested = new_filings.len();
     if !new_filings.is_empty() {
         db.upsert_filings(&new_filings)?;
@@ -718,7 +729,6 @@ fn incremental_sec_catchup(
     if !new_events.is_empty() {
         db.upsert_events(&new_events)?;
     }
-
     if checked > 0 || !rate_limited {
         db.write_watermark(&SyncWatermark {
             source_key: WM_L1_CATCHUP.to_owned(),
@@ -728,12 +738,10 @@ fn incremental_sec_catchup(
             synced_at_ms: env.now_ms,
         })?;
     }
-
-    Ok((checked, ingested))
+    Ok((checked, ingested, sec_outcomes))
 }
 
-/// Selects watchlist entries first, then fills remaining slots with a rotating cursor
-/// over non-watchlist candidates. If watchlist exceeds `limit`, rotates across all candidates.
+/// Selects watchlist entries first, then fills remaining slots with a rotating cursor.
 fn select_watchlist_first_rotation(
     candidates: &[UniverseRow],
     cursor: usize,
@@ -742,30 +750,22 @@ fn select_watchlist_first_rotation(
     if candidates.is_empty() || limit == 0 {
         return (Vec::new(), cursor);
     }
-    let watchlist: Vec<&UniverseRow> = candidates.iter().filter(|r| r.in_watchlist).collect();
-    let pool: Vec<&UniverseRow> = candidates.iter().filter(|r| !r.in_watchlist).collect();
-
+    let (mut watchlist, pool): (Vec<&UniverseRow>, Vec<&UniverseRow>) =
+        candidates.iter().partition(|r| r.in_watchlist);
     if watchlist.len() <= limit && !pool.is_empty() {
-        let mut selected = watchlist;
-        let rem = limit - selected.len();
-        let take_n = rem.min(pool.len());
+        let take_n = (limit - watchlist.len()).min(pool.len());
         let start = cursor % pool.len();
-        for offset in 0..take_n {
-            selected.push(pool[(start + offset) % pool.len()]);
-        }
-        let next_cursor = (start + take_n) % pool.len();
-        (selected, next_cursor)
+        watchlist.extend((0..take_n).map(|o| pool[(start + o) % pool.len()]));
+        (watchlist, (start + take_n) % pool.len())
     } else if watchlist.len() <= limit {
         (watchlist, 0)
     } else {
         let take_n = limit.min(candidates.len());
         let start = cursor % candidates.len();
-        let mut selected = Vec::with_capacity(take_n);
-        for offset in 0..take_n {
-            selected.push(&candidates[(start + offset) % candidates.len()]);
-        }
-        let next_cursor = (start + take_n) % candidates.len();
-        (selected, next_cursor)
+        let selected = (0..take_n)
+            .map(|o| &candidates[(start + o) % candidates.len()])
+            .collect();
+        (selected, (start + take_n) % candidates.len())
     }
 }
 
