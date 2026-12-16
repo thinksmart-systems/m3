@@ -346,6 +346,8 @@ mod tests {
                 source_url: None,
                 source_sha256: None,
                 captured_at_ms: store::now_ms(),
+                verification_status:
+                    m3_core::understanding_evidence::ExcerptVerificationStatus::HumanEnteredExcerpt,
             }],
         )
         .map_err(anyhow::Error::msg)?;

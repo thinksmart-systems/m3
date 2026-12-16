@@ -60,31 +60,31 @@ pub fn m2_company_stack(store: AppStore, current_price: Option<Decimal>, body: V
 /// Strictly bound to `(bound_ticker, expected_version)` and automatically reset whenever
 /// `selected_ticker` changes so switching companies never leaks Company A's draft into Company B.
 #[derive(Clone, Copy)]
-struct UnderstandingEditorState {
-    open: Signal<bool>,
-    bound_ticker: Signal<String>,
-    expected_version: Signal<u64>,
-    understanding: Signal<UnderstandingLevel>,
-    willing_to_own: Signal<OwnershipWillingness>,
-    how_it_makes_money: Signal<String>,
-    why_customers_stay: Signal<String>,
-    why_competitors_cant_replace: Signal<String>,
-    where_cash_goes: Signal<String>,
-    management_trust: Signal<String>,
-    falsification_facts: Signal<String>,
-    missing_knowledge: Signal<String>,
-    rejection_reason: Signal<String>,
-    next_question: Signal<String>,
-    review_at_hint: Signal<String>,
-    confirm_armed: Signal<bool>,
-    revoke_armed: Signal<bool>,
-    revoke_reason: Signal<String>,
-    submitting: Signal<bool>,
-    form_error: Signal<Option<String>>,
+pub(crate) struct UnderstandingEditorState {
+    pub(crate) open: Signal<bool>,
+    pub(crate) bound_ticker: Signal<String>,
+    pub(crate) expected_version: Signal<u64>,
+    pub(crate) understanding: Signal<UnderstandingLevel>,
+    pub(crate) willing_to_own: Signal<OwnershipWillingness>,
+    pub(crate) how_it_makes_money: Signal<String>,
+    pub(crate) why_customers_stay: Signal<String>,
+    pub(crate) why_competitors_cant_replace: Signal<String>,
+    pub(crate) where_cash_goes: Signal<String>,
+    pub(crate) management_trust: Signal<String>,
+    pub(crate) falsification_facts: Signal<String>,
+    pub(crate) missing_knowledge: Signal<String>,
+    pub(crate) rejection_reason: Signal<String>,
+    pub(crate) next_question: Signal<String>,
+    pub(crate) review_at_hint: Signal<String>,
+    pub(crate) confirm_armed: Signal<bool>,
+    pub(crate) revoke_armed: Signal<bool>,
+    pub(crate) revoke_reason: Signal<String>,
+    pub(crate) submitting: Signal<bool>,
+    pub(crate) form_error: Signal<Option<String>>,
 }
 
 impl UnderstandingEditorState {
-    fn new(initial_ticker: &str) -> Self {
+    pub(crate) fn new(initial_ticker: &str) -> Self {
         Self {
             open: signal(false),
             bound_ticker: signal(initial_ticker.trim().to_ascii_uppercase()),
@@ -374,7 +374,7 @@ fn submit_understanding_draft(store: AppStore, editor: UnderstandingEditorState)
     );
 }
 
-fn submit_understanding_confirm(store: AppStore, editor: UnderstandingEditorState) {
+pub(crate) fn submit_understanding_confirm(store: AppStore, editor: UnderstandingEditorState) {
     if editor.submitting.get_untracked() {
         return;
     }
@@ -430,7 +430,7 @@ fn submit_understanding_confirm(store: AppStore, editor: UnderstandingEditorStat
     );
 }
 
-fn submit_understanding_revoke(store: AppStore, editor: UnderstandingEditorState) {
+pub(crate) fn submit_understanding_revoke(store: AppStore, editor: UnderstandingEditorState) {
     if editor.submitting.get_untracked() {
         return;
     }

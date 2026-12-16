@@ -18,30 +18,28 @@
 
 use crate::stores::backup_store::RestoreCheckStatus;
 use crate::stores::monitor_store::{MonitorStore, Trigger};
+use crate::stores::sync_review_bridge;
 use crate::stores::{AppStore, BackupStore, DiscoveryStore, M2Store};
+use crate::views::understanding_panel::{
+    UnderstandingEditorState, submit_understanding_confirm, submit_understanding_revoke,
+};
+use crate::views::valuation_diff_view;
+use crate::views::valuation_panel::{ValuationEditorState, submit_valuation_plan};
 use m3_core::discovery::{self, DiscoveryOptions, DiscoveryScanState};
-use m3_core::discovery_excerpts::{self, DiscoveryMode, ExcerptLookup};
+use m3_core::discovery_excerpts::{self, DiscoveryMode, ExcerptLookup, PrimarySourceExcerpt};
 use m3_core::evidence_snapshot;
 use m3_core::model::{
     AnnualMetricRow, Bucket, CompanyEntry, DataSource, MungerReport, PriceSnapshot,
-    StrikeZoneStatus, ValuationAssumptions, WatchlistFile,
+    StrikeZoneStatus, SyncStatusFile, SyncTickerStatus, ValuationAssumptions, WatchlistFile,
 };
-use m3_core::operating_monitor::{
-    self, ConditionCheckMode, OperatingConditionVerdict, OperatingMetricKind,
-};
-use m3_core::operating_monitor_auto;
+use m3_core::operating_monitor::{self, ConditionCheckMode, OperatingMetricKind};
 use m3_core::storage::StorageCategory;
 use m3_core::store::{self, WorkspacePaths};
+use m3_core::sync_review_hook;
 use m3_core::today_review::{self, ReviewCategory, ReviewResolution, WaitTriggerCondition};
-use m3_core::understanding::{
-    self, ConfirmUnderstandingRequest, JudgmentOrigin, OwnershipWillingness, SixQuestionNotes,
-    UnderstandingLevel,
-};
-use m3_core::understanding_evidence::BoundPrimaryExcerpt;
-use m3_core::valuation_plan::{
-    self, OwnerWaitingPlan, PlanQuote, SaveValuationPlanRequest, ScenarioCalculation,
-    ValuationScenarioInput, WaitingTrigger,
-};
+use m3_core::understanding::{self, OwnershipWillingness, UnderstandingLevel};
+use m3_core::understanding_evidence::ExcerptVerificationStatus;
+use m3_core::valuation_plan::{self, PlanQuote, ScenarioCalculation, WaitingTrigger};
 use nsh_core::element::{RustCall, RustOp, ToJs, create_root};
 use nsh_core::prelude::{px, signal, size};
 use nsh_core::{ApproxTextEngine, Core, Op};
@@ -253,16 +251,20 @@ fn b6_native_cross_period_e2e_discovery_to_signoff_challenge_restart_and_backup_
     )
     .unwrap();
 
-    // Period 1 report & verified EvidenceSnapshot: OwnerEarningsPerShare = 340 / 100 = 3.40.
+    // Period 1 raw SEC issuer JSON (for H2 preserved provenance) + report: OE/share = 340 / 100 = 3.40.
+    let raw_sec_p1 = br#"{"cik":909832,"entityName":"Qinghe Membership Stores","facts":{}}"#;
+    let raw_sec_p1_sha = "6c842dc3d7889be0218f08532639af7347ac045a446973e25f99c2f048035b98";
+    let sec_cache_path = paths.sec_raw_path(cik);
+    fs::create_dir_all(sec_cache_path.parent().unwrap()).unwrap();
+    fs::write(&sec_cache_path, raw_sec_p1).unwrap();
     let report_p1 = build_report(
         "QHMS",
         cik,
-        &"11".repeat(32),
+        raw_sec_p1_sha,
         vec![sample_annual_row("FY2024", "2024-12-31", 500, 340, 100)],
         Decimal::from(48),
     );
     store::write_json_atomic(&paths.computed_report_path("QHMS"), &report_p1).unwrap();
-    let snap_p1 = evidence_snapshot::capture_evidence_snapshot(&paths, &report_p1).unwrap();
 
     // 3. Open primary-source excerpt & save a research doubt through headless DiscoveryStore (B1).
     let mut core = Core::new(ApproxTextEngine, size(px(1280.0), px(800.0)));
@@ -296,10 +298,11 @@ fn b6_native_cross_period_e2e_discovery_to_signoff_challenge_restart_and_backup_
         });
     }
 
-    let bound_excerpt_slot: Rc<RefCell<Option<BoundPrimaryExcerpt>>> = Rc::new(RefCell::new(None));
+    let viewed_excerpt_slot: Rc<RefCell<Option<PrimarySourceExcerpt>>> =
+        Rc::new(RefCell::new(None));
     {
         let ds_act = ds_slot.clone();
-        let be_slot = bound_excerpt_slot.clone();
+        let ve_slot = viewed_excerpt_slot.clone();
         let p = paths.clone();
         run_in_core(&mut core, 3, move || {
             let ds = ds_act.borrow().unwrap();
@@ -309,9 +312,7 @@ fn b6_native_cross_period_e2e_discovery_to_signoff_challenge_restart_and_backup_
                     assert_eq!(ex.ticker, "QHMS");
                     assert!(!ex.is_demo);
                     assert!(ex.excerpt_text.contains("Membership fees"));
-                    let bound =
-                        BoundPrimaryExcerpt::from_primary_excerpt(&ex, store::now_ms()).unwrap();
-                    *be_slot.borrow_mut() = Some(bound);
+                    *ve_slot.borrow_mut() = Some(ex.clone());
                     ds.save_open_question(
                         p,
                         "QHMS".to_owned(),
@@ -338,7 +339,7 @@ fn b6_native_cross_period_e2e_discovery_to_signoff_challenge_restart_and_backup_
             *done.borrow()
         });
     }
-    let bound_excerpt_p1 = bound_excerpt_slot.borrow().clone().unwrap();
+    let viewed_excerpt_p1 = viewed_excerpt_slot.borrow().clone().unwrap();
     let saved_notes =
         discovery_excerpts::load_discovery_notes(&paths, DiscoveryMode::Workspace).unwrap();
     assert!(
@@ -349,73 +350,243 @@ fn b6_native_cross_period_e2e_discovery_to_signoff_challenge_restart_and_backup_
         "open research doubt persisted"
     );
 
-    // 4. Confirm HumanDirect understanding v1 binding Period 1 excerpt + EvidenceSnapshot (B2).
+    // 4. Confirm HumanDirect understanding v1 through real desktop AppStore + UnderstandingEditorState
+    //    (binding viewed Period 1 excerpt + auto-captured H2 preserved EvidenceSnapshot), and prove
+    //    2-company switching (`QHMS` <-> `COST`), stale-window guard, and revoke + re-confirm.
     let v1_wording = "会员费持续增长且老会员续费率稳定在 92% 以上";
-    let confirmed = understanding::confirm_understanding_with_excerpts(
-        &paths,
-        &ConfirmUnderstandingRequest {
-            ticker: "QHMS".to_owned(),
-            expected_version: 0,
-            origin: JudgmentOrigin::HumanDirect,
-            understanding: UnderstandingLevel::Understood,
-            willing_to_own: OwnershipWillingness::Yes,
-            notes: SixQuestionNotes {
-                how_it_makes_money: v1_wording.to_owned(),
-                why_customers_stay: "低价精选与稳定会员复购".to_owned(),
-                why_competitors_cant_replace: "会员规模与供应链效率".to_owned(),
-                where_cash_goes: "低维护资本开支与稳健开店".to_owned(),
-                management_trust: "公开披露关键经营指标".to_owned(),
-                falsification_facts: vec![
-                    "每股股东盈余跌破 3 元".to_owned(),
-                    "同口径老会员续费率连续两期下降".to_owned(),
-                ],
-                ..Default::default()
-            },
-            change_summary: "Period 1 human sign-off with bound primary excerpt & snapshot"
-                .to_owned(),
-            evidence_snapshot_id: Some(snap_p1.snapshot_id.clone()),
-        },
-        std::slice::from_ref(&bound_excerpt_p1),
-    )
-    .unwrap();
-    assert_eq!(confirmed.current_version, 1);
-    assert_eq!(confirmed.history[0].bound_excerpts.len(), 1);
-    assert_eq!(
-        confirmed.history[0].evidence_snapshot_id.as_deref(),
-        Some(snap_p1.snapshot_id.as_str())
-    );
-
-    // 5. Create AutoCheckable OwnerEarningsPerShare (< 3) + ManualFilingRead renewal condition
-    //    via headless MonitorStore on AppStore (B3).
+    let owners_slot: Rc<RefCell<Vec<nsh_core::element::Owner>>> = Rc::new(RefCell::new(Vec::new()));
     let app_slot: Rc<RefCell<Option<AppStore>>> = Rc::new(RefCell::new(None));
     let mon_slot: Rc<RefCell<Option<MonitorStore>>> = Rc::new(RefCell::new(None));
+    let u_ed_slot: Rc<RefCell<Option<UnderstandingEditorState>>> = Rc::new(RefCell::new(None));
     {
+        let o_init = owners_slot.clone();
         let a_init = app_slot.clone();
         let m_init = mon_slot.clone();
+        let u_init = u_ed_slot.clone();
         let p = paths.clone();
-        let rec = confirmed.clone();
+        let ex_p1 = viewed_excerpt_p1.clone();
         run_in_core(&mut core, 10, move || {
-            let (_owner, (app, mon)) = create_root(|| {
+            let (owner, (app, mon, u_ed)) = create_root(|| {
                 let app = AppStore::new(p);
                 app.selected_ticker.set("QHMS".to_owned());
                 app.company_open.set(true);
-                app.m2.understanding_record.set(Some(rec));
+                app.discovery.selected_demo_mode.set(false);
+                app.discovery
+                    .excerpt_result
+                    .set(Some(ExcerptLookup::Available(ex_p1)));
                 let mon = MonitorStore::new(app);
-                (app, mon)
+                let u_ed = UnderstandingEditorState::new("QHMS");
+                u_ed.understanding.set(UnderstandingLevel::Understood);
+                u_ed.willing_to_own.set(OwnershipWillingness::Yes);
+                u_ed.how_it_makes_money.set(v1_wording.to_owned());
+                u_ed.why_customers_stay
+                    .set("低价精选与稳定会员复购".to_owned());
+                u_ed.why_competitors_cant_replace
+                    .set("会员规模与供应链效率".to_owned());
+                u_ed.where_cash_goes
+                    .set("低维护资本开支与稳健开店".to_owned());
+                u_ed.management_trust.set("公开披露关键经营指标".to_owned());
+                u_ed.falsification_facts
+                    .set("每股股东盈余跌破 3 元\n同口径老会员续费率连续两期下降".to_owned());
+                // Two-step sign-off guard: submitting without confirm_armed must refuse.
+                submit_understanding_confirm(app, u_ed);
+                assert!(
+                    u_ed.form_error.get_untracked().is_some(),
+                    "unarmed confirmation must be blocked by two-step sign-off guard"
+                );
+                // Stale-window guard: switching to COST while editor is bound to QHMS must refuse.
+                u_ed.confirm_armed.set(true);
+                u_ed.form_error.set(None);
+                app.selected_ticker.set("COST".to_owned());
+                submit_understanding_confirm(app, u_ed);
+                assert!(
+                    u_ed.form_error.get_untracked().is_some(),
+                    "stale-window ticker mismatch must block confirmation"
+                );
+                // Switch back to QHMS and submit cleanly.
+                app.selected_ticker.set("QHMS".to_owned());
+                u_ed.form_error.set(None);
+                submit_understanding_confirm(app, u_ed);
+                (app, mon, u_ed)
             });
+            o_init.borrow_mut().push(owner);
             *a_init.borrow_mut() = Some(app);
             *m_init.borrow_mut() = Some(mon);
+            *u_init.borrow_mut() = Some(u_ed);
         });
     }
-    // Wait for initial MonitorStore load to complete.
+    {
+        let u_poll = u_ed_slot.clone();
+        let a_poll = app_slot.clone();
+        pump_until(&mut core, move |c| {
+            let done = Rc::new(RefCell::new(false));
+            let d = done.clone();
+            let u_ed = u_poll.borrow().unwrap();
+            let app = a_poll.borrow().unwrap();
+            run_in_core(c, 11, move || {
+                *d.borrow_mut() = !u_ed.submitting.get_untracked()
+                    && app
+                        .m2
+                        .understanding_record
+                        .with_untracked(|r| r.as_ref().is_some_and(|u| u.current_version == 1));
+            });
+            *done.borrow()
+        });
+    }
+    let confirmed = understanding::load_understanding(&paths, "QHMS")
+        .unwrap()
+        .expect("QHMS understanding v1 persisted via desktop editor");
+    assert_eq!(confirmed.current_version, 1);
+    assert_eq!(confirmed.history[0].bound_excerpts.len(), 1);
+    assert_eq!(
+        confirmed.history[0].bound_excerpts[0].verification_status,
+        ExcerptVerificationStatus::VerifiedPrimarySource,
+        "local SEC filing excerpt must be cryptographically VerifiedPrimarySource"
+    );
+    let snap_p1_id = confirmed.history[0]
+        .evidence_snapshot_id
+        .clone()
+        .expect("Period 1 snapshot auto-captured on desktop sign-off");
+    assert!(
+        evidence_snapshot::verify_evidence_snapshot(&paths, &snap_p1_id)
+            .unwrap()
+            .preserved_sec_verified,
+        "H2 preserved SEC original must be verified for Period 1 snapshot"
+    );
+
+    // 4b. 2-company switch (`COST`): confirm v1 -> revoke v2 -> re-confirm v3 via desktop editor.
+    let cost_u_slot: Rc<RefCell<Option<UnderstandingEditorState>>> = Rc::new(RefCell::new(None));
+    {
+        let o_init = owners_slot.clone();
+        let a_act = app_slot.clone();
+        let c_init = cost_u_slot.clone();
+        run_in_core(&mut core, 101, move || {
+            let app = a_act.borrow().unwrap();
+            let (owner, c_ed) = create_root(|| {
+                app.selected_ticker.set("COST".to_owned());
+                let ed = UnderstandingEditorState::new("COST");
+                ed.understanding.set(UnderstandingLevel::Understood);
+                ed.willing_to_own.set(OwnershipWillingness::Yes);
+                ed.how_it_makes_money
+                    .set("Warehouse membership fees".to_owned());
+                ed.confirm_armed.set(true);
+                submit_understanding_confirm(app, ed);
+                ed
+            });
+            o_init.borrow_mut().push(owner);
+            *c_init.borrow_mut() = Some(c_ed);
+        });
+    }
+    {
+        let c_poll = cost_u_slot.clone();
+        let p_poll = paths.clone();
+        pump_until(&mut core, move |c| {
+            let done = Rc::new(RefCell::new(false));
+            let d = done.clone();
+            let ed = c_poll.borrow().unwrap();
+            let p = p_poll.clone();
+            run_in_core(c, 102, move || {
+                let v1 = understanding::load_understanding(&p, "COST")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|u| u.current_version == 1);
+                *d.borrow_mut() = !ed.submitting.get_untracked() && v1;
+            });
+            *done.borrow()
+        });
+    }
+    {
+        let a_act = app_slot.clone();
+        let c_act = cost_u_slot.clone();
+        run_in_core(&mut core, 103, move || {
+            let app = a_act.borrow().unwrap();
+            let ed = c_act.borrow().unwrap();
+            ed.expected_version.set(1);
+            ed.revoke_reason
+                .set("Re-checking renewal cohort data".to_owned());
+            submit_understanding_revoke(app, ed);
+        });
+    }
+    {
+        let c_poll = cost_u_slot.clone();
+        let p_poll = paths.clone();
+        pump_until(&mut core, move |c| {
+            let done = Rc::new(RefCell::new(false));
+            let d = done.clone();
+            let ed = c_poll.borrow().unwrap();
+            let p = p_poll.clone();
+            run_in_core(c, 104, move || {
+                let v2 = understanding::load_understanding(&p, "COST")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|u| {
+                        u.current_version == 2 && !understanding::is_owner_eligible(&u)
+                    });
+                *d.borrow_mut() = !ed.submitting.get_untracked() && v2;
+            });
+            *done.borrow()
+        });
+    }
+    {
+        let a_act = app_slot.clone();
+        let c_act = cost_u_slot.clone();
+        run_in_core(&mut core, 105, move || {
+            let app = a_act.borrow().unwrap();
+            let ed = c_act.borrow().unwrap();
+            ed.expected_version.set(2);
+            ed.understanding.set(UnderstandingLevel::Understood);
+            ed.willing_to_own.set(OwnershipWillingness::Yes);
+            ed.how_it_makes_money
+                .set("Warehouse membership fees re-verified".to_owned());
+            ed.confirm_armed.set(true);
+            submit_understanding_confirm(app, ed);
+        });
+    }
+    {
+        let c_poll = cost_u_slot.clone();
+        let p_poll = paths.clone();
+        pump_until(&mut core, move |c| {
+            let done = Rc::new(RefCell::new(false));
+            let d = done.clone();
+            let ed = c_poll.borrow().unwrap();
+            let p = p_poll.clone();
+            run_in_core(c, 106, move || {
+                let v3 = understanding::load_understanding(&p, "COST")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|u| {
+                        u.current_version == 3 && understanding::is_owner_eligible(&u)
+                    });
+                *d.borrow_mut() = !ed.submitting.get_untracked() && v3;
+            });
+            *done.borrow()
+        });
+    }
+    // Switch back to QHMS and reload M2 state before creating operating conditions.
+    {
+        let a_act = app_slot.clone();
+        let p = paths.clone();
+        run_in_core(&mut core, 107, move || {
+            let app = a_act.borrow().unwrap();
+            app.selected_ticker.set("QHMS".to_owned());
+            app.m2.load_company_m2_state(p, "QHMS");
+        });
+    }
     {
         let m_poll = mon_slot.clone();
+        let a_poll = app_slot.clone();
         pump_until(&mut core, move |c| {
             let done = Rc::new(RefCell::new(false));
             let d = done.clone();
             let mon = m_poll.borrow().unwrap();
-            run_in_core(c, 11, move || {
-                *d.borrow_mut() = !mon.busy.get_untracked();
+            let app = a_poll.borrow().unwrap();
+            run_in_core(c, 108, move || {
+                *d.borrow_mut() = !mon.busy.get_untracked()
+                    && app.m2.understanding_ticker.get_untracked().as_deref() == Some("QHMS")
+                    && app
+                        .m2
+                        .understanding_record
+                        .with_untracked(|r| r.as_ref().is_some_and(|u| u.current_version == 1));
             });
             *done.borrow()
         });
@@ -494,40 +665,57 @@ fn b6_native_cross_period_e2e_discovery_to_signoff_challenge_restart_and_backup_
             .any(|c| c.check_mode == ConditionCheckMode::ManualFilingRead)
     );
 
-    // 6. Save valuation plan (A7): conservative 3×15=45, base 4×18=72, alert_price=42, willing_price=40.
-    let plan_v1 = valuation_plan::save_valuation_plan(
-        &paths,
-        &SaveValuationPlanRequest {
-            ticker: "QHMS".to_owned(),
-            expected_version: 0,
-            scenarios: vec![
-                ValuationScenarioInput {
-                    label: "conservative".to_owned(),
-                    per_share_owner_earnings: Some(Decimal::from(3)),
-                    multiple: Some(Decimal::from(15)),
-                    assumptions_source: "3 x 15 = 45".to_owned(),
-                    maintenance_capex_note: None,
-                },
-                ValuationScenarioInput {
-                    label: "base".to_owned(),
-                    per_share_owner_earnings: Some(Decimal::from(4)),
-                    multiple: Some(Decimal::from(18)),
-                    assumptions_source: "4 x 18 = 72".to_owned(),
-                    maintenance_capex_note: None,
-                },
-            ],
-            waiting_plan: OwnerWaitingPlan {
-                willing_price: Some(Decimal::from(40)),
-                alert_price: Some(Decimal::from(42)),
-                linked_judgment_version: Some(1),
-                ..Default::default()
-            },
-            formula_description: Some(
-                "Owner Earnings per Share * Conservative Multiple".to_owned(),
-            ),
-        },
-    )
-    .unwrap();
+    // 6. Save valuation plan (A7) via desktop ValuationEditorState + submit_valuation_plan:
+    //    conservative 3×15=45, base 4×18=72, alert_price=42, willing_price=40.
+    let v_ed_slot: Rc<RefCell<Option<ValuationEditorState>>> = Rc::new(RefCell::new(None));
+    {
+        let o_init = owners_slot.clone();
+        let a_act = app_slot.clone();
+        let v_init = v_ed_slot.clone();
+        run_in_core(&mut core, 16, move || {
+            let app = a_act.borrow().unwrap();
+            let (owner, v_ed) = create_root(|| {
+                let v_ed = ValuationEditorState::new("QHMS");
+                v_ed.cons_oe.set("3".to_owned());
+                v_ed.cons_mult.set("15".to_owned());
+                v_ed.cons_source.set("3 x 15 = 45".to_owned());
+                v_ed.base_oe.set("4".to_owned());
+                v_ed.base_mult.set("18".to_owned());
+                v_ed.base_source.set("4 x 18 = 72".to_owned());
+                v_ed.willing_price.set("40".to_owned());
+                v_ed.alert_price.set("42".to_owned());
+                submit_valuation_plan(app, v_ed);
+                v_ed
+            });
+            o_init.borrow_mut().push(owner);
+            *v_init.borrow_mut() = Some(v_ed);
+        });
+    }
+    {
+        let v_poll = v_ed_slot.clone();
+        let p_poll = paths.clone();
+        pump_until(&mut core, move |c| {
+            let done = Rc::new(RefCell::new(false));
+            let d = done.clone();
+            let v_ed = v_poll.borrow().unwrap();
+            let p = p_poll.clone();
+            run_in_core(c, 17, move || {
+                let saved = valuation_plan::load_valuation_history(&p, "QHMS")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|h| h.current_version == 1);
+                *d.borrow_mut() = !v_ed.submitting.get_untracked() && saved;
+            });
+            *done.borrow()
+        });
+    }
+    let plan_v1 = valuation_plan::load_valuation_history(&paths, "QHMS")
+        .unwrap()
+        .expect("QHMS valuation plan v1 persisted via desktop editor")
+        .versions
+        .into_iter()
+        .last()
+        .unwrap();
     assert_eq!(
         plan_v1.scenarios[0].calculation,
         ScenarioCalculation::Computed {
@@ -540,6 +728,119 @@ fn b6_native_cross_period_e2e_discovery_to_signoff_challenge_restart_and_backup_
             reference_price: Decimal::from(72),
         }
     );
+
+    // 6b. P3 Valuation Revision Diff (`45 -> 30` with `willing_price=40 > 30` warning) via
+    //     desktop ValuationEditorState on COST so QHMS stays at v1 for Period 2 auto-pause.
+    let cost_v_slot: Rc<RefCell<Option<ValuationEditorState>>> = Rc::new(RefCell::new(None));
+    {
+        let o_init = owners_slot.clone();
+        let a_act = app_slot.clone();
+        let cv_init = cost_v_slot.clone();
+        run_in_core(&mut core, 18, move || {
+            let app = a_act.borrow().unwrap();
+            let (owner, cv_ed) = create_root(|| {
+                app.selected_ticker.set("COST".to_owned());
+                let cv_ed = ValuationEditorState::new("COST");
+                cv_ed.cons_oe.set("3".to_owned());
+                cv_ed.cons_mult.set("15".to_owned());
+                cv_ed.cons_source.set("FY2024 baseline".to_owned());
+                cv_ed.willing_price.set("40".to_owned());
+                cv_ed.waiting_reason.set("Wait for $40".to_owned());
+                submit_valuation_plan(app, cv_ed);
+                cv_ed
+            });
+            o_init.borrow_mut().push(owner);
+            *cv_init.borrow_mut() = Some(cv_ed);
+        });
+    }
+    {
+        let cv_poll = cost_v_slot.clone();
+        let p_poll = paths.clone();
+        pump_until(&mut core, move |c| {
+            let done = Rc::new(RefCell::new(false));
+            let d = done.clone();
+            let cv_ed = cv_poll.borrow().unwrap();
+            let p = p_poll.clone();
+            run_in_core(c, 19, move || {
+                let saved = valuation_plan::load_valuation_history(&p, "COST")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|h| h.current_version == 1);
+                *d.borrow_mut() = !cv_ed.submitting.get_untracked() && saved;
+            });
+            *done.borrow()
+        });
+    }
+    {
+        let a_act = app_slot.clone();
+        let cv_act = cost_v_slot.clone();
+        let hist_v1 = valuation_plan::load_valuation_history(&paths, "COST")
+            .unwrap()
+            .unwrap();
+        run_in_core(&mut core, 110, move || {
+            let app = a_act.borrow().unwrap();
+            let cv_ed = cv_act.borrow().unwrap();
+            cv_ed.seed_from_history("COST", Some(&hist_v1));
+            cv_ed.cons_oe.set("2".to_owned());
+            cv_ed
+                .cons_source
+                .set("FY2025 margin compression".to_owned());
+            cv_ed
+                .waiting_reason
+                .set("OE/sh dropped 3 -> 2; re-checking $40 willing price".to_owned());
+            submit_valuation_plan(app, cv_ed);
+        });
+    }
+    {
+        let cv_poll = cost_v_slot.clone();
+        let p_poll = paths.clone();
+        pump_until(&mut core, move |c| {
+            let done = Rc::new(RefCell::new(false));
+            let d = done.clone();
+            let cv_ed = cv_poll.borrow().unwrap();
+            let p = p_poll.clone();
+            run_in_core(c, 111, move || {
+                let saved = valuation_plan::load_valuation_history(&p, "COST")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|h| h.current_version == 2);
+                *d.borrow_mut() = !cv_ed.submitting.get_untracked() && saved;
+            });
+            *done.borrow()
+        });
+    }
+    let cost_hist = valuation_plan::load_valuation_history(&paths, "COST")
+        .unwrap()
+        .expect("COST v2 saved");
+    let rev_diff = valuation_diff_view::build_valuation_revision_diff(&cost_hist)
+        .expect("v1->v2 revision diff built");
+    assert_eq!(
+        rev_diff.scenarios[0].prior_ref_price,
+        Some(Decimal::from(45))
+    );
+    assert_eq!(
+        rev_diff.scenarios[0].revised_ref_price,
+        Some(Decimal::from(30))
+    );
+    assert_eq!(
+        rev_diff.scenarios[0].delta_ref_price,
+        Some(Decimal::from(-15))
+    );
+    assert_eq!(
+        rev_diff.willing_exceeds_conservative_warning,
+        Some((Decimal::from(40), Decimal::from(30))),
+        "willing_price 40 > revised conservative 30 must surface explicit warning"
+    );
+    {
+        let a_act = app_slot.clone();
+        run_in_core(&mut core, 112, move || {
+            a_act
+                .borrow()
+                .unwrap()
+                .selected_ticker
+                .set("QHMS".to_owned());
+        });
+    }
 
     let now = store::now_ms();
     let at_41 = valuation_plan::evaluate_plan_status(
@@ -584,45 +885,78 @@ fn b6_native_cross_period_e2e_discovery_to_signoff_challenge_restart_and_backup_
         Decimal::from(39),
     );
     store::write_json_atomic(&paths.computed_report_path("QHMS"), &report_p2).unwrap();
-    let snap_p2 = evidence_snapshot::capture_evidence_snapshot(&paths, &report_p2).unwrap();
 
-    // 7. Run B4 auto-check against Period 2 verified snapshot: challenges OE/share (2.50 < 3),
-    //    keeps ManualFilingRead as NeedsManualVerification, pauses plan v1 -> v2, and is idempotent.
-    let auto1 = operating_monitor_auto::auto_check_operating_conditions(
-        &paths,
-        "QHMS",
-        snap_p2.captured_at_ms,
-    )
-    .unwrap();
-    assert!(!auto1.idempotent_noop);
-    assert_eq!(auto1.monitor_report.paused_plan_version, Some(2));
-    assert!(auto1.monitor_report.results.iter().any(|r| matches!(
-        r.verdict,
-        OperatingConditionVerdict::PremiseChallenged { observed_value, .. }
-            if observed_value == Decimal::new(25, 1)
-    )));
-    assert!(auto1.monitor_report.results.iter().any(|r| matches!(
-        r.verdict,
-        OperatingConditionVerdict::NeedsManualVerification { .. }
-    )));
-    let auto2 = operating_monitor_auto::auto_check_operating_conditions(
-        &paths,
-        "QHMS",
-        snap_p2.captured_at_ms + 1_000,
-    )
-    .unwrap();
-    assert!(auto2.idempotent_noop);
-    assert_eq!(auto2.monitor_report.paused_plan_version, Some(2));
+    // 7. Run H3 post-sync review hook + desktop sync_review_bridge::apply_sync_completion:
+    //    captures verified Period 2 snapshot, challenges OE/share (2.50 < 3), keeps
+    //    ManualFilingRead as NeedsManualVerification, pauses plan v1 -> v2, and is idempotent.
+    let sync_status_1 = SyncStatusFile {
+        schema_version: 1,
+        synced_at_ms: store::now_ms(),
+        benchmark_ok: true,
+        benchmark_error: None,
+        tickers: vec![SyncTickerStatus {
+            ticker: "QHMS".to_owned(),
+            financials_ok: true,
+            price_ok: true,
+            error: None,
+        }],
+    };
+    let hook1 = sync_review_hook::run_post_sync_review_hook(&paths, &sync_status_1).unwrap();
+    assert!(!hook1.snapshots_captured.is_empty());
+    assert_eq!(hook1.newly_challenged_tickers, vec!["QHMS".to_owned()]);
+    let paused_plan = valuation_plan::load_valuation_history(&paths, "QHMS")
+        .unwrap()
+        .expect("QHMS plan exists");
+    assert_eq!(paused_plan.current_version, 2);
+    assert!(
+        paused_plan
+            .versions
+            .last()
+            .unwrap()
+            .waiting_plan
+            .needs_review
+    );
 
-    // 8. Refresh Today queue via headless M2Store and verify OperatingChange appears ABOVE PriceTrigger.
+    let mut sync_status_2 = sync_status_1.clone();
+    sync_status_2.synced_at_ms += 1_000;
+    let hook2 = sync_review_hook::run_post_sync_review_hook(&paths, &sync_status_2).unwrap();
+    assert!(
+        hook2.newly_challenged_tickers.is_empty(),
+        "second post-sync hook on unchanged Period 2 snapshot must be idempotent"
+    );
+    assert_eq!(
+        valuation_plan::load_valuation_history(&paths, "QHMS")
+            .unwrap()
+            .unwrap()
+            .current_version,
+        2
+    );
+
+    let snap_p2_id = evidence_snapshot::list_evidence_snapshots(&paths, Some("QHMS"))
+        .unwrap()
+        .into_iter()
+        .find(|s| s.snapshot_id != snap_p1_id)
+        .expect("Period 2 snapshot captured by post-sync review hook")
+        .snapshot_id;
+
+    // 8. Apply sync completion on the UI thread via sync_review_bridge::apply_sync_completion
+    //    and verify OperatingChange appears ABOVE PriceTrigger in AppStore::m2.today_review.
     let m2_slot: Rc<RefCell<Option<M2Store>>> = Rc::new(RefCell::new(None));
     {
+        let a_act = app_slot.clone();
         let m2_init = m2_slot.clone();
-        let p = paths.clone();
+        let started_root = paths.repo_root.clone();
+        let sync_res = Ok((sync_status_1, hook1));
         run_in_core(&mut core, 20, move || {
-            let (_owner, m2) = create_root(M2Store::new);
-            m2.refresh_today_review_guarded(p, false, false);
-            *m2_init.borrow_mut() = Some(m2);
+            let app = a_act.borrow().unwrap();
+            sync_review_bridge::apply_sync_completion(app, &started_root, sync_res);
+            assert!(
+                app.notice
+                    .get_untracked()
+                    .is_some_and(|(n, is_err)| !is_err && n.contains("QHMS")),
+                "desktop sync notice must announce QHMS operating review trigger"
+            );
+            *m2_init.borrow_mut() = Some(app.m2);
         });
     }
     {
@@ -697,7 +1031,7 @@ fn b6_native_cross_period_e2e_discovery_to_signoff_challenge_restart_and_backup_
     {
         let m2_act = m2_slot.clone();
         let expected_key = op_item.item_key.clone();
-        let expected_snap = snap_p1.snapshot_id.clone();
+        let expected_snap = snap_p1_id.clone();
         run_in_core(&mut core, 25, move || {
             let m2 = m2_act.borrow().unwrap();
             let cmp = m2
@@ -995,16 +1329,22 @@ fn b6_native_cross_period_e2e_discovery_to_signoff_challenge_restart_and_backup_
     assert_eq!(restored_u.history[0].bound_excerpts.len(), 1);
     assert_eq!(
         restored_u.history[0].evidence_snapshot_id.as_deref(),
-        Some(snap_p1.snapshot_id.as_str())
+        Some(snap_p1_id.as_str())
+    );
+    assert_eq!(
+        restored_u.history[0].bound_excerpts[0].verification_status,
+        ExcerptVerificationStatus::VerifiedPrimarySource
     );
 
+    let restored_snap_p1 =
+        evidence_snapshot::verify_evidence_snapshot(&restored_paths, &snap_p1_id).unwrap();
+    assert!(restored_snap_p1.valid);
     assert!(
-        evidence_snapshot::verify_evidence_snapshot(&restored_paths, &snap_p1.snapshot_id)
-            .unwrap()
-            .valid
+        restored_snap_p1.preserved_sec_verified,
+        "H2 preserved SEC original must survive cache cleanup + backup + restore"
     );
     assert!(
-        evidence_snapshot::verify_evidence_snapshot(&restored_paths, &snap_p2.snapshot_id)
+        evidence_snapshot::verify_evidence_snapshot(&restored_paths, &snap_p2_id)
             .unwrap()
             .valid
     );

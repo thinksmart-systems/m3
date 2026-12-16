@@ -475,6 +475,8 @@ mod tests {
             source_url: Some("https://example.invalid/filing".into()),
             source_sha256: None,
             captured_at_ms: store::now_ms(),
+            verification_status:
+                crate::understanding_evidence::ExcerptVerificationStatus::HumanEnteredExcerpt,
         };
         confirm(&paths, 1, &[excerpt])?;
         let id = available_comparisons(&paths, "QHMS")?[0].id()?;
