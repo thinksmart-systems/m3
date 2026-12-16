@@ -199,11 +199,18 @@ m3 ledger reconcile
 
 ```bash
 m3 compare capital --amount 10000 --start 2025-01-01 --end 2026-01-01 \
-  --plan-a COST --alt-b BRK.B --benchmark SPY --inputs compare_inputs.json
+  --plan-a COST --plan-a-version 1 --alt-b BRK.B --benchmark SPY --inputs compare_inputs.json
 ```
 
-- 以同一笔资金、同一起止日期与同一现金流计划，纯 `Decimal` 确定性对照四个互斥选项：`hold_cash`（持有现金）、`original_plan_a`（需本人有效确认理解且绑定估值等待计划）、`alternative_company_b`（需本人有效确认理解，未确认或已撤销公司直接拒绝）、`broad_index_benchmark`（固定宽基 ETF 参照，始终标记 `allocation_eligible: false`，不授予配置资格）。
-- 费用（`fees_paid_usd`）、分红（`dividends_received_usd`）、现金收益（`cash_yield_earned_usd`）与数据缺口分项列示；任一选项缺起止价、缺分红或报价过期时返回 `status: "incomplete"` 与 `data_gaps`，绝不用成本价冒充市值。
+四项使用相同本金、窗口和现金流，按 `Decimal` 分别计算。现金 `hold_cash` 按指定年利率计单利。备选企业 `alternative_company_b` 必须在期初有本人有效确认。宽基 `broad_index_benchmark` 仅供参照，始终为 `allocation_eligible: false`。
+
+`original_plan_a` 默认选 `--start` 当日 UTC 日末已保存的最后一版计划，`--plan-a-version` 可指定当时已有的版本。找不到版本会报错。报告 `data.schema_version` 为 2，保留计划版本、绑定判断版本、快照和 `plan_execution` 中的愿付价、观测价格与触发依据。
+
+- 窗口内有暂停、到期、撤销、绑定判断失效或无愿付价时，`paused_no_purchase` 持有现金，零股、零交易费。指定旧版也不能绕过暂停。期末后的记录不参与。
+- 在 `--inputs` 的 `assets.COST` 下提供例如 `"price_path": {"2025-03-03": "45", "2025-04-01": "39"}`。请提供经核实的完整中间价格序列，日期须严格位于起止日之间，价格须为正，用 `source_note` 记录来源。程序只核对输入，不联网补价或推测盘中走势。
+- 期初价高于愿付价且只有起止价时，`outcome.status` 为 `incomplete`，`data_gaps` 说明缺少中间路径，相关机会成本差额留空。提供路径且全程未到价时，`never_reached_willing_price` 按现金计。现金流日的已知价格也参与核对。
+- 有效计划首次在期初、路径中或期末达到愿付价（含相等）时，`triggered` 记录 `trigger_date`、`trigger_price`。只按观测价模拟，等待资金计息，后续入金也须等到符合价格才投入。延后买入或有现金流时，非零分红须提供 `dividend_events`，仅计买入日之后的权益。
+- 费用、分红、现金收益分列。持仓缺价、期末报价过期或缺分红资料时给出 `incomplete` 与缺口，不用成本价替代市值。
 - 全程只读（`read_only_verified: true`、`mutually_exclusive: true`、`combined_return_prohibited: true`），不修改现金、持仓、决策账本或观察清单，也绝不叠加合并两个选项的收益。
 
 #### `m3 companion eval --mock` 独立首读评测

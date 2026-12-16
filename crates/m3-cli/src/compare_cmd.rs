@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 pub(crate) fn cmd_compare(paths: &WorkspacePaths, args: &[String]) -> Result<Value> {
     let Some((action, rest)) = args.split_first() else {
         bail!(
-            "usage: m3 compare capital --amount <USD> --start <YYYY-MM-DD> --end <YYYY-MM-DD> --plan-a <TICKER> --alt-b <TICKER> [--benchmark SPY] --inputs <PATH>"
+            "usage: m3 compare capital --amount <USD> --start <YYYY-MM-DD> --end <YYYY-MM-DD> --plan-a <TICKER> [--plan-a-version <N>] --alt-b <TICKER> [--benchmark SPY] --inputs <PATH>"
         );
     };
     match action.as_str() {
@@ -43,6 +43,14 @@ fn cmd_compare_capital(paths: &WorkspacePaths, args: &[String]) -> Result<Value>
     let plan_a_ticker = req("--plan-a")?.to_owned();
     let alt_b_ticker = req("--alt-b")?.to_owned();
     let inputs_path = req("--inputs")?;
+    let plan_a_version = opts
+        .remove("--plan-a-version")
+        .map(|v| {
+            v.parse::<std::num::NonZeroU64>()
+                .map(std::num::NonZeroU64::get)
+        })
+        .transpose()
+        .context("--plan-a-version must be a positive integer")?;
     let benchmark_ticker = opts.remove("--benchmark").unwrap_or("SPY").to_owned();
     ensure!(
         opts.is_empty(),
@@ -62,6 +70,7 @@ fn cmd_compare_capital(paths: &WorkspacePaths, args: &[String]) -> Result<Value>
             start_date,
             end_date,
             plan_a_ticker,
+            plan_a_version,
             alt_b_ticker,
             benchmark_ticker,
             inputs,
@@ -112,6 +121,7 @@ mod tests {
             "--start",
             "--end",
             "--plan-a",
+            "--plan-a-version",
             "--alt-b",
             "--benchmark",
             "--inputs",
@@ -163,7 +173,7 @@ mod tests {
                     maintenance_capex_note: None,
                 }],
                 waiting_plan: OwnerWaitingPlan {
-                    willing_price: Some(Decimal::from(150)),
+                    willing_price: Some(Decimal::from(40)),
                     alert_price: Some(Decimal::from(160)),
                     waiting_reason: "Margin of safety".to_owned(),
                     linked_judgment_version: Some(u_a.current_version),
@@ -192,37 +202,41 @@ mod tests {
             serde_json::to_string_pretty(&json!({
                 "cash": { "annual_yield_pct": "3.5" },
                 "assets": {
-                    "COST": { "start_price": "100", "end_price": "115", "dividends_per_share": "2", "entry_fee_bps": "5", "exit_fee_bps": "5" },
+                    "COST": { "start_price": "100", "end_price": "120", "price_path": {"2099-03-01": "39"}, "dividends_per_share": "0", "entry_fee_bps": "5", "exit_fee_bps": "5" },
                     "BRK.B": { "start_price": "200", "end_price": "230", "dividends_per_share": "0", "entry_fee_bps": "5", "exit_fee_bps": "5" },
                     "SPY": { "start_price": "500", "end_price": "540", "dividends_per_share": "6", "entry_fee_bps": "2", "exit_fee_bps": "2" }
                 }
             }))?,
         )?;
 
-        let out = cmd_compare(
-            &paths,
-            &[
-                "capital".to_owned(),
-                "--amount".to_owned(),
-                "10000".to_owned(),
-                "--start".to_owned(),
-                "2025-01-01".to_owned(),
-                "--end".to_owned(),
-                "2026-01-01".to_owned(),
-                "--plan-a".to_owned(),
-                "COST".to_owned(),
-                "--alt-b".to_owned(),
-                "BRK.B".to_owned(),
-                "--inputs".to_owned(),
+        let run = |version: &str| {
+            let mut args = "capital --amount 10000 --start 2099-01-01 --end 2100-01-01 --plan-a COST --alt-b BRK.B --inputs"
+                .split_whitespace().map(String::from).collect::<Vec<_>>();
+            args.extend([
                 input_path.to_string_lossy().into_owned(),
-            ],
-        )?;
+                "--plan-a-version".into(),
+                version.into(),
+            ]);
+            cmd_compare(&paths, &args)
+        };
+        let out = run("1")?;
         assert_eq!(out["ok"], true);
         assert_eq!(out["data"]["mutually_exclusive"], true);
         assert_eq!(out["data"]["read_only_verified"], true);
         assert_eq!(out["data"]["options"].as_array().map(Vec::len), Some(4));
         assert_eq!(out["data"]["options"][3]["allocation_eligible"], false);
 
+        let plan = &out["data"]["options"][1];
+        assert_eq!(plan["kind"], "original_plan_a");
+        assert_eq!(plan["plan_version"], 1);
+        assert_eq!(plan["judgment_version"], 1);
+        assert_eq!(plan["plan_execution"]["status"], "triggered");
+        assert_eq!(plan["plan_execution"]["trigger_price"], "39");
+        assert_eq!(plan["plan_execution"]["trigger_date"], "2099-03-01");
+        assert_eq!(plan["outcome"]["status"], "complete");
+        for invalid in ["0", "abc", "2"] {
+            assert!(run(invalid).is_err());
+        }
         let _ = fs::remove_dir_all(&paths.repo_root);
         Ok(())
     }
