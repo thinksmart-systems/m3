@@ -128,7 +128,7 @@ mod tests {
                 &s.split_whitespace().map(String::from).collect::<Vec<_>>(),
             )
         };
-        let register = r#"study register --id abc --question improve? --hypothesis fewer-errors
+        let register = r#"study register --id abc --question improve --hypothesis fewer-errors
             --baseline-rule {"min_avg_5y_roic":10} --variant-rule {"min_incremental_roic":10}
             --date-window 2024-01-01..2024-12-31 --holdout-window 2024-10-01..2024-12-31
             --failure-criteria no_fewer_errors --good-roic 10 --complete-universe --complete-delisted"#;
@@ -247,9 +247,27 @@ mod tests {
             study["data"]["runs"][2]["eligible_for_personal_portfolio"],
             false
         );
+        let opened_at = study["data"]["holdout_inspected_at_ms"].clone();
+        for (id, question) in [("punctuation", "improve?"), ("renamed", "different")] {
+            let registration = register.replace("abc", id).replace("improve", question);
+            let new = cli(&registration)?;
+            assert_eq!(new["data"]["holdout_inspected"], id == "punctuation");
+            let replay = cli(&format!(
+                "{} --open-holdout",
+                run.replace("run abc", &format!("run {id}"))
+            ))?;
+            assert_eq!(replay["data"]["discipline"], "exploratory");
+            let shown = cli(&format!("study show {id}"))?;
+            assert_eq!(shown["data"]["holdout_inspected"], true);
+            if id == "punctuation" {
+                assert_eq!(shown["data"]["holdout_inspected_at_ms"], opened_at);
+            }
+        }
+        std::fs::create_dir(p.repo_root.join("archive"))?;
+        std::fs::write(p.repo_root.join("archive/roster"), b"X\r\n")?;
         let evidence = format!(
             r#"{{"source_ref":"archive/roster","sha256":"{}"}}"#,
-            "a".repeat(64)
+            m3_core::latent::sha256_hex(b"X\r\n")
         );
         let other = cli(&format!(
             "{} --universe-evidence {evidence} --delisted-evidence {evidence}",
@@ -262,7 +280,7 @@ mod tests {
         );
         assert_eq!(
             cli("study list")?["data"]["studies"],
-            json!(["abc", "other"])
+            json!(["abc", "other", "punctuation", "renamed"])
         );
         std::fs::remove_dir_all(p.repo_root)?;
         Ok(())

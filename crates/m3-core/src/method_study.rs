@@ -21,6 +21,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[path = "method_study_coverage.rs"]
+mod coverage;
 #[path = "method_study_holdout.rs"]
 mod holdout;
 
@@ -112,17 +114,13 @@ pub struct MethodStudyRegistration {
 }
 
 impl MethodStudyRegistration {
-    fn coverage_limits(&self) -> Vec<String> {
+    fn coverage_limits(&self, paths: &WorkspacePaths) -> Vec<String> {
         let mut limits = self.scope_limitations.clone();
         for (kind, evidence) in [
             ("point-in-time universe roster", &self.universe_evidence),
             ("delisted companies", &self.delisted_evidence),
         ] {
-            if !evidence.as_ref().is_some_and(|e| {
-                !e.source_ref.trim().is_empty()
-                    && e.sha256.len() == 64
-                    && e.sha256.bytes().all(|b| b.is_ascii_hexdigit())
-            }) {
+            if !evidence.as_ref().is_some_and(|e| e.verified(paths)) {
                 let reason = format!("missing or invalid {kind} evidence (source_ref and SHA-256)");
                 if !limits.contains(&reason) {
                     limits.push(reason);
@@ -646,7 +644,7 @@ pub fn register_study(
     }
     let _lock = write_lock(paths)?;
     ensure!(!guarded(&path, false)?, "study already registered");
-    reg.scope_limitations = reg.coverage_limits();
+    reg.scope_limitations = reg.coverage_limits(paths);
     let prior = holdout::Ledger::load(paths)?.first_access(&reg)?;
     reg.created_at_ms = store::now_ms();
     let study = MethodStudy {
@@ -670,6 +668,7 @@ fn read_study(paths: &WorkspacePaths, id: &str, ledger: &holdout::Ledger) -> Res
     let mut study: MethodStudy = store::read_json(&path)?;
     ensure!(study.registration.study_id == id, "study id mismatch");
     let prior = ledger.first_access(&study.registration)?;
+    let legacy = ledger.legacy_first(&study.registration)?;
     let mut viewed = false;
     let mut local_first = None;
     for run in &study.runs {
@@ -678,7 +677,9 @@ fn read_study(paths: &WorkspacePaths, id: &str, ledger: &holdout::Ledger) -> Res
         }
         if run.discipline == RunDiscipline::IndependentHoldout {
             ensure!(
-                !viewed && run.inspected_holdout_this_run && Some(run.recorded_at_ms) == prior,
+                !viewed
+                    && run.inspected_holdout_this_run
+                    && [prior, legacy].contains(&Some(run.recorded_at_ms)),
                 "invalid independent holdout"
             );
         }
@@ -703,6 +704,7 @@ fn read_study(paths: &WorkspacePaths, id: &str, ledger: &holdout::Ledger) -> Res
         ensure!(
             prior.is_some()
                 && (study.holdout_inspected_at_ms == prior
+                    || study.holdout_inspected_at_ms == legacy
                     || study.holdout_inspected_at_ms == local_first),
             "invalid first holdout access"
         );
@@ -763,38 +765,40 @@ pub fn run_study(
         serde_json::from_slice(input)?;
     let selected = select(&rows, as_of)?;
     let recorded_at_ms = store::now_ms();
-    let discipline = if open_holdout && !study.holdout_inspected {
-        // The selected outcomes are still opaque. Fail closed if either write fails.
-        ledger.reserve(reg, &selected, recorded_at_ms)?;
-        study.holdout_inspected = true;
-        study.holdout_inspected_at_ms = Some(recorded_at_ms);
-        store::write_json_atomic(&path, &study)?;
-        RunDiscipline::IndependentHoldout
-    } else {
-        RunDiscipline::Exploratory
-    };
+    let first_for_scope = open_holdout && !study.holdout_inspected;
+    let input_sha256 = open_holdout.then(|| format!("{:x}", Sha256::digest(input)));
+    if let Some(hash) = &input_sha256 {
+        // Reserve even for exploratory openings: a new sample may be exposed.
+        ledger.reserve(reg, hash, recorded_at_ms)?;
+        if first_for_scope {
+            study.holdout_inspected = true;
+            study.holdout_inspected_at_ms = Some(recorded_at_ms);
+            store::write_json_atomic(&path, &study)?;
+        }
+    }
     let observations = holdout::visible_rows(selected, &reg.holdout_window, open_holdout)?;
     let mut run = MethodStudyRun {
-        discipline,
         recorded_at_ms,
         code_version: update::current_long_version().into(),
-        input_sha256: if open_holdout {
-            format!("{:x}", Sha256::digest(input))
-        } else {
-            holdout::digest(&observations)?
+        input_sha256: match input_sha256 {
+            Some(hash) => hash,
+            None => holdout::digest(&observations)?,
         },
         as_of_date: as_of.into(),
         observations,
         variant_rule,
         eligible_for_personal_portfolio: false,
         // Recheck legacy registrations without rewriting their original declarations.
-        scope_limitations: reg.coverage_limits(),
+        scope_limitations: reg.coverage_limits(paths),
         inspected_holdout_this_run: open_holdout,
         holdout_inspected: study.holdout_inspected,
         ..Default::default()
     };
     if open_holdout {
-        ledger.record(reg, &run)?;
+        let seen_events = ledger.record(reg, &run)?;
+        if first_for_scope && !seen_events {
+            run.discipline = RunDiscipline::IndependentHoldout;
+        }
     }
     for row in &run.observations {
         verify_observation(
@@ -851,12 +855,15 @@ pub(super) mod tests {
             "scope_limitations":[],"created_at_ms":0
         }"#,
         )?;
-        let evidence = |source: &str| CoverageEvidence {
-            source_ref: source.into(),
-            sha256: format!("{:x}", Sha256::digest(source)),
+        let evidence = |source: &str| -> Result<CoverageEvidence> {
+            store::write_atomic(&paths.repo_root.join(source), source.as_bytes())?;
+            Ok(CoverageEvidence {
+                source_ref: source.into(),
+                sha256: format!("{:x}", Sha256::digest(source)),
+            })
         };
-        reg.universe_evidence = Some(evidence("historical roster"));
-        reg.delisted_evidence = Some(evidence("delisted issuers"));
+        reg.universe_evidence = Some(evidence("archive/roster")?);
+        reg.delisted_evidence = Some(evidence("archive/delisted")?);
         register_study(&paths, reg, complete, complete)?;
         Ok(paths)
     }
@@ -1165,8 +1172,8 @@ pub(super) mod tests {
         let register = |id: &str| {
             let mut reg = load_study(&p, "test")?.registration;
             reg.study_id = id.into();
-            reg.question = " FEWER   errors? ".into();
-            reg.hypothesis_to_falsify = "incremental   WINS".into();
+            reg.question = " FEWER—errors！ ".into();
+            reg.hypothesis_to_falsify = "incre mental-WINS?".into();
             register_study(&p, reg, true, true)
         };
         assert!(!register("early")?.holdout_inspected);
@@ -1298,6 +1305,49 @@ pub(super) mod tests {
                 .registration
                 .scope_limitations
                 .is_empty()
+        );
+        fs::remove_dir_all(p.repo_root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn coverage_requires_matching_workspace_files_at_registration_and_replay() -> Result<()> {
+        let p = fixture("coverage-files", true)?;
+        let input = serde_json::to_vec(&provenanced(&p, 2)?)?;
+        let replay = |id| run_study(&p, id, &input, MARCH, false, None);
+        let valid = replay("test")?;
+        assert!(!valid.scope_limited && valid.scope_limitations.is_empty());
+        assert_eq!(valid.experiment_outcome, Supported);
+
+        for id in ["zeros", "missing", "mismatch"] {
+            let mut reg = load_study(&p, "test")?.registration;
+            reg.study_id = id.into();
+            for e in [&mut reg.universe_evidence, &mut reg.delisted_evidence] {
+                let evidence = e.as_mut().context("coverage")?;
+                if id != "mismatch" {
+                    evidence.source_ref.push_str(".missing");
+                }
+                if id != "missing" {
+                    evidence.sha256 = if id == "zeros" { "0" } else { "a" }.repeat(64);
+                }
+            }
+            let study = register_study(&p, reg, true, true)?;
+            let run = replay(id)?;
+            assert_eq!(run.scope_limitations, study.registration.scope_limitations);
+            assert!(run.scope_limited, "{id}");
+            for gap in ["point-in-time universe roster", "delisted companies"] {
+                assert!(run.scope_limitations.iter().any(|msg| msg.contains(gap)));
+            }
+            assert_eq!(run.experiment_outcome, InconclusiveDataLimited);
+        }
+        fs::write(p.repo_root.join("archive/roster"), b"changed")?;
+        fs::remove_file(p.repo_root.join("archive/delisted"))?;
+        let changed = replay("test")?;
+        assert!(changed.scope_limited && changed.scope_limitations.len() == 2);
+        assert_eq!(changed.experiment_outcome, InconclusiveDataLimited);
+        assert_eq!(
+            load_study(&p, "test")?.runs[0].experiment_outcome,
+            Supported
         );
         fs::remove_dir_all(p.repo_root)?;
         Ok(())
