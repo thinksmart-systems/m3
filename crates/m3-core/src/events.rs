@@ -770,23 +770,20 @@ fn select_watchlist_first_rotation(
 }
 
 fn normalize_target_form(raw: &str) -> Option<&'static str> {
-    match raw.trim().to_ascii_uppercase().as_str() {
-        "10-K" => Some("10-K"),
-        "10-K/A" => Some("10-K/A"),
-        "10-Q" => Some("10-Q"),
-        "10-Q/A" => Some("10-Q/A"),
-        "8-K" => Some("8-K"),
-        "8-K/A" => Some("8-K/A"),
-        "4" => Some("4"),
-        "4/A" => Some("4/A"),
-        _ => None,
-    }
+    // Must stay a superset of `today_review::SEC_FILING_FORMS` so `SecFilingEvents` coverage
+    // never marks a company complete while dropping 20-F / 6-K / DEF 14A filings.
+    const FORMS: &[&str] = &[
+        "10-K", "10-K/A", "10-Q", "10-Q/A", "20-F", "20-F/A", "DEF 14A", "8-K", "8-K/A", "6-K",
+        "4", "4/A",
+    ];
+    let upper = raw.trim().to_ascii_uppercase();
+    FORMS.iter().copied().find(|f| *f == upper)
 }
 
 fn form_lookback_days(form: &str) -> i64 {
     match form {
-        "10-K" | "10-K/A" | "10-Q" | "10-Q/A" => LOOKBACK_DAYS_10KQ,
-        "8-K" | "8-K/A" | "4" | "4/A" => LOOKBACK_DAYS_8K_FORM4,
+        "10-K" | "10-K/A" | "10-Q" | "10-Q/A" | "20-F" | "20-F/A" | "DEF 14A" => LOOKBACK_DAYS_10KQ,
+        "8-K" | "8-K/A" | "6-K" | "4" | "4/A" => LOOKBACK_DAYS_8K_FORM4,
         _ => 0,
     }
 }
@@ -894,7 +891,9 @@ fn parse_submissions_json_bytes_with_lookback(
         };
         let age_days = today_days - filing_days;
         let max_lookback = match form {
-            "10-K" | "10-K/A" | "10-Q" | "10-Q/A" => lookback_10kq_days,
+            "10-K" | "10-K/A" | "10-Q" | "10-Q/A" | "20-F" | "20-F/A" | "DEF 14A" => {
+                lookback_10kq_days
+            }
             _ => form_lookback_days(form),
         };
         if age_days > max_lookback || age_days < -7 {
