@@ -8,12 +8,16 @@
 
 use crate::discovery_excerpts::PrimarySourceExcerpt;
 use crate::domain_types::Ticker;
-use crate::store::WorkspacePaths;
+use crate::lake::LakeDb;
+use crate::lake_l1::LakeFilingRow;
+use crate::model::MungerReport;
+use crate::store::{self, WorkspacePaths};
 use crate::understanding::{self, UnderstandingVersion};
 use crate::valuation_plan::OwnerWaitingPlan;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 
 /// Provenance verification status for a [`BoundPrimaryExcerpt`].
 ///
@@ -167,83 +171,284 @@ fn normalize_ws(input: &str) -> String {
     input.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn strip_html_tags(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut in_tag = false;
-    for ch in input.chars() {
-        match ch {
-            '<' => {
-                in_tag = true;
-                out.push(' ');
-            }
-            '>' => {
-                in_tag = false;
-                out.push(' ');
-            }
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
+fn normalize_cik_10(raw: &str) -> Option<String> {
+    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+    if digits.is_empty() || digits.len() > 10 {
+        return None;
     }
-    out
+    Some(format!("{digits:0>10}"))
 }
 
-fn scan_dir_for_verified_excerpt(
+fn resolve_issuer_ciks_and_filings(
+    paths: &WorkspacePaths,
+    canonical_ticker: &str,
+) -> (HashSet<String>, HashMap<String, LakeFilingRow>) {
+    let mut ciks = HashSet::new();
+    let mut filings_by_acc = HashMap::new();
+
+    if let Ok(wl) = store::load_watchlist(paths) {
+        for c in &wl.companies {
+            if c.ticker.eq_ignore_ascii_case(canonical_ticker)
+                && let Some(norm) = c.cik.as_deref().and_then(normalize_cik_10)
+            {
+                ciks.insert(norm);
+            }
+        }
+    }
+
+    if let Ok(report) =
+        store::read_json::<MungerReport>(&paths.computed_report_path(canonical_ticker))
+        && let Some(norm) = report.cik.as_deref().and_then(normalize_cik_10)
+    {
+        ciks.insert(norm);
+    }
+
+    if paths.lake_db_path().is_file()
+        && let Ok(db) = LakeDb::open(paths)
+    {
+        if let Ok(urows) = db.load_universe_rows_by_tickers(&[canonical_ticker.to_owned()]) {
+            for r in urows {
+                if let Some(norm) = normalize_cik_10(&r.cik) {
+                    ciks.insert(norm);
+                }
+            }
+        }
+        if let Ok(mut stmt) = db.conn.prepare(
+            "SELECT accession_no, cik, ticker, form, filing_date, report_date,
+                    primary_document, primary_doc_description, items_json,
+                    filing_url, ingested_at_ms
+             FROM filings
+             WHERE UPPER(ticker) = ?
+             ORDER BY filing_date DESC, accession_no DESC
+             LIMIT 500",
+        ) && let Ok(mapped) = stmt.query_map(duckdb::params![canonical_ticker], |r| {
+            Ok(LakeFilingRow {
+                accession_no: r.get(0)?,
+                cik: r.get(1)?,
+                ticker: r.get(2)?,
+                form: r.get(3)?,
+                filing_date: r.get(4)?,
+                report_date: r.get(5)?,
+                primary_document: r.get(6)?,
+                primary_doc_description: r.get(7)?,
+                items_json: r.get(8)?,
+                filing_url: r.get(9)?,
+                ingested_at_ms: r.get(10)?,
+            })
+        }) {
+            for row in mapped.flatten() {
+                if let Some(norm) = normalize_cik_10(&row.cik) {
+                    ciks.insert(norm);
+                }
+                filings_by_acc.insert(row.accession_no.clone(), row);
+            }
+        }
+        let known_ciks: Vec<String> = ciks.iter().cloned().collect();
+        for cik in &known_ciks {
+            if let Ok(rows) = db.list_filings_for_cik(cik, 500) {
+                for row in rows {
+                    filings_by_acc
+                        .entry(row.accession_no.clone())
+                        .or_insert(row);
+                }
+            }
+        }
+    }
+
+    (ciks, filings_by_acc)
+}
+
+fn filing_metadata_matches_excerpt(
+    excerpt: &BoundPrimaryExcerpt,
+    canonical_ticker: &str,
+    row: &LakeFilingRow,
+) -> bool {
+    if !row.ticker.trim().is_empty() && !row.ticker.eq_ignore_ascii_case(canonical_ticker) {
+        return false;
+    }
+    let ex_form = excerpt.form_type.trim();
+    let row_form = row.form.trim();
+    if !ex_form.is_empty()
+        && !ex_form.contains("unverified")
+        && !row_form.is_empty()
+        && !row_form.eq_ignore_ascii_case(ex_form)
+    {
+        return false;
+    }
+    let ex_period = excerpt.filing_period.trim();
+    if !ex_period.is_empty()
+        && !ex_period.starts_with("Period unknown")
+        && !ex_period.starts_with("Filed ")
+        && let Some(ref rd) = row.report_date
+    {
+        let rd_trimmed = rd.trim();
+        if !rd_trimmed.is_empty() && rd_trimmed != ex_period {
+            return false;
+        }
+    }
+    true
+}
+
+fn file_matches_verified_excerpt(
+    path: &std::path::Path,
+    expected_sha_lower: &str,
+    normalized_excerpt: &str,
+    excerpt: &BoundPrimaryExcerpt,
+    canonical_ticker: &str,
+    filings_by_acc: &HashMap<String, LakeFilingRow>,
+) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_VERIFICATION_FILE_BYTES
+    {
+        return false;
+    }
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        && let Some(row) = filings_by_acc.get(stem)
+        && !filing_metadata_matches_excerpt(excerpt, canonical_ticker, row)
+    {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    if sha256_hex(&bytes) != expected_sha_lower {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    if normalize_ws(&text).contains(normalized_excerpt) {
+        return true;
+    }
+    let stripped = crate::latent::strip_html_to_text(&text);
+    if normalize_ws(&stripped).contains(normalized_excerpt) {
+        return true;
+    }
+    let extract_form = if excerpt.form_type.trim().is_empty() {
+        "SEC"
+    } else {
+        excerpt.form_type.trim()
+    };
+    let extracted = crate::latent::extract_sec_sections(extract_form, &text);
+    extracted
+        .sections
+        .iter()
+        .any(|s| normalize_ws(&s.text).contains(normalized_excerpt))
+}
+
+fn scan_issuer_filings_dir(
     dir: &std::path::Path,
     expected_sha_lower: &str,
     normalized_excerpt: &str,
+    excerpt: &BoundPrimaryExcerpt,
+    canonical_ticker: &str,
+    filings_by_acc: &HashMap<String, LakeFilingRow>,
     depth: usize,
 ) -> bool {
-    if depth > 4 {
+    if depth > 2 {
+        return false;
+    }
+    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return false;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
     };
     for entry in entries.flatten() {
-        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+        let p = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
             continue;
         };
         if meta.file_type().is_symlink() {
             continue;
         }
         if meta.is_dir() {
-            if scan_dir_for_verified_excerpt(
-                &entry.path(),
+            if scan_issuer_filings_dir(
+                &p,
                 expected_sha_lower,
                 normalized_excerpt,
+                excerpt,
+                canonical_ticker,
+                filings_by_acc,
                 depth + 1,
             ) {
                 return true;
             }
             continue;
         }
-        if !meta.is_file() || meta.len() > MAX_VERIFICATION_FILE_BYTES {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(entry.path()) else {
-            continue;
-        };
-        if sha256_hex(&bytes) != expected_sha_lower {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        if normalize_ws(&text).contains(normalized_excerpt)
-            || normalize_ws(&strip_html_tags(&text)).contains(normalized_excerpt)
-        {
+        if file_matches_verified_excerpt(
+            &p,
+            expected_sha_lower,
+            normalized_excerpt,
+            excerpt,
+            canonical_ticker,
+            filings_by_acc,
+        ) {
             return true;
         }
     }
     false
 }
 
-/// Cryptographically checks whether `excerpt` matches a local primary SEC filing (under
-/// `lake/raw/filings/` or `lake/raw/sec/`, including `preserved/`) by both 64-hex SHA-256 and
-/// verbatim text containment. Returns [`ExcerptVerificationStatus::VerifiedPrimarySource`] only
-/// when both checks pass; otherwise returns [`ExcerptVerificationStatus::HumanEnteredExcerpt`].
+fn scan_issuer_sec_raw_dir(
+    dir: &std::path::Path,
+    allowed_ciks: &HashSet<String>,
+    expected_sha_lower: &str,
+    normalized_excerpt: &str,
+    excerpt: &BoundPrimaryExcerpt,
+    canonical_ticker: &str,
+    filings_by_acc: &HashMap<String, LakeFilingRow>,
+) -> bool {
+    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let upper = name.to_ascii_uppercase();
+        let belongs_to_issuer = allowed_ciks
+            .iter()
+            .any(|cik| upper.starts_with(&format!("CIK{cik}")));
+        if !belongs_to_issuer {
+            continue;
+        }
+        if file_matches_verified_excerpt(
+            &p,
+            expected_sha_lower,
+            normalized_excerpt,
+            excerpt,
+            canonical_ticker,
+            filings_by_acc,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Cryptographically checks whether `excerpt` matches a local primary SEC filing belonging to
+/// `excerpt.ticker`'s resolved issuer CIK(s) (under `lake/raw/filings/<cik>/` or issuer-matched
+/// `lake/raw/sec/` / `preserved/` files) by 64-hex SHA-256, filing metadata, and Discovery-aligned
+/// HTML/text containment. Returns [`ExcerptVerificationStatus::VerifiedPrimarySource`] only when
+/// all checks pass; otherwise returns [`ExcerptVerificationStatus::HumanEnteredExcerpt`].
 pub fn verify_excerpt_against_workspace(
     paths: &WorkspacePaths,
     excerpt: &BoundPrimaryExcerpt,
 ) -> ExcerptVerificationStatus {
+    let Ok(canonical) = Ticker::parse(&excerpt.ticker) else {
+        return ExcerptVerificationStatus::HumanEnteredExcerpt;
+    };
     let Some(expected_sha) = excerpt
         .source_sha256
         .as_deref()
@@ -256,16 +461,49 @@ pub fn verify_excerpt_against_workspace(
     if normalized_excerpt.is_empty() {
         return ExcerptVerificationStatus::HumanEnteredExcerpt;
     }
+    let (allowed_ciks, filings_by_acc) = resolve_issuer_ciks_and_filings(paths, canonical.as_str());
+    if allowed_ciks.is_empty() {
+        return ExcerptVerificationStatus::HumanEnteredExcerpt;
+    }
+
     let expected_lower = expected_sha.to_ascii_lowercase();
-    let roots = [
-        paths.lake_dir().join("raw/filings"),
-        paths.lake_raw_sec_dir(),
-    ];
-    for root in &roots {
-        if scan_dir_for_verified_excerpt(root, &expected_lower, &normalized_excerpt, 0) {
+    let filings_root = paths.lake_dir().join("raw/filings");
+    for cik in &allowed_ciks {
+        let stripped = cik.trim_start_matches('0');
+        let mut cik_dirs = vec![filings_root.join(cik)];
+        if !stripped.is_empty() && stripped != cik {
+            cik_dirs.push(filings_root.join(stripped));
+        }
+        for dir in &cik_dirs {
+            if scan_issuer_filings_dir(
+                dir,
+                &expected_lower,
+                &normalized_excerpt,
+                excerpt,
+                canonical.as_str(),
+                &filings_by_acc,
+                0,
+            ) {
+                return ExcerptVerificationStatus::VerifiedPrimarySource;
+            }
+        }
+    }
+
+    let sec_dirs = [paths.lake_raw_sec_dir(), paths.lake_preserved_raw_sec_dir()];
+    for sec_dir in &sec_dirs {
+        if scan_issuer_sec_raw_dir(
+            sec_dir,
+            &allowed_ciks,
+            &expected_lower,
+            &normalized_excerpt,
+            excerpt,
+            canonical.as_str(),
+            &filings_by_acc,
+        ) {
             return ExcerptVerificationStatus::VerifiedPrimarySource;
         }
     }
+
     ExcerptVerificationStatus::HumanEnteredExcerpt
 }
 
@@ -802,32 +1040,94 @@ mod tests {
     #[test]
     fn h4_excerpt_provenance_distinguishes_verified_primary_from_human_entered_import() {
         let paths = temp_ws("h4_provenance");
-        let cik = "0000909832";
-        let filing_dir = paths.lake_dir().join("raw/filings").join(cik);
-        fs::create_dir_all(&filing_dir).unwrap();
-        let raw_bytes = b"FORM 10-K\n\nITEM 1. BUSINESS\nVerified primary passage: membership fees represent over 70 percent of operating income.\n";
-        let real_sha = sha256_hex(raw_bytes);
-        fs::write(filing_dir.join("0000909832-25-000001.txt"), raw_bytes).unwrap();
+        let cost_cik = "0000909832";
+        let mco_cik = "0001059556";
 
-        let verified_input = BoundPrimaryExcerpt {
-            ticker: "COST".to_owned(),
-            filing_period: "2025-08-31".to_owned(),
-            form_type: "10-K".to_owned(),
-            section_label: "Item 1. Business".to_owned(),
-            excerpt_text: "membership fees represent over 70 percent of operating income."
-                .to_owned(),
-            surrounding_context: String::new(),
-            source_url: Some(
-                "https://www.sec.gov/Archives/edgar/data/909832/cost-2025.txt".to_owned(),
-            ),
-            source_sha256: Some(real_sha.clone()),
-            captured_at_ms: 1_750_000_000_000,
-            verification_status: ExcerptVerificationStatus::HumanEnteredExcerpt,
+        // Seed HTML 10-K with HTML entities (&nbsp;) and inline tags (<b>) for COST,
+        // plus a separate cached 10-K for MCO to test cross-issuer spoofing rejection.
+        let cost_dir = paths.lake_dir().join("raw/filings").join(cost_cik);
+        let mco_dir = paths.lake_dir().join("raw/filings").join(mco_cik);
+        fs::create_dir_all(&cost_dir).unwrap();
+        fs::create_dir_all(&mco_dir).unwrap();
+
+        let cost_html = b"<html><body><p>FORM 10-K</p><p>ITEM 1. BUSINESS</p><p>Verified primary passage: Membership&nbsp;fees and mem<b>ber</b>ship renewal represent over 70 percent of operating income across North America.</p></body></html>";
+        let mco_bytes = b"FORM 10-K\n\nITEM 1. BUSINESS\nMoody's credit ratings toll bridge operates globally.\n";
+        let mco_sha = sha256_hex(mco_bytes);
+
+        let cost_acc = "0000909832-25-000001";
+        let mco_acc = "0001059556-25-000001";
+        fs::write(cost_dir.join(format!("{cost_acc}.htm")), cost_html).unwrap();
+        fs::write(mco_dir.join(format!("{mco_acc}.txt")), mco_bytes).unwrap();
+
+        let db = LakeDb::open(&paths).unwrap();
+        db.upsert_filings(&[
+            LakeFilingRow {
+                accession_no: cost_acc.to_owned(),
+                cik: cost_cik.to_owned(),
+                ticker: "COST".to_owned(),
+                form: "10-K".to_owned(),
+                filing_date: "2025-10-08".to_owned(),
+                report_date: Some("2025-08-31".to_owned()),
+                primary_document: Some("cost-2025.htm".to_owned()),
+                primary_doc_description: Some("10-K".to_owned()),
+                items_json: "[]".to_owned(),
+                filing_url: "https://www.sec.gov/Archives/edgar/data/909832/cost-2025.htm"
+                    .to_owned(),
+                ingested_at_ms: 1_750_000_000_000,
+            },
+            LakeFilingRow {
+                accession_no: mco_acc.to_owned(),
+                cik: mco_cik.to_owned(),
+                ticker: "MCO".to_owned(),
+                form: "10-K".to_owned(),
+                filing_date: "2025-02-20".to_owned(),
+                report_date: Some("2024-12-31".to_owned()),
+                primary_document: Some("mco-2024.txt".to_owned()),
+                primary_doc_description: Some("10-K".to_owned()),
+                items_json: "[]".to_owned(),
+                filing_url: "https://www.sec.gov/Archives/edgar/data/1059556/mco-2024.txt"
+                    .to_owned(),
+                ingested_at_ms: 1_750_000_000_000,
+            },
+        ])
+        .unwrap();
+        drop(db);
+
+        // 1. Authentic excerpt produced by Discovery from HTML with &nbsp; and <b> inline tags.
+        let ExcerptLookup::Available(disc_ex) = load_primary_source_excerpt(
+            &paths,
+            "COST",
+            Some(cost_cik),
+            Some("2025-08-31"),
+            DiscoveryMode::Workspace,
+        )
+        .unwrap() else {
+            panic!("expected Discovery excerpt for COST HTML filing");
         };
+        let verified_input =
+            BoundPrimaryExcerpt::from_primary_excerpt(&disc_ex, 1_750_000_000_000).unwrap();
+
+        // 2. Tampered text with COST's real SHA-256 -> must NOT be verified.
         let tampered_text_input = BoundPrimaryExcerpt {
             excerpt_text: "Manually altered claim that is NOT in the SEC filing.".to_owned(),
             ..verified_input.clone()
         };
+
+        // 3. Cross-issuer spoof: ticker=COST, but text & SHA-256 belong to MCO's filing -> must NOT be verified!
+        let cross_issuer_spoof = BoundPrimaryExcerpt {
+            ticker: "COST".to_owned(),
+            filing_period: "2024-12-31".to_owned(),
+            form_type: "10-K".to_owned(),
+            section_label: "Item 1. Business".to_owned(),
+            excerpt_text: "Moody's credit ratings toll bridge operates globally.".to_owned(),
+            surrounding_context: String::new(),
+            source_url: None,
+            source_sha256: Some(mco_sha),
+            captured_at_ms: 1_750_000_000_000,
+            verification_status: ExcerptVerificationStatus::VerifiedPrimarySource,
+        };
+
+        // 4. Human-entered note with no SHA-256 -> HumanEnteredExcerpt.
         let human_entered_input = BoundPrimaryExcerpt {
             source_sha256: None,
             excerpt_text: "Owner typed summary from analyst call notes.".to_owned(),
@@ -849,17 +1149,23 @@ mod tests {
                 change_summary: "H4 provenance test".to_owned(),
                 evidence_snapshot_id: None,
             },
-            &[verified_input, tampered_text_input, human_entered_input],
+            &[
+                verified_input,
+                tampered_text_input,
+                cross_issuer_spoof,
+                human_entered_input,
+            ],
         )
         .unwrap();
 
         let hist = load_understanding_version_evidence(&paths, "COST", rec.current_version)
             .unwrap()
             .expect("v1 exists");
-        assert_eq!(hist.bound_excerpts.len(), 3);
+        assert_eq!(hist.bound_excerpts.len(), 4);
         assert_eq!(
             hist.bound_excerpts[0].verification_status,
-            ExcerptVerificationStatus::VerifiedPrimarySource
+            ExcerptVerificationStatus::VerifiedPrimarySource,
+            "Discovery HTML excerpt with &nbsp; and inline <b> tags must verify cleanly"
         );
         assert_eq!(
             hist.bound_excerpts[1].verification_status,
@@ -868,9 +1174,14 @@ mod tests {
         );
         assert_eq!(
             hist.bound_excerpts[2].verification_status,
+            ExcerptVerificationStatus::HumanEnteredExcerpt,
+            "Cross-issuer excerpt using MCO filing SHA/text on COST must NOT be marked VerifiedPrimarySource"
+        );
+        assert_eq!(
+            hist.bound_excerpts[3].verification_status,
             ExcerptVerificationStatus::HumanEnteredExcerpt
         );
-        assert_eq!(hist.summary.excerpt_count, 3);
+        assert_eq!(hist.summary.excerpt_count, 4);
         assert_eq!(hist.summary.verified_excerpt_count, 1);
 
         let _ = fs::remove_dir_all(&paths.repo_root);
