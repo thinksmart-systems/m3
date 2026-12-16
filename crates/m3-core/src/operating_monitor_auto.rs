@@ -1013,11 +1013,17 @@ mod tests {
             };
 
         // 1. Contiguous 92% -> 91% -> 90% with identical unit/denominator/definition -> PremiseChallenged.
-        let valid_drop = [
+        let mut valid_drop = [
             make_obs("FY2022", Some(92), "existing_members", "same_cohort_v1"),
             make_obs("FY2023", Some(91), "existing_members", "same_cohort_v1"),
             make_obs("FY2024", Some(90), "existing_members", "same_cohort_v1"),
         ];
+        crate::operating_monitor::provenance::bind_structured_disclosures(
+            &p,
+            "QHMS",
+            "QHMS_valid_drop.json",
+            &mut valid_drop,
+        )?;
         let r_valid = evaluate_operating_conditions(&p, "QHMS", &valid_drop, NOW_2025)?;
         assert!(matches!(
             r_valid.results[0].verdict,
@@ -1025,11 +1031,17 @@ mod tests {
         ));
 
         // 2. Missing middle period (FY2021, FY2022, FY2024 — FY2023 omitted) -> NeedsManualVerification.
-        let gap_series = [
+        let mut gap_series = [
             make_obs("FY2021", Some(93), "existing_members", "same_cohort_v1"),
             make_obs("FY2022", Some(92), "existing_members", "same_cohort_v1"),
             make_obs("FY2024", Some(90), "existing_members", "same_cohort_v1"),
         ];
+        crate::operating_monitor::provenance::bind_structured_disclosures(
+            &p,
+            "QHMS",
+            "QHMS_gap_series.json",
+            &mut gap_series,
+        )?;
         let r_gap = evaluate_operating_conditions(&p, "QHMS", &gap_series, NOW_2025)?;
         assert!(matches!(
             &r_gap.results[0].verdict,
@@ -1037,11 +1049,17 @@ mod tests {
         ));
 
         // 3. Changed denominator / definition across periods -> NeedsManualVerification.
-        let changed_def = [
+        let mut changed_def = [
             make_obs("FY2022", Some(92), "existing_members", "same_cohort_v1"),
             make_obs("FY2023", Some(91), "all_members", "all_members_v2"),
             make_obs("FY2024", Some(90), "all_members", "all_members_v2"),
         ];
+        crate::operating_monitor::provenance::bind_structured_disclosures(
+            &p,
+            "QHMS",
+            "QHMS_changed_def.json",
+            &mut changed_def,
+        )?;
         let r_def = evaluate_operating_conditions(&p, "QHMS", &changed_def, NOW_2025)?;
         assert!(matches!(
             r_def.results[0].verdict,

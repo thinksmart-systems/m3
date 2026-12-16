@@ -179,19 +179,24 @@ mod tests {
             assert_eq!(c.linked_judgment_version, Some(1));
             assert_eq!(c.check_mode, original.check_mode);
         }
-        let report = evaluate_operating_conditions(
+        let mut obs = [
+            row(&saved[0].metric, "FY2024", Some(90)),
+            row(&saved[1].metric, "FY2024", Some(9)),
+            row(&OwnerEarningsPerShare, "FY2024", Some(3)),
+            row(&Roic, "FY2022", Some(15)),
+            row(&Roic, "FY2023", Some(14)),
+            row(&Roic, "FY2024", Some(13)),
+        ];
+        for r in &mut obs {
+            r.unit = Some("percent".into());
+        }
+        crate::operating_monitor::provenance::bind_structured_disclosures(
             &p,
             "QHMS",
-            &[
-                row(&saved[0].metric, "FY2024", Some(90)),
-                row(&saved[1].metric, "FY2024", Some(9)),
-                row(&OwnerEarningsPerShare, "FY2024", Some(3)),
-                row(&Roic, "FY2022", Some(15)),
-                row(&Roic, "FY2023", Some(14)),
-                row(&Roic, "FY2024", Some(13)),
-            ],
-            1_735_689_600_000,
+            "QHMS_classify.json",
+            &mut obs,
         )?;
+        let report = evaluate_operating_conditions(&p, "QHMS", &obs, 1_735_689_600_000)?;
         assert_eq!(report.results.len(), 3);
         assert!(
             matches!(&report.results[0].verdict, NeedsManualVerification { reason, .. } if reason.contains(question.trim()))

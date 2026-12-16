@@ -8,7 +8,7 @@ use crate::{
 };
 
 #[path = "operating_monitor_provenance.rs"]
-mod provenance;
+pub(crate) mod provenance;
 
 mod serde_decimal_str {
     use super::parse_decimal_token;
@@ -872,11 +872,16 @@ pub(crate) mod tests {
             &p,
             condition(metric.clone(), DropsConsecutivePeriods { periods: 2 }, None),
         )?;
-        let rows = [
+        let mut rows = [
             row(&metric, "2024-Q1", Some(90)),
             row(&metric, "2023-Q3", Some(92)),
             row(&metric, "2023-Q4", Some(91)),
         ];
+        for r in &mut rows {
+            r.unit = Some("percent".into());
+            r.denominator = Some("existing_members".into());
+        }
+        provenance::bind_structured_disclosures(&p, "QHMS", "QHMS_renewal.json", &mut rows)?;
         for _ in 0..2 {
             let report = evaluate_operating_conditions(&p, "qhms", &rows, NOW)?;
             assert_eq!(report.paused_plan_version, Some(2));
@@ -886,7 +891,7 @@ pub(crate) mod tests {
                     prior_assumption: "Original premise".into(),
                     observed_value: Decimal::from(90),
                     threshold: None,
-                    evidence_ref: "report/2024-Q1".into(),
+                    evidence_ref: rows[0].source_ref.clone(),
                     source_sha256: rows[0].source_sha256.clone(),
                 }
             );
@@ -904,12 +909,9 @@ pub(crate) mod tests {
         ] {
             let p = workspace()?;
             define_operating_condition(&p, condition(metric.clone(), op, Some(threshold)))?;
-            let report = evaluate_operating_conditions(
-                &p,
-                "QHMS",
-                &[row(&metric, "FY2023", Some(value))],
-                NOW,
-            )?;
+            let mut rows = [row(&metric, "FY2023", Some(value))];
+            provenance::bind_structured_disclosures(&p, "QHMS", "QHMS_single.json", &mut rows)?;
+            let report = evaluate_operating_conditions(&p, "QHMS", &rows, NOW)?;
             assert!(
                 matches!(report.results[0].verdict, PremiseChallenged { threshold: Some(t), .. } if t == Decimal::from(threshold))
             );
@@ -923,7 +925,13 @@ pub(crate) mod tests {
     fn missing_latest_value_never_falls_back_to_healthy_history() -> Result<()> {
         let p = workspace()?;
         define_operating_condition(&p, condition(OwnerEarningsPerShare, LessThan, Some(3)))?;
-        let healthy = row(&OwnerEarningsPerShare, "FY2022", Some(4));
+        let mut healthy = row(&OwnerEarningsPerShare, "FY2022", Some(4));
+        provenance::bind_structured_disclosures(
+            &p,
+            "QHMS",
+            "QHMS_healthy.json",
+            std::slice::from_mut(&mut healthy),
+        )?;
         let mut future = row(&OwnerEarningsPerShare, "FY2024", Some(1));
         future.disclosed_at_date = "2025-02-01".into();
         for rows in [
@@ -958,6 +966,10 @@ pub(crate) mod tests {
             row(&Roic, "FY2022", Some(9)),
             row(&Roic, "FY2023", Some(8)),
         ];
+        for r in &mut rows {
+            r.unit = Some("percent".into());
+        }
+        provenance::bind_structured_disclosures(&p, "QHMS", "QHMS_roic_gap.json", &mut rows)?;
         let check =
             |rows: &[MetricObservation]| evaluate_operating_conditions(&p, "QHMS", rows, NOW);
         assert!(matches!(
@@ -969,11 +981,13 @@ pub(crate) mod tests {
             NeedsManualVerification { .. }
         ));
         rows[0] = row(&Roic, "FY2021", None);
+        rows[0].unit = Some("percent".into());
         assert!(matches!(
             check(&rows)?.results[0].verdict,
             NeedsManualVerification { .. }
         ));
         rows[0].value = Some(Decimal::from(9));
+        provenance::bind_structured_disclosures(&p, "QHMS", "QHMS_roic_flat.json", &mut rows)?;
         assert!(matches!(check(&rows)?.results[0].verdict, Intact { .. }));
         assert_plan(&p, false)?;
         fs::remove_dir_all(p.repo_root)?;
@@ -1124,26 +1138,22 @@ pub(crate) mod tests {
 
         // Trigger an active challenge while `eligible_ver` is still active so `active_challenges`
         // is populated before revocation.
-        let _ = seed_verified_evidence(&p, "QHMS", &"cd".repeat(32))?;
-        let active_challenge_report = evaluate_operating_conditions(
-            &p,
-            "QHMS",
-            &[MetricObservation {
-                ticker: "QHMS".into(),
-                metric: CapexToOcf,
-                fiscal_period: "FY2023".into(),
-                disclosed_at_date: "2024-02-15".into(),
-                value: Some(Decimal::from(75)),
-                source_sha256: "cd".repeat(32),
-                source_ref: "FY2023 10-K".into(),
-                filing_version: None,
-                unit: None,
-                denominator: None,
-                definition_id: None,
-                manual_note: None,
-            }],
-            NOW,
-        )?;
+        let mut active_rows = [MetricObservation {
+            ticker: "QHMS".into(),
+            metric: CapexToOcf,
+            fiscal_period: "FY2023".into(),
+            disclosed_at_date: "2024-02-15".into(),
+            value: Some(Decimal::from(75)),
+            source_sha256: String::new(),
+            source_ref: String::new(),
+            filing_version: None,
+            unit: Some("percent".into()),
+            denominator: None,
+            definition_id: None,
+            manual_note: None,
+        }];
+        provenance::bind_structured_disclosures(&p, "QHMS", "QHMS_capex.json", &mut active_rows)?;
+        let active_challenge_report = evaluate_operating_conditions(&p, "QHMS", &active_rows, NOW)?;
         assert_eq!(active_challenge_report.active_challenges.len(), 1);
         assert_eq!(active_challenge_report.challenged_history.len(), 1);
 
@@ -1330,11 +1340,15 @@ pub(crate) mod tests {
             row(&metric, "FY2023", Some(91)),
             row(&metric, "FY2024", Some(90)),
         ];
+        for r in &mut mixed_units {
+            r.denominator = Some("existing_members".into());
+        }
         mixed_units[0].unit = Some("percent".into());
         mixed_units[1].unit = Some("ratio".into());
         mixed_units[1].value = Some(Decimal::new(91, 2));
         mixed_units[2].unit = Some("ratio".into());
         mixed_units[2].value = Some(Decimal::new(90, 2));
+        provenance::bind_structured_disclosures(&p, "QHMS", "QHMS_units.json", &mut mixed_units)?;
         let unit_report = evaluate_operating_conditions(&p, "QHMS", &mixed_units, NOW)?;
         assert_eq!(unit_report.paused_plan_version, None);
         assert!(matches!(
@@ -1350,9 +1364,13 @@ pub(crate) mod tests {
             row(&metric, "FY2023", Some(91)),
             row(&metric, "FY2024", Some(90)),
         ];
+        for r in &mut changed_denom {
+            r.unit = Some("percent".into());
+        }
         changed_denom[0].denominator = Some("existing_members".into());
         changed_denom[1].denominator = Some("existing_members".into());
         changed_denom[2].denominator = Some("all_members".into());
+        provenance::bind_structured_disclosures(&p, "QHMS", "QHMS_denom.json", &mut changed_denom)?;
         let denom_report = evaluate_operating_conditions(&p, "QHMS", &changed_denom, NOW)?;
         assert_eq!(denom_report.paused_plan_version, None);
         assert!(matches!(
@@ -1366,9 +1384,14 @@ pub(crate) mod tests {
             row(&metric, "FY2023", Some(91)),
             row(&metric, "FY2024", Some(90)),
         ];
+        for r in &mut changed_def {
+            r.unit = Some("percent".into());
+            r.denominator = Some("existing_members".into());
+        }
         changed_def[0].definition_id = Some("cohort_v1".into());
         changed_def[1].definition_id = Some("cohort_v1".into());
         changed_def[2].definition_id = Some("cohort_v2".into());
+        provenance::bind_structured_disclosures(&p, "QHMS", "QHMS_def.json", &mut changed_def)?;
         let def_report = evaluate_operating_conditions(&p, "QHMS", &changed_def, NOW)?;
         assert_eq!(def_report.paused_plan_version, None);
         assert!(matches!(
@@ -1409,22 +1432,11 @@ pub(crate) mod tests {
             }],
         };
         store::write_json_atomic(&p.watchlist_path(), &wl)?;
-        let raw_bytes = br#"{"cik":909832,"entityName":"Qinghe Membership Store"}"#;
-        let raw_sha = {
-            use sha2::{Digest, Sha256};
-            let d = Sha256::digest(raw_bytes);
-            let mut s = String::with_capacity(64);
-            for b in d {
-                use std::fmt::Write as _;
-                let _ = write!(&mut s, "{b:02x}");
-            }
-            s
-        };
+        let raw_bytes = br#"{"cik":909832,"entityName":"Qinghe Membership Store","disclosures":[{"metric":"roic","fiscal_period":"FY2022","value":"1.2","unit":"ratio"},{"metric":"roic","fiscal_period":"FY2023","value":"0.9","unit":"ratio"},{"metric":"roic","fiscal_period":"FY2024","value":"0.6","unit":"ratio"}]}"#;
+        let raw_sha = provenance::sha256_hex(raw_bytes);
         let raw_rel = format!("data/munger/lake/raw/sec/preserved/CIK0000909832-{raw_sha}.json");
         let raw_full = p.repo_root.join(&raw_rel);
-        if let Some(parent) = raw_full.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        fs::create_dir_all(raw_full.parent().expect("parent"))?;
         fs::write(&raw_full, raw_bytes)?;
 
         let mut roic_cond = condition(Roic, DropsConsecutivePeriods { periods: 2 }, None);
@@ -1435,19 +1447,13 @@ pub(crate) mod tests {
             ("FY2023", Decimal::new(9, 1)),
             ("FY2024", Decimal::new(6, 1)),
         ]
-        .map(|(period, val)| MetricObservation {
-            ticker: "QHMS".into(),
-            metric: Roic,
-            fiscal_period: period.into(),
-            disclosed_at_date: "2024-12-31".into(),
-            value: Some(val),
-            source_sha256: raw_sha.clone(),
-            source_ref: raw_rel.clone(),
-            filing_version: None,
-            unit: None,
-            denominator: None,
-            definition_id: None,
-            manual_note: None,
+        .map(|(period, val)| {
+            let mut r = row(&Roic, period, None);
+            r.value = Some(val);
+            r.source_sha256 = raw_sha.clone();
+            r.source_ref = raw_rel.clone();
+            r.unit = Some("ratio".into());
+            r
         });
         let roic_report = evaluate_operating_conditions(&p, "QHMS", &roic_rows, NOW)?;
         assert_eq!(roic_report.paused_plan_version, Some(2));
@@ -1459,7 +1465,7 @@ pub(crate) mod tests {
                     && matches!(r.verdict, PremiseChallenged { .. }))
         );
 
-        // 7. Genuine verified QHMS snapshot + consistent unit/denominator/definition_id ->
+        // 7. Genuine verified QHMS disclosure + consistent unit/denominator/definition_id ->
         //    validly evaluates PremiseChallenged!
         let mut verified_rows = [
             row(&metric, "FY2022", Some(92)),
@@ -1471,6 +1477,7 @@ pub(crate) mod tests {
             r.denominator = Some("existing_members".into());
             r.definition_id = Some("same_cohort_v1".into());
         }
+        provenance::bind_structured_disclosures(&p, "QHMS", "QHMS_ok.json", &mut verified_rows)?;
         let ok_report = evaluate_operating_conditions(&p, "QHMS", &verified_rows, NOW)?;
         assert!(matches!(
             ok_report.results[0].verdict,

@@ -121,46 +121,29 @@ mod tests {
         Ok(WorkspacePaths::from_root(root))
     }
 
-    fn seed_verified_snapshot(p: &WorkspacePaths, ticker: &str, raw_sha256: &str) -> Result<()> {
-        let report = m3_core::model::MungerReport {
-            schema_version: m3_core::calculator::REPORT_SCHEMA_VERSION,
-            computed_at_ms: store::now_ms(),
-            ticker: ticker.to_ascii_uppercase(),
-            name: format!("{ticker} Corp."),
-            bucket: m3_core::model::Bucket::Core,
-            source: m3_core::model::DataSource::SecEdgar,
-            cik: None,
-            currency: "USD".into(),
-            circle: "Test".into(),
-            too_hard_reason: None,
-            assumptions: m3_core::model::ValuationAssumptions {
-                multiple_low: rust_decimal::Decimal::from(15),
-                multiple_high: rust_decimal::Decimal::from(18),
-                target_return_pct: rust_decimal::Decimal::from(10),
-                expected_growth_pct: rust_decimal::Decimal::from(6),
-                strike_price_override: None,
-            },
-            price: None,
-            raw_sha256: Some(raw_sha256.to_owned()),
-            latest_filing_end: Some("2024-12-31".into()),
-            annual_rows: Vec::new(),
-            ttm_row: None,
-            latest_ytd: None,
-            roic_5y_avg_pct: None,
-            roic_5y_stddev_pct: None,
-            gross_margin_5y_avg_pct: None,
-            gross_margin_5y_stddev_pct: None,
-            share_change_3y_pct: None,
-            share_change_5y_pct: None,
-            net_debt: None,
-            net_debt_to_owner_earnings: None,
-            fy_valuation: None,
-            ttm_valuation: None,
-            warnings: Vec::new(),
-            status: m3_core::model::StrikeZoneStatus::Wait,
-            provenance_summary: Vec::new(),
-        };
-        let _ = m3_core::evidence_snapshot::capture_evidence_snapshot(p, &report)?;
+    fn seed_structured_disclosures(
+        p: &WorkspacePaths,
+        ticker: &str,
+        filename: &str,
+        rows: &mut [Value],
+    ) -> Result<()> {
+        let rel = format!("data/munger/lake/raw/sec/{filename}");
+        let full = p.repo_root.join(&rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let payload = serde_json::to_vec_pretty(&json!({
+            "ticker": ticker.to_ascii_uppercase(),
+            "disclosures": rows,
+        }))?;
+        fs::write(&full, &payload)?;
+        let sha = m3_core::latent::sha256_hex(&payload);
+        for r in rows {
+            if let Some(obj) = r.as_object_mut() {
+                obj.insert("source_ref".into(), json!(rel));
+                obj.insert("source_sha256".into(), json!(sha));
+            }
+        }
         Ok(())
     }
 
@@ -248,19 +231,20 @@ mod tests {
             false
         );
 
-        // Seed verified workspace evidence snapshot for QHMS -> preview & real pause work.
-        seed_verified_snapshot(&p, "QHMS", &"ab".repeat(32))?;
-        let rows = ["0.92", "0.91", "0.90"]
+        // Seed structured verified disclosure file for QHMS -> preview & real pause work.
+        let mut rows = ["0.92", "0.91", "0.90"]
             .iter()
             .enumerate()
             .map(|(i, value)| {
                 json!({
                     "ticker":"QHMS", "metric":condition["metric"], "value":value,
                     "fiscal_period":format!("FY{}", 2020 + i), "disclosed_at_date":"2023-03-01",
-                    "source_sha256":"ab".repeat(32), "source_ref":"Annual report"
+                    "unit":"ratio", "denominator":"existing_members", "definition_id":"same_cohort_v1",
+                    "source_sha256":"", "source_ref":""
                 })
             })
             .collect::<Vec<_>>();
+        seed_structured_disclosures(&p, "QHMS", "QHMS_renewal.json", &mut rows)?;
         store::write_json_atomic(&file, &rows)?;
         let preview = run(&p, &format!("{check} --no-pause-plan"))?;
         assert_eq!(
@@ -298,18 +282,14 @@ mod tests {
                 &format!("{define} --id {op} --op {op} --threshold 0.50000000000000000001"),
             )?;
         }
-        seed_verified_snapshot(
-            &p,
-            "ABC",
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-        )?;
+        let mut rows = vec![json!({
+            "ticker":"ABC", "metric":"capex_to_ocf", "fiscal_period":"FY2023",
+            "disclosed_at_date":"2024-02-29", "value":"0.50000000000000000001",
+            "unit":"ratio", "source_ref":"", "source_sha256":""
+        })];
+        seed_structured_disclosures(&p, "ABC", "ABC_capex.json", &mut rows)?;
         let file = p.repo_root.join("rows.json");
-        fs::write(
-            &file,
-            r#"[{"ticker":"ABC","metric":"capex_to_ocf","fiscal_period":"FY2023",
-            "disclosed_at_date":"2024-02-29","source_ref":"report","value":0.50000000000000000001,
-            "source_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]"#,
-        )?;
+        store::write_json_atomic(&file, &rows)?;
         let report = run(
             &p,
             &format!("monitor check ABC --input-file {}", file.display()),
