@@ -1055,17 +1055,22 @@ fn evaluate_equity_option(
     };
 
     let bps_div = Decimal::from(BPS_DIVISOR);
-    let init_fee = (entry_capital * inp.entry_fee_bps / bps_div) + inp.entry_fee_flat_usd;
-    if init_fee >= entry_capital {
-        return Ok(OptionOutcome::Incomplete {
-            starting_capital_usd: starting_capital,
-            gross_contributed_capital_usd: gross_contributed,
-            net_contributed_capital_usd: net_contributed,
-            data_gaps: vec![format!("entry_fee_exceeds_capital:{ticker}")],
-        });
+    let mut shares = Decimal::ZERO;
+    let mut total_fees = Decimal::ZERO;
+    // A withdrawal can exhaust waiting cash before the first hit. Later orders still apply.
+    if entry_capital > Decimal::ZERO {
+        let init_fee = (entry_capital * inp.entry_fee_bps / bps_div) + inp.entry_fee_flat_usd;
+        if init_fee >= entry_capital {
+            return Ok(OptionOutcome::Incomplete {
+                starting_capital_usd: starting_capital,
+                gross_contributed_capital_usd: gross_contributed,
+                net_contributed_capital_usd: net_contributed,
+                data_gaps: vec![format!("entry_fee_exceeds_capital:{ticker}")],
+            });
+        }
+        shares = (entry_capital - init_fee) / sp;
+        total_fees = init_fee;
     }
-    let mut shares = (entry_capital - init_fee) / sp;
-    let mut total_fees = init_fee;
     let mut lifetime_dividends_received = Decimal::ZERO;
     let mut available_dividend_cash = Decimal::ZERO;
     let mut div_idx = 0usize;

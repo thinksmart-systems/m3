@@ -870,6 +870,54 @@ fn first_verified_hit_uses_actual_price_and_date_and_exports_provenance() -> Res
 }
 
 #[test]
+fn empty_first_hit_skips_purchase_and_allows_later_funded_entry() -> Result<()> {
+    let (paths, mut req) = audit_fixture(false)?;
+    req.inputs.cashflows.push(CashflowEvent {
+        date: "2025-01-02".into(),
+        amount_usd: -req.capital_amount_usd,
+        note: None,
+    });
+    let asset = req.inputs.assets.get_mut("COST").context("asset")?;
+    asset.price_path = BTreeMap::from([
+        ("2025-01-03".into(), Decimal::from(39)),
+        ("2025-01-04".into(), Decimal::from(50)),
+        ("2025-01-05".into(), Decimal::from(35)),
+    ]);
+
+    let empty = compare_four_way_capital(&paths, &req)?;
+    assert!(
+        matches!(empty.options[1].outcome, OptionOutcome::Complete {
+            shares_held: Some(shares), fees_paid_usd, ending_value_usd, ..
+        } if shares.is_zero() && fees_paid_usd.is_zero() && ending_value_usd.is_zero()),
+        "{:?}",
+        empty.options[1].outcome
+    );
+
+    // Only the funded purchase on Jan 5 incurs a flat fee.
+    req.inputs
+        .assets
+        .get_mut("COST")
+        .context("asset")?
+        .entry_fee_flat_usd = Decimal::from(5);
+    req.inputs.cashflows.push(CashflowEvent {
+        date: "2025-01-04".into(),
+        amount_usd: Decimal::from(355),
+        note: None,
+    });
+    let funded = compare_four_way_capital(&paths, &req)?;
+    assert!(
+        matches!(funded.options[1].outcome, OptionOutcome::Complete {
+            shares_held: Some(shares), fees_paid_usd, ending_value_usd, ..
+        } if shares == Decimal::from(10) && fees_paid_usd == Decimal::from(5)
+            && ending_value_usd == Decimal::from(1_200)),
+        "{:?}",
+        funded.options[1].outcome
+    );
+    fs::remove_dir_all(paths.repo_root)?;
+    Ok(())
+}
+
+#[test]
 fn delayed_entry_accounts_for_waiting_cash_and_only_credits_dividends_after_entry() -> Result<()> {
     let (paths, mut req) = audit_fixture(false)?;
     req.inputs.cash.annual_yield_pct = Decimal::from(365);
