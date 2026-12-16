@@ -58,6 +58,7 @@ fn run_gui() -> std::process::ExitCode {
             app_id: "systems.thinksmart.m3".to_owned(),
             size: (1380, 880),
             keep_alive_on_close: true,
+            background: std::env::var("M3_NSH_BACKGROUND").as_deref() == Ok("1"),
             ..Default::default()
         },
     )
