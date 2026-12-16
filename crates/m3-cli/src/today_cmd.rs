@@ -218,13 +218,13 @@ fn cmd_today_record_coverage(paths: &WorkspacePaths, args: &[String]) -> Result<
 
     let record = today_review::record_company_coverage(
         paths,
-        CompanySourceCoverage {
+        CompanySourceCoverage::new(
             ticker,
             source,
             checked_through_date,
-            checked_at_ms: store::now_ms(),
+            store::now_ms(),
             status,
-        },
+        ),
     )?;
 
     Ok(json!({

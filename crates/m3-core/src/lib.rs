@@ -52,6 +52,7 @@ pub mod research;
 pub mod starter;
 pub mod storage;
 pub mod store;
+pub mod sync_review_hook;
 pub mod today_review;
 pub mod understanding;
 pub mod understanding_evidence;

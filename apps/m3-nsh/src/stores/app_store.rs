@@ -2587,62 +2587,14 @@ impl AppStore {
             .to_owned(),
         );
         let root = self.paths.get_untracked().repo_root;
+        let started_root = root.clone();
         run_blocking_result(
             move || {
                 let paths = WorkspacePaths::from_root(root);
-                store::sync_all(&paths, None, false).map_err(|e| format!("{e:#}"))
+                super::sync_review_bridge::run_sync_with_review_hook(&paths)
             },
             move |res| {
-                self.sync_running.set(false);
-                self.sync_stage.set(None);
-                self.sync_progress.set(None);
-                let l = self.lang.get_untracked();
-                match res {
-                    Ok(status) => {
-                        let failed: Vec<&str> = status
-                            .tickers
-                            .iter()
-                            .filter(|t| t.error.is_some())
-                            .map(|t| t.ticker.as_str())
-                            .collect();
-                        self.reload_from_disk();
-                        if failed.is_empty() {
-                            self.set_info_notice(match l {
-                                UiLang::Zh => {
-                                    format!("同步完成 · 已更新 {} 家标的", status.tickers.len())
-                                }
-                                UiLang::En => {
-                                    format!(
-                                        "Sync complete · updated {} holdings",
-                                        status.tickers.len()
-                                    )
-                                }
-                            });
-                        } else {
-                            self.set_error_notice(format!(
-                                "{}: {}",
-                                l.t(
-                                    "部分标的同步异常（已保留旧缓存）",
-                                    "Partial sync errors (cached data preserved)"
-                                ),
-                                failed.join(", ")
-                            ));
-                        }
-                        if self.pending_progressive_l0_after_sync.get_untracked() {
-                            self.pending_progressive_l0_after_sync.set(false);
-                            let l0_empty = self.universe_summary.with_untracked(|s| {
-                                s.as_ref().is_none_or(|u| u.total_companies == 0)
-                            });
-                            if l0_empty {
-                                self.start_universe_sync(false);
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        self.pending_progressive_l0_after_sync.set(false);
-                        self.set_error_notice(format!("{}: {err}", l.t("同步失败", "Sync failed")));
-                    }
-                }
+                super::sync_review_bridge::apply_sync_completion(self, &started_root, res);
             },
         );
     }

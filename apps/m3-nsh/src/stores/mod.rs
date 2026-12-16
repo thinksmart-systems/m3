@@ -7,6 +7,7 @@ pub mod disagreement_store;
 pub mod discovery_store;
 pub mod m2_store;
 pub mod monitor_store;
+pub mod sync_review_bridge;
 pub mod types;
 
 pub use app_store::{AppStore, use_app_store};
