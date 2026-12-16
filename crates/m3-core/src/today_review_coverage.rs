@@ -81,6 +81,36 @@ pub struct CompanySourceCoverage {
     /// Wall-clock timestamp (epoch ms) when this check completed.
     pub checked_at_ms: u64,
     pub status: CompanyCoverageStatus,
+    /// Wall-clock timestamp (epoch ms) of the last `Complete` check for this `(ticker, source)`.
+    /// Preserved across subsequent `PartialFailure` recordings so retry/offline errors never erase
+    /// the last verified timestamp.
+    #[serde(default)]
+    pub last_success_ms: Option<u64>,
+    /// Calendar date (`YYYY-MM-DD`) of the last `Complete` check for this `(ticker, source)`.
+    #[serde(default)]
+    pub last_success_through_date: Option<String>,
+}
+
+impl CompanySourceCoverage {
+    /// Constructs a coverage entry; `record_company_coverage` populates or preserves
+    /// `last_success_ms` and `last_success_through_date` atomically under the coverage lock.
+    pub fn new(
+        ticker: impl Into<String>,
+        source: CoverageSource,
+        checked_through_date: impl Into<String>,
+        checked_at_ms: u64,
+        status: CompanyCoverageStatus,
+    ) -> Self {
+        Self {
+            ticker: ticker.into(),
+            source,
+            checked_through_date: checked_through_date.into(),
+            checked_at_ms,
+            status,
+            last_success_ms: None,
+            last_success_through_date: None,
+        }
+    }
 }
 
 /// Durable per-company, per-source coverage ledger persisted at `workbench/today_coverage.json`.
@@ -213,6 +243,26 @@ pub fn record_company_coverage(
     with_coverage_lock(paths, || {
         let mut ledger = load_company_coverage(paths)?;
         let key = coverage_key(&entry.ticker, entry.source);
+        match &entry.status {
+            CompanyCoverageStatus::Complete => {
+                entry.last_success_ms = Some(entry.checked_at_ms);
+                entry.last_success_through_date = Some(entry.checked_through_date.clone());
+            }
+            CompanyCoverageStatus::PartialFailure { .. } => {
+                let prior = ledger.entries.get(&key);
+                entry.last_success_ms = prior.and_then(|p| {
+                    p.last_success_ms.or_else(|| {
+                        (p.status == CompanyCoverageStatus::Complete).then_some(p.checked_at_ms)
+                    })
+                });
+                entry.last_success_through_date = prior.and_then(|p| {
+                    p.last_success_through_date.clone().or_else(|| {
+                        (p.status == CompanyCoverageStatus::Complete)
+                            .then(|| p.checked_through_date.clone())
+                    })
+                });
+            }
+        }
         ledger.entries.insert(key, entry.clone());
         let path = today_coverage_path(paths);
         write_json_atomic(&path, &ledger)?;

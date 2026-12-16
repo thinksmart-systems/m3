@@ -1195,24 +1195,24 @@ fn a3_per_company_coverage_15_of_15_reaches_all_quiet_verified() -> Result<()> {
     for ticker in &tickers {
         let _ = record_company_coverage(
             &paths,
-            CompanySourceCoverage {
-                ticker: ticker.clone(),
-                source: CoverageSource::SecFilingEvents,
-                checked_through_date: "2033-05-18".to_owned(),
-                checked_at_ms: now - 60_000,
-                status: CompanyCoverageStatus::Complete,
-            },
+            CompanySourceCoverage::new(
+                ticker.clone(),
+                CoverageSource::SecFilingEvents,
+                "2033-05-18",
+                now - 60_000,
+                CompanyCoverageStatus::Complete,
+            ),
         )?;
     }
     let _ = record_company_coverage(
         &paths,
-        CompanySourceCoverage {
-            ticker: "CMP01".to_owned(),
-            source: CoverageSource::DailyPrice,
-            checked_through_date: "2033-05-18".to_owned(),
-            checked_at_ms: now - 30_000,
-            status: CompanyCoverageStatus::Complete,
-        },
+        CompanySourceCoverage::new(
+            "CMP01",
+            CoverageSource::DailyPrice,
+            "2033-05-18",
+            now - 30_000,
+            CompanyCoverageStatus::Complete,
+        ),
     )?;
 
     let queue = build_today_review_from_workspace(&paths, now)?;
@@ -1250,13 +1250,13 @@ fn a3_per_company_coverage_14_of_15_and_1_partial_failure_names_only_failed_comp
         };
         let _ = record_company_coverage(
             &paths,
-            CompanySourceCoverage {
-                ticker: ticker.clone(),
-                source: CoverageSource::SecFilingEvents,
-                checked_through_date: "2033-05-18".to_owned(),
-                checked_at_ms: now - 60_000,
+            CompanySourceCoverage::new(
+                ticker.clone(),
+                CoverageSource::SecFilingEvents,
+                "2033-05-18",
+                now - 60_000,
                 status,
-            },
+            ),
         )?;
     }
 
@@ -1308,13 +1308,13 @@ fn a3_per_company_coverage_survives_cache_cleanup_and_backup_restore() -> Result
     for ticker in &tickers {
         let _ = record_company_coverage(
             &paths,
-            CompanySourceCoverage {
-                ticker: ticker.clone(),
-                source: CoverageSource::SecFilingEvents,
-                checked_through_date: "2033-05-18".to_owned(),
-                checked_at_ms: now - 30_000,
-                status: CompanyCoverageStatus::Complete,
-            },
+            CompanySourceCoverage::new(
+                ticker.clone(),
+                CoverageSource::SecFilingEvents,
+                "2033-05-18",
+                now - 30_000,
+                CompanyCoverageStatus::Complete,
+            ),
         )?;
     }
 
@@ -1392,23 +1392,23 @@ fn a3_stale_through_date_and_corrupt_duckdb_never_claim_all_quiet() -> Result<()
     let _ = seed_n_watchlist_companies(&stale_paths, 2)?;
     let _ = record_company_coverage(
         &stale_paths,
-        CompanySourceCoverage {
-            ticker: "CMP01".to_owned(),
-            source: CoverageSource::SecFilingEvents,
-            checked_through_date: "2033-05-18".to_owned(),
-            checked_at_ms: now - 10_000,
-            status: CompanyCoverageStatus::Complete,
-        },
+        CompanySourceCoverage::new(
+            "CMP01",
+            CoverageSource::SecFilingEvents,
+            "2033-05-18",
+            now - 10_000,
+            CompanyCoverageStatus::Complete,
+        ),
     )?;
     let _ = record_company_coverage(
         &stale_paths,
-        CompanySourceCoverage {
-            ticker: "CMP02".to_owned(),
-            source: CoverageSource::SecFilingEvents,
-            checked_through_date: "2020-01-01".to_owned(),
-            checked_at_ms: now - 10_000,
-            status: CompanyCoverageStatus::Complete,
-        },
+        CompanySourceCoverage::new(
+            "CMP02",
+            CoverageSource::SecFilingEvents,
+            "2020-01-01",
+            now - 10_000,
+            CompanyCoverageStatus::Complete,
+        ),
     )?;
     let q_stale = build_today_review_from_workspace(&stale_paths, now)?;
     assert!(
@@ -1439,13 +1439,13 @@ fn a3_stale_through_date_and_corrupt_duckdb_never_claim_all_quiet() -> Result<()
     for ticker in &tickers {
         let _ = record_company_coverage(
             &corrupt_paths,
-            CompanySourceCoverage {
-                ticker: ticker.clone(),
-                source: CoverageSource::SecFilingEvents,
-                checked_through_date: "2033-05-18".to_owned(),
-                checked_at_ms: now - 10_000,
-                status: CompanyCoverageStatus::Complete,
-            },
+            CompanySourceCoverage::new(
+                ticker.clone(),
+                CoverageSource::SecFilingEvents,
+                "2033-05-18",
+                now - 10_000,
+                CompanyCoverageStatus::Complete,
+            ),
         )?;
     }
     let db_path = corrupt_paths.lake_db_path();
