@@ -9,6 +9,10 @@ use crate::{
 
 #[path = "operating_monitor_provenance.rs"]
 pub(crate) mod provenance;
+pub use provenance::{
+    SOURCE_EVIDENCE_MISSING_PREFIX, verify_all_persisted_challenge_sources,
+    verify_challenge_source_on_disk,
+};
 
 mod serde_decimal_str {
     use super::parse_decimal_token;
@@ -190,10 +194,10 @@ pub enum OperatingConditionVerdict {
 pub struct OperatingConditionResult {
     pub condition_id: String,
     pub verdict: OperatingConditionVerdict,
-    /// Populated when `linked_judgment_version` is no longer the active confirmed eligible
-    /// judgment (revoked or superseded); stale links never mutate or pause a newer plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale_judgment_link_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserved_evidence_ref: Option<String>,
 }
 
 /// Append-only persisted record of a `PremiseChallenged` verdict so historical challenges
@@ -204,6 +208,8 @@ pub struct ChallengedVerdictRecord {
     pub condition_id: String,
     pub checked_at_ms: u64,
     pub verdict: OperatingConditionVerdict,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserved_evidence_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,7 +255,7 @@ pub(crate) fn directory(paths: &WorkspacePaths) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn reports_directory(paths: &WorkspacePaths) -> Result<PathBuf> {
+pub(crate) fn reports_directory(paths: &WorkspacePaths) -> Result<PathBuf> {
     let dir = directory(paths)?.join("reports");
     guarded(&dir, true)?;
     Ok(dir)
@@ -307,6 +313,7 @@ fn persist_latest_operating_report(
                     condition_id: res.condition_id.clone(),
                     checked_at_ms: prior.checked_at_ms,
                     verdict: res.verdict.clone(),
+                    preserved_evidence_ref: res.preserved_evidence_ref.clone(),
                 };
                 if res.stale_judgment_link_note.is_none() {
                     active
@@ -338,6 +345,7 @@ fn persist_latest_operating_report(
                     condition_id: res.condition_id.clone(),
                     checked_at_ms: report.checked_at_ms,
                     verdict: res.verdict.clone(),
+                    preserved_evidence_ref: res.preserved_evidence_ref.clone(),
                 };
                 if res.stale_judgment_link_note.is_none() {
                     active_challenges.insert(res.condition_id.clone(), rec.clone());
@@ -558,11 +566,17 @@ fn evaluate(
     ticker: &str,
     condition: &OperatingCondition,
     series: Option<&Series<'_>>,
-) -> OperatingConditionVerdict {
+    archive_on_verify: bool,
+) -> (OperatingConditionVerdict, Option<String>) {
     use OperatingConditionVerdict::*;
-    let manual = |reason: &str| NeedsManualVerification {
-        missing_metric: condition.metric.clone(),
-        reason: reason.into(),
+    let manual = |reason: &str| {
+        (
+            NeedsManualVerification {
+                missing_metric: condition.metric.clone(),
+                reason: reason.into(),
+            },
+            None,
+        )
     };
     if condition.check_mode == ConditionCheckMode::ManualFilingRead {
         return manual(&format!(
@@ -574,9 +588,11 @@ fn evaluate(
     let Some((&latest_period, latest)) = rows.next() else {
         return manual("metric not disclosed as of check date");
     };
-    if let Err(reason) = provenance.verify_observation(paths, ticker, latest) {
-        return manual(&reason);
-    }
+    let latest_preserved =
+        match provenance.verify_observation(paths, ticker, latest, archive_on_verify) {
+            Ok(p) => p,
+            Err(reason) => return manual(&reason),
+        };
     let Some(observed_value) = latest.value else {
         return manual("latest value missing");
     };
@@ -613,7 +629,9 @@ fn evaluate(
                 if !period.follows(previous) {
                     return manual("gap in fiscal history");
                 }
-                if let Err(reason) = provenance.verify_observation(paths, ticker, row) {
+                if let Err(reason) =
+                    provenance.verify_observation(paths, ticker, row, archive_on_verify)
+                {
                     return manual(&reason);
                 }
                 let Some(prior) = row.value else {
@@ -634,18 +652,24 @@ fn evaluate(
     };
     let evidence_ref = latest.source_ref.clone();
     if challenged {
-        PremiseChallenged {
-            prior_assumption: condition.description.clone(),
-            observed_value,
-            threshold: condition.threshold,
-            evidence_ref,
-            source_sha256: latest.source_sha256.clone(),
-        }
+        (
+            PremiseChallenged {
+                prior_assumption: condition.description.clone(),
+                observed_value,
+                threshold: condition.threshold,
+                evidence_ref,
+                source_sha256: latest.source_sha256.clone(),
+            },
+            latest_preserved,
+        )
     } else {
-        Intact {
-            observed_value,
-            evidence_ref,
-        }
+        (
+            Intact {
+                observed_value,
+                evidence_ref,
+            },
+            latest_preserved,
+        )
     }
 }
 
@@ -676,12 +700,13 @@ pub fn evaluate_operating_conditions_with_options(
         if condition.check_mode == ConditionCheckMode::RecordOnly {
             continue;
         }
-        let verdict = evaluate(
+        let (verdict, preserved_evidence_ref) = evaluate(
             paths,
             &provenance_index,
             &ticker,
             &condition,
             all.get(&condition.metric),
+            pause_plan_on_challenge,
         );
         let stale_judgment_link_note = condition.linked_judgment_version.and_then(|ver| {
             let still_active = understanding_rec
@@ -708,6 +733,7 @@ pub fn evaluate_operating_conditions_with_options(
             condition_id: condition.condition_id,
             verdict,
             stale_judgment_link_note,
+            preserved_evidence_ref,
         });
     }
     let paused_plan_version = if pause_plan_on_challenge && !challenged.is_empty() {
@@ -743,52 +769,7 @@ pub(crate) mod tests {
 
     const NOW: u64 = 1_735_689_600_000; // 2025-01-01 UTC
 
-    fn seed_verified_evidence(
-        paths: &WorkspacePaths,
-        ticker: &str,
-        raw_sha256: &str,
-    ) -> Result<String> {
-        let report = crate::model::MungerReport {
-            schema_version: crate::calculator::REPORT_SCHEMA_VERSION,
-            computed_at_ms: NOW,
-            ticker: ticker.to_ascii_uppercase(),
-            name: format!("{ticker} Corp."),
-            bucket: crate::model::Bucket::Core,
-            source: crate::model::DataSource::SecEdgar,
-            cik: None,
-            currency: "USD".into(),
-            circle: "Test".into(),
-            too_hard_reason: None,
-            assumptions: crate::model::ValuationAssumptions {
-                multiple_low: Decimal::from(15),
-                multiple_high: Decimal::from(18),
-                target_return_pct: Decimal::from(10),
-                expected_growth_pct: Decimal::from(6),
-                strike_price_override: None,
-            },
-            price: None,
-            raw_sha256: Some(raw_sha256.to_owned()),
-            latest_filing_end: Some("2024-12-31".into()),
-            annual_rows: Vec::new(),
-            ttm_row: None,
-            latest_ytd: None,
-            roic_5y_avg_pct: None,
-            roic_5y_stddev_pct: None,
-            gross_margin_5y_avg_pct: None,
-            gross_margin_5y_stddev_pct: None,
-            share_change_3y_pct: None,
-            share_change_5y_pct: None,
-            net_debt: None,
-            net_debt_to_owner_earnings: None,
-            fy_valuation: None,
-            ttm_valuation: None,
-            warnings: Vec::new(),
-            status: crate::model::StrikeZoneStatus::Wait,
-            provenance_summary: Vec::new(),
-        };
-        let snap = crate::evidence_snapshot::capture_evidence_snapshot(paths, &report)?;
-        Ok(snap.snapshot_id)
-    }
+    use provenance::seed_verified_evidence;
 
     pub(crate) fn workspace() -> Result<WorkspacePaths> {
         let paths = WorkspacePaths::from_root(store::atomic_temp_path(

@@ -392,13 +392,15 @@ pub(crate) fn build_plan_trigger_item(
         new_evidence,
         price_vs_willing: price_summary,
         plan_paused_for_review: paused,
+        source_evidence_missing: false,
+        source_evidence_warning: None,
         resolution,
     })
 }
 
 /// Collision-free encoding of `condition_id` into a canonical `item_key` `source_id` segment
 /// (escapes `%` and `:` bijectively so e.g. `renewal:drop` and `renewal_drop` never collide).
-fn encode_condition_source_id(condition_id: &str) -> String {
+pub(crate) fn encode_condition_source_id(condition_id: &str) -> String {
     let mut out = String::with_capacity(condition_id.len());
     for ch in condition_id.chars() {
         match ch {
@@ -569,7 +571,7 @@ pub(crate) fn load_operating_monitor_signals(
             .map(|h| h.current_version)
             .unwrap_or(0);
         for record in report.active_challenges.values() {
-            if let Some(sig) = challenged_verdict_to_signal(
+            if let Some(mut sig) = challenged_verdict_to_signal(
                 ticker,
                 &record.condition_id,
                 record.checked_at_ms,
@@ -582,6 +584,11 @@ pub(crate) fn load_operating_monitor_signals(
                 current_jv,
                 current_pv,
             ) {
+                if let Err(missing_warning) =
+                    operating_monitor::verify_challenge_source_on_disk(paths, ticker, record)
+                {
+                    sig.missing_fields.push(missing_warning);
+                }
                 signals.push(sig);
             }
         }

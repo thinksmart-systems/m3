@@ -486,6 +486,8 @@ pub(super) fn evaluate_active_waits(
                         new_evidence: Some(evidence),
                         price_vs_willing: None,
                         plan_paused_for_review: has_active_plan,
+                        source_evidence_missing: false,
+                        source_evidence_warning: None,
                         resolution,
                     });
                 if !already_handled {

@@ -263,6 +263,10 @@ pub struct TodayReviewItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_vs_willing: Option<PriceVsWillingSummary>,
     pub plan_paused_for_review: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_evidence_missing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_evidence_warning: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<ReviewResolutionRecord>,
 }
@@ -927,6 +931,13 @@ pub fn build_today_review_queue(
             .and_then(|h| h.versions.last())
             .is_some();
 
+        let source_evidence_warning = filing
+            .missing_fields
+            .iter()
+            .find(|m| m.starts_with(crate::operating_monitor::SOURCE_EVIDENCE_MISSING_PREFIX))
+            .cloned();
+        let source_evidence_missing = source_evidence_warning.is_some();
+
         dedup_items
             .entry(item_key.clone())
             .or_insert(TodayReviewItem {
@@ -943,6 +954,8 @@ pub fn build_today_review_queue(
                 new_evidence: Some(filing.new_evidence),
                 price_vs_willing: None,
                 plan_paused_for_review: is_open_operating_change && has_active_plan,
+                source_evidence_missing,
+                source_evidence_warning,
                 resolution,
             });
     }
@@ -983,6 +996,8 @@ pub fn build_today_review_queue(
                         new_evidence: Some(reason),
                         price_vs_willing: None,
                         plan_paused_for_review: false,
+                        source_evidence_missing: false,
+                        source_evidence_warning: None,
                         resolution,
                     });
             }
@@ -1045,6 +1060,8 @@ pub fn build_today_review_queue(
                     new_evidence: Some(reason.to_owned()),
                     price_vs_willing: None,
                     plan_paused_for_review: held,
+                    source_evidence_missing: false,
+                    source_evidence_warning: None,
                     resolution,
                 });
         } else if let Some(item) =
@@ -1094,6 +1111,8 @@ pub fn build_today_review_queue(
                 new_evidence: Some(next_q.to_owned()),
                 price_vs_willing: None,
                 plan_paused_for_review: false,
+                source_evidence_missing: false,
+                source_evidence_warning: None,
                 resolution,
             });
     }
@@ -1119,6 +1138,8 @@ pub fn build_today_review_queue(
                 new_evidence: Some(cand.summary.clone()),
                 price_vs_willing: None,
                 plan_paused_for_review: false,
+                source_evidence_missing: false,
+                source_evidence_warning: None,
                 resolution,
             });
     }
