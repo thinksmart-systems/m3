@@ -311,6 +311,18 @@ pub fn count_circle_tray_badges(
     (active_alerts, strike_hits)
 }
 
+/// Returns `true` when `M3_NSH_BACKGROUND=1` requests non-intrusive background launch.
+pub fn is_background_launch() -> bool {
+    std::env::var("M3_NSH_BACKGROUND").as_deref() == Ok("1")
+}
+
+/// Decides whether the reactive tray effect should apply Dock visibility/activation.
+/// On initial startup in background mode, skips activation so `M3_NSH_BACKGROUND=1`
+/// does not steal foreground focus; subsequent hide/reopen transitions still apply.
+fn should_apply_dock_visibility(is_initial: bool, open: bool, background: bool) -> bool {
+    !(is_initial && open && background)
+}
+
 /// Shows (`Regular`) or hides (`Accessory`) the macOS Dock icon while keeping the tray-resident app alive.
 pub fn set_macos_dock_visible(visible: bool) {
     #[cfg(target_os = "macos")]
@@ -366,8 +378,13 @@ pub fn bind_live_system_tray(store: AppStore, main_open: Signal<bool>) {
         return;
     }
 
+    let initial = std::cell::Cell::new(true);
     effect(move || {
-        set_macos_dock_visible(main_open.get());
+        let open = main_open.get();
+        if !should_apply_dock_visibility(initial.replace(false), open, is_background_launch()) {
+            return;
+        }
+        set_macos_dock_visible(open);
     });
 
     effect(move || {
@@ -787,4 +804,21 @@ pub fn show_company_context_menu(store: AppStore, ticker: String, at: Point<Poin
         }),
     ];
     drop(popup_menu_at(items, at));
+}
+
+#[cfg(test)]
+mod background_launch_tests {
+    use super::should_apply_dock_visibility;
+
+    #[test]
+    fn initial_background_launch_skips_startup_activation() {
+        assert!(!should_apply_dock_visibility(true, true, true));
+    }
+
+    #[test]
+    fn foreground_launch_and_subsequent_transitions_apply_dock_visibility() {
+        assert!(should_apply_dock_visibility(true, true, false));
+        assert!(should_apply_dock_visibility(false, false, true));
+        assert!(should_apply_dock_visibility(false, true, true));
+    }
 }
