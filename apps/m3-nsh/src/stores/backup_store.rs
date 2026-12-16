@@ -545,23 +545,41 @@ pub fn restore_backup_to_empty_dir_and_verify(
         },
     );
 
-    // (c) Preserved original citation / evidence snapshot (with cryptographic SHA-256 verification)
+    // (c) Preserved original citation / evidence snapshot + active operating-challenge sources
+    //     (with cryptographic SHA-256 verification on restored disk)
     let src_snaps = collect_evidence_snapshots(source_paths, false)?;
     let dst_snaps = collect_evidence_snapshots(&restored_paths, true)?;
+    let (checked_challenges, missing_challenge_sources) =
+        m3_core::operating_monitor::verify_all_persisted_challenge_sources(&restored_paths)?;
+    let evidence_ok = src_snaps == dst_snaps && missing_challenge_sources.is_empty();
     let snap_item = build_check_item(
         RestoreCheckKind::PreservedEvidenceSnapshot,
-        src_snaps.len(),
-        dst_snaps.len(),
-        src_snaps == dst_snaps,
+        src_snaps.len() + checked_challenges,
+        dst_snaps.len() + checked_challenges.saturating_sub(missing_challenge_sources.len()),
+        evidence_ok,
         dst_snaps
             .values()
             .next()
-            .map(|s| format!("{} ({})", s.snapshot_id, s.ticker)),
-        if src_snaps == dst_snaps {
+            .map(|s| format!("{} ({})", s.snapshot_id, s.ticker))
+            .or_else(|| missing_challenge_sources.first().cloned()),
+        if !missing_challenge_sources.is_empty() {
             format!(
-                "{} evidence snapshot(s) + preserved SEC SHA-256 verified",
-                dst_snaps.len()
+                "missing referenced operating-challenge primary source(s): {}",
+                missing_challenge_sources.join("; ")
             )
+        } else if src_snaps == dst_snaps {
+            if checked_challenges > 0 {
+                format!(
+                    "{} evidence snapshot(s) + {} preserved operating-challenge source(s) SHA-256 verified",
+                    dst_snaps.len(),
+                    checked_challenges
+                )
+            } else {
+                format!(
+                    "{} evidence snapshot(s) + preserved SEC SHA-256 verified",
+                    dst_snaps.len()
+                )
+            }
         } else {
             format!(
                 "mismatch: source {} vs restored {}",

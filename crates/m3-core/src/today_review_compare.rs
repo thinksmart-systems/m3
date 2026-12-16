@@ -163,6 +163,8 @@ pub struct TodayEvidenceComparison {
     #[serde(default)]
     pub evidence_snapshots: Vec<BoundEvidenceSnapshotMeta>,
     pub new_facts: NewFactSummary,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_evidence_missing: bool,
     #[serde(default)]
     pub evidence_gaps: Vec<String>,
 }
@@ -367,6 +369,28 @@ pub fn load_today_evidence_comparison(
         );
     }
 
+    let mut source_evidence_missing = item.source_evidence_missing;
+    if let Some(ref warn) = item.source_evidence_warning
+        && !evidence_gaps.iter().any(|g| g == warn)
+    {
+        evidence_gaps.push(warn.clone());
+    }
+    if item.category == ReviewCategory::OperatingChange
+        && let Ok(Some(report)) =
+            crate::operating_monitor::load_latest_operating_report(paths, &ticker)
+    {
+        for rec in report.active_challenges.values() {
+            if let Err(warn) =
+                crate::operating_monitor::verify_challenge_source_on_disk(paths, &ticker, rec)
+            {
+                source_evidence_missing = true;
+                if !evidence_gaps.iter().any(|g| g == &warn) {
+                    evidence_gaps.push(warn);
+                }
+            }
+        }
+    }
+
     Ok(TodayEvidenceComparison {
         item_key: item.item_key.clone(),
         ticker,
@@ -386,6 +410,7 @@ pub fn load_today_evidence_comparison(
             plan_paused_for_review: item.plan_paused_for_review,
             missing_verification_items,
         },
+        source_evidence_missing,
         evidence_gaps,
     })
 }
@@ -562,6 +587,8 @@ mod tests {
             new_evidence: Some("FY2026 10-K p.14 reports 83% mature-store renewal".to_owned()),
             price_vs_willing: None,
             plan_paused_for_review: true,
+            source_evidence_missing: false,
+            source_evidence_warning: None,
             resolution: None,
         };
 
