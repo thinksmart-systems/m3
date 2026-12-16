@@ -711,9 +711,61 @@ fn verify_raw_file_on_disk(paths: &WorkspacePaths, rel_path: &str, expected_sha:
     sha256_hex(&bytes) == expected_sha
 }
 
+fn snapshot_matches_ticker_and_sha(
+    snap: &evidence_snapshot::EvidenceSnapshot,
+    canonical_ticker: &str,
+    expected_sha: &str,
+) -> bool {
+    snap.ticker.trim().eq_ignore_ascii_case(canonical_ticker)
+        && (snap
+            .source_sha256
+            .as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case(expected_sha))
+            || snap
+                .content_sha256
+                .trim()
+                .eq_ignore_ascii_case(expected_sha)
+            || snap
+                .raw_sec_preserved_ref
+                .as_ref()
+                .is_some_and(|r| r.sha256.trim().eq_ignore_ascii_case(expected_sha)))
+}
+
+fn has_verified_snapshot_for_ticker_sha(
+    paths: &WorkspacePaths,
+    canonical_ticker: &str,
+    expected_sha: &str,
+) -> bool {
+    let dir = evidence_snapshot::evidence_snapshots_dir(paths);
+    let Ok(meta) = fs::symlink_metadata(&dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(snapshot_id) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Ok((snap, _)) = evidence_snapshot::load_verified_snapshot(paths, snapshot_id)
+            && snapshot_matches_ticker_and_sha(&snap, canonical_ticker, expected_sha)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Verifies whether the primary source artifact referenced by a persisted operating challenge is
 /// still present, readable, and SHA-256-intact on disk (checking protected `preserved_ref`,
-/// original `evidence_ref`, or verified `EvidenceSnapshot`).
+/// original `evidence_ref`, or verified `EvidenceSnapshot` via Path A1 or Path A2 SHA lookup).
 ///
 /// Returns `Err(explicit_warning)` when the referenced source file is missing or unreadable
 /// after cleanup/restore so Today, Compare, and BackupStore surface a prominent missing-source
@@ -731,23 +783,9 @@ pub(crate) fn verify_persisted_challenge_source(
 
     if ev_ref.starts_with("ev-") {
         if let Ok((snap, _)) = evidence_snapshot::load_verified_snapshot(paths, ev_ref)
-            && snap.ticker.trim().eq_ignore_ascii_case(&canonical_ticker)
+            && snapshot_matches_ticker_and_sha(&snap, &canonical_ticker, &expected_sha)
         {
-            let sha_ok = snap
-                .source_sha256
-                .as_deref()
-                .is_some_and(|s| s.trim().eq_ignore_ascii_case(&expected_sha))
-                || snap
-                    .content_sha256
-                    .trim()
-                    .eq_ignore_ascii_case(&expected_sha)
-                || snap
-                    .raw_sec_preserved_ref
-                    .as_ref()
-                    .is_some_and(|r| r.sha256.trim().eq_ignore_ascii_case(&expected_sha));
-            if sha_ok {
-                return Ok(());
-            }
+            return Ok(());
         }
     } else {
         if let Some(pres) = preserved_ref
@@ -762,6 +800,10 @@ pub(crate) fn verify_persisted_challenge_source(
         let canonical_preserved =
             format!("{PRESERVED_RAW_SEC_PREFIX}{canonical_ticker}-{expected_sha}.json");
         if verify_raw_file_on_disk(paths, &canonical_preserved, &expected_sha) {
+            return Ok(());
+        }
+        // Path A2 fallback: descriptive source_ref verified via ticker + SHA-256 snapshot lookup.
+        if has_verified_snapshot_for_ticker_sha(paths, &canonical_ticker, &expected_sha) {
             return Ok(());
         }
     }
@@ -1393,6 +1435,54 @@ mod tests {
         let _ = fs::remove_dir_all(&p.repo_root);
         let _ = fs::remove_dir_all(&backup_dir);
         let _ = fs::remove_dir_all(&restore_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn h2_descriptive_source_ref_backed_by_verified_snapshot_passes_disk_check() -> Result<()> {
+        let p = h1_workspace()?;
+        let sha = "e".repeat(64);
+        let _snap_id = seed_verified_evidence(&p, "QHMS", &sha)?;
+
+        // Path A2: descriptive source_ref (not `ev-...` and not a raw SEC path) backed by SHA-256
+        // of an intact verified EvidenceSnapshot.
+        verify_persisted_challenge_source(&p, "QHMS", "SEC 10-K FY2025", None, &sha)
+            .map_err(|e| anyhow::anyhow!(e))?;
+
+        let rec = crate::operating_monitor::ChallengedVerdictRecord {
+            condition_id: "gross_margin_floor".into(),
+            checked_at_ms: NOW_H1,
+            verdict: OperatingConditionVerdict::PremiseChallenged {
+                prior_assumption: "gross margin >= 35%".into(),
+                observed_value: Decimal::from(31),
+                threshold: Some(Decimal::from(35)),
+                evidence_ref: "SEC 10-K FY2025".into(),
+                source_sha256: sha,
+            },
+            preserved_evidence_ref: None,
+        };
+        let mut active = BTreeMap::new();
+        active.insert("gross_margin_floor".into(), rec.clone());
+        let report = crate::operating_monitor::OperatingMonitorReport {
+            ticker: "QHMS".into(),
+            checked_at_ms: NOW_H1,
+            results: vec![],
+            paused_plan_version: Some(1),
+            active_challenges: active,
+            challenged_history: vec![rec],
+        };
+        let reports_dir = crate::operating_monitor::reports_directory(&p)?;
+        fs::create_dir_all(&reports_dir)?;
+        store::write_json_atomic(&reports_dir.join("QHMS.json"), &report)?;
+
+        let (checked, missing) = verify_all_persisted_challenge_sources(&p)?;
+        assert_eq!(checked, 1);
+        assert!(
+            missing.is_empty(),
+            "expected Path A2 snapshot to verify cleanly, got {missing:?}"
+        );
+
+        let _ = fs::remove_dir_all(&p.repo_root);
         Ok(())
     }
 }

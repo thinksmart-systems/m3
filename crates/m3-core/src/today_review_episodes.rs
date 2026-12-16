@@ -400,7 +400,7 @@ pub(crate) fn build_plan_trigger_item(
 
 /// Collision-free encoding of `condition_id` into a canonical `item_key` `source_id` segment
 /// (escapes `%` and `:` bijectively so e.g. `renewal:drop` and `renewal_drop` never collide).
-fn encode_condition_source_id(condition_id: &str) -> String {
+pub(crate) fn encode_condition_source_id(condition_id: &str) -> String {
     let mut out = String::with_capacity(condition_id.len());
     for ch in condition_id.chars() {
         match ch {

@@ -380,6 +380,13 @@ pub fn load_today_evidence_comparison(
             crate::operating_monitor::load_latest_operating_report(paths, &ticker)
     {
         for rec in report.active_challenges.values() {
+            let matches_item = super::episodes::encode_condition_source_id(&rec.condition_id)
+                == item.source_id
+                && super::episodes::operating_challenge_revision(&rec.verdict).as_deref()
+                    == Some(item.source_revision.as_str());
+            if !matches_item {
+                continue;
+            }
             if let Err(warn) =
                 crate::operating_monitor::verify_challenge_source_on_disk(paths, &ticker, rec)
             {
@@ -637,6 +644,159 @@ mod tests {
         active_v2.plan_version = 2;
         assert!(verify_comparison_action_guard(&cmp, &active_v2).is_err());
         assert!(verify_comparison_action_guard(&cmp, &wrong_ticker_item).is_err());
+
+        let _ = fs::remove_dir_all(&paths.repo_root);
+        Ok(())
+    }
+
+    #[test]
+    fn comparison_missing_source_flag_is_scoped_to_selected_challenge() -> Result<()> {
+        let paths = temp_ws("compare-scoped-missing");
+        let _u1 = understanding::confirm_understanding(
+            &paths,
+            &understanding::ConfirmUnderstandingRequest {
+                ticker: "QHMS".into(),
+                expected_version: 0,
+                origin: understanding::JudgmentOrigin::HumanDirect,
+                understanding: understanding::UnderstandingLevel::Understood,
+                willing_to_own: understanding::OwnershipWillingness::Yes,
+                notes: understanding::SixQuestionNotes {
+                    how_it_makes_money: "membership".into(),
+                    why_customers_stay: "retention".into(),
+                    why_competitors_cant_replace: "scale".into(),
+                    where_cash_goes: "stores".into(),
+                    management_trust: "aligned".into(),
+                    falsification_facts: vec!["renewal < 85%".into()],
+                    ..understanding::SixQuestionNotes::default()
+                },
+                change_summary: "v1".into(),
+                evidence_snapshot_id: None,
+            },
+        )?;
+        let _v1 = valuation_plan::save_valuation_plan(
+            &paths,
+            &SaveValuationPlanRequest {
+                ticker: "QHMS".into(),
+                expected_version: 0,
+                scenarios: vec![ValuationScenarioInput {
+                    label: "base".into(),
+                    per_share_owner_earnings: Some(Decimal::from(5)),
+                    multiple: Some(Decimal::from(10)),
+                    assumptions_source: "FY2025 10-K".into(),
+                    maintenance_capex_note: None,
+                }],
+                waiting_plan: OwnerWaitingPlan {
+                    willing_price: Some(Decimal::from(40)),
+                    alert_price: Some(Decimal::from(44)),
+                    waiting_reason: "wait".into(),
+                    linked_judgment_version: Some(1),
+                    ..OwnerWaitingPlan::default()
+                },
+                formula_description: None,
+            },
+        )?;
+
+        // Seed one intact preserved file and one missing raw-cache reference.
+        let intact_rel = "data/munger/lake/raw/sec/preserved/QHMS-intact.json";
+        let intact_path = paths.repo_root.join(intact_rel);
+        fs::create_dir_all(intact_path.parent().context("parent")?)?;
+        let intact_bytes = br#"{"cik":"0000000001"}"#;
+        fs::write(&intact_path, intact_bytes)?;
+        let intact_sha = crate::latent::sha256_hex(intact_bytes);
+        let missing_sha = "b".repeat(64);
+
+        let intact_verdict =
+            crate::operating_monitor::OperatingConditionVerdict::PremiseChallenged {
+                prior_assumption: "renewal >= 85%".into(),
+                observed_value: Decimal::from(80),
+                threshold: Some(Decimal::from(85)),
+                evidence_ref: intact_rel.into(),
+                source_sha256: intact_sha,
+            };
+        let missing_verdict =
+            crate::operating_monitor::OperatingConditionVerdict::PremiseChallenged {
+                prior_assumption: "margin >= 20%".into(),
+                observed_value: Decimal::from(15),
+                threshold: Some(Decimal::from(20)),
+                evidence_ref: "data/munger/lake/raw/sec/CIK0000000001.json".into(),
+                source_sha256: missing_sha,
+            };
+        let mut active = std::collections::BTreeMap::new();
+        active.insert(
+            "cond_intact".into(),
+            crate::operating_monitor::ChallengedVerdictRecord {
+                condition_id: "cond_intact".into(),
+                checked_at_ms: 1_700_000_000_000,
+                verdict: intact_verdict.clone(),
+                preserved_evidence_ref: Some(intact_rel.into()),
+            },
+        );
+        active.insert(
+            "cond_missing".into(),
+            crate::operating_monitor::ChallengedVerdictRecord {
+                condition_id: "cond_missing".into(),
+                checked_at_ms: 1_700_000_000_000,
+                verdict: missing_verdict.clone(),
+                preserved_evidence_ref: None,
+            },
+        );
+        let report = crate::operating_monitor::OperatingMonitorReport {
+            ticker: "QHMS".into(),
+            checked_at_ms: 1_700_000_000_000,
+            results: vec![],
+            paused_plan_version: Some(1),
+            active_challenges: active,
+            challenged_history: vec![],
+        };
+        let reports_dir = crate::operating_monitor::reports_directory(&paths)?;
+        fs::create_dir_all(&reports_dir)?;
+        crate::store::write_json_atomic(&reports_dir.join("QHMS.json"), &report)?;
+
+        let intact_rev =
+            crate::today_review::episodes::operating_challenge_revision(&intact_verdict)
+                .context("intact rev")?;
+        let missing_rev =
+            crate::today_review::episodes::operating_challenge_revision(&missing_verdict)
+                .context("missing rev")?;
+
+        let make_item = |source_id: &str, source_rev: &str| TodayReviewItem {
+            item_key: format!("operating_change:QHMS:{source_id}:{source_rev}:jv1:pv1"),
+            category: ReviewCategory::OperatingChange,
+            ticker: "QHMS".into(),
+            source_id: source_id.into(),
+            source_revision: source_rev.into(),
+            judgment_version: 1,
+            plan_version: 1,
+            condition_outcome: ConditionCheckOutcome::Triggered,
+            headline: "test".into(),
+            prior_assumption: Some("assumption".into()),
+            new_evidence: Some("evidence".into()),
+            price_vs_willing: None,
+            plan_paused_for_review: true,
+            source_evidence_missing: false,
+            source_evidence_warning: None,
+            resolution: None,
+        };
+
+        // 1. Intact operating challenge must NOT inherit missing-source alert from sibling challenge.
+        let cmp_intact =
+            load_today_evidence_comparison(&paths, &make_item("cond_intact", &intact_rev))?;
+        assert!(!cmp_intact.source_evidence_missing);
+
+        // 2. Unrelated filing-generated OperatingChange must NOT inherit operating-monitor warning.
+        let cmp_filing = load_today_evidence_comparison(&paths, &make_item("10-K-2026", "rev1"))?;
+        assert!(!cmp_filing.source_evidence_missing);
+
+        // 3. The actual missing-source challenge MUST be flagged.
+        let cmp_missing =
+            load_today_evidence_comparison(&paths, &make_item("cond_missing", &missing_rev))?;
+        assert!(cmp_missing.source_evidence_missing);
+        assert!(
+            cmp_missing
+                .evidence_gaps
+                .iter()
+                .any(|g| { g.contains(crate::operating_monitor::SOURCE_EVIDENCE_MISSING_PREFIX) })
+        );
 
         let _ = fs::remove_dir_all(&paths.repo_root);
         Ok(())
