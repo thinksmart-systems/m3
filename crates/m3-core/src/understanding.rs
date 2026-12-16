@@ -30,9 +30,10 @@ use crate::domain_types::Ticker;
 use crate::evidence_snapshot;
 use crate::store::{self, WorkspacePaths};
 pub use crate::understanding_evidence::{
-    BoundExcerptRef, BoundPrimaryExcerpt, HistoricalJudgmentEvidence, JudgmentEvidenceSummary,
-    PlanBoundEvidence, carry_judgment_evidence_to_plan, load_understanding_version_evidence,
-    summarize_version_evidence, validate_bound_excerpts,
+    BoundExcerptRef, BoundPrimaryExcerpt, ExcerptVerificationStatus, HistoricalJudgmentEvidence,
+    JudgmentEvidenceSummary, PlanBoundEvidence, carry_judgment_evidence_to_plan,
+    load_understanding_version_evidence, summarize_version_evidence, validate_bound_excerpts,
+    validate_bound_excerpts_in_workspace, verify_excerpt_against_workspace,
 };
 
 /// Schema version for persisted `workbench/understanding/<TICKER>.json` files.
@@ -487,7 +488,7 @@ fn confirm_understanding_with_mode(
     );
     let canonical = Ticker::parse(&req.ticker).map_err(anyhow::Error::from)?;
     let ticker = canonical.as_str().to_owned();
-    let bound_excerpts = validate_bound_excerpts(&ticker, raw_excerpts)?;
+    let bound_excerpts = validate_bound_excerpts_in_workspace(paths, &ticker, raw_excerpts)?;
     let path = understanding_path(paths, &ticker)?;
 
     let explicit_snapshot = match req.evidence_snapshot_id.as_deref().map(str::trim) {

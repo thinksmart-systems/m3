@@ -18,4 +18,5 @@ pub mod today_review_panel;
 pub mod understanding_evidence_view;
 pub mod understanding_panel;
 pub mod universe;
+pub mod valuation_diff_view;
 pub mod valuation_panel;

@@ -25,31 +25,31 @@ use rust_decimal::Decimal;
 /// Strictly bound to `bound_ticker` and automatically reset whenever `selected_ticker` changes.
 /// `willing_price` is strictly owner-supplied and is NEVER auto-filled from scenario calculations.
 #[derive(Clone, Copy)]
-struct ValuationEditorState {
-    open: Signal<bool>,
-    bound_ticker: Signal<String>,
-    expected_version: Signal<u64>,
-    cons_oe: Signal<String>,
-    cons_mult: Signal<String>,
-    cons_source: Signal<String>,
-    base_oe: Signal<String>,
-    base_mult: Signal<String>,
-    base_source: Signal<String>,
-    willing_price: Signal<String>,
-    alert_price: Signal<String>,
-    waiting_reason: Signal<String>,
-    preserved_expires_at_ms: Signal<Option<u64>>,
-    preserved_needs_review: Signal<bool>,
-    clear_pause_confirmed: Signal<bool>,
-    preserved_cons_capex_note: Signal<Option<String>>,
-    preserved_base_capex_note: Signal<Option<String>>,
+pub(crate) struct ValuationEditorState {
+    pub(crate) open: Signal<bool>,
+    pub(crate) bound_ticker: Signal<String>,
+    pub(crate) expected_version: Signal<u64>,
+    pub(crate) cons_oe: Signal<String>,
+    pub(crate) cons_mult: Signal<String>,
+    pub(crate) cons_source: Signal<String>,
+    pub(crate) base_oe: Signal<String>,
+    pub(crate) base_mult: Signal<String>,
+    pub(crate) base_source: Signal<String>,
+    pub(crate) willing_price: Signal<String>,
+    pub(crate) alert_price: Signal<String>,
+    pub(crate) waiting_reason: Signal<String>,
+    pub(crate) preserved_expires_at_ms: Signal<Option<u64>>,
+    pub(crate) preserved_needs_review: Signal<bool>,
+    pub(crate) clear_pause_confirmed: Signal<bool>,
+    pub(crate) preserved_cons_capex_note: Signal<Option<String>>,
+    pub(crate) preserved_base_capex_note: Signal<Option<String>>,
     preserved_extra_scenarios: Signal<Vec<ValuationScenarioInput>>,
-    submitting: Signal<bool>,
+    pub(crate) submitting: Signal<bool>,
     form_error: Signal<Option<String>>,
 }
 
 impl ValuationEditorState {
-    fn new(initial_ticker: &str) -> Self {
+    pub(crate) fn new(initial_ticker: &str) -> Self {
         Self {
             open: signal(false),
             bound_ticker: signal(initial_ticker.trim().to_ascii_uppercase()),
@@ -109,7 +109,7 @@ impl ValuationEditorState {
     ///
     /// Invariant: `willing_price` is seeded ONLY from `latest.waiting_plan.willing_price` and
     /// is NEVER populated from any scenario `reference_price`.
-    fn seed_from_history(self, ticker: &str, history: Option<&CompanyValuationHistory>) {
+    pub(crate) fn seed_from_history(self, ticker: &str, history: Option<&CompanyValuationHistory>) {
         let canonical = ticker.trim().to_ascii_uppercase();
         self.bound_ticker.set(canonical);
         self.expected_version
@@ -371,7 +371,7 @@ fn eligible_linked_judgment_version(record: Option<&CompanyUnderstandingRecord>)
     rec.history.last().map(|v| v.version)
 }
 
-fn submit_valuation_plan(store: AppStore, editor: ValuationEditorState) {
+pub(crate) fn submit_valuation_plan(store: AppStore, editor: ValuationEditorState) {
     if editor.submitting.get_untracked() {
         return;
     }
@@ -673,7 +673,8 @@ fn render_valuation_summary(store: AppStore, editor: ValuationEditorState) -> Vi
         return box_view;
     };
 
-    render_valuation_body(box_view, &hist, l)
+    let body = render_valuation_body(box_view, &hist, l);
+    crate::views::valuation_diff_view::append_valuation_revision_diff(body, &hist, l)
 }
 
 fn render_plan_status(status: &EvaluatedPlanStatus, l: UiLang) -> View {

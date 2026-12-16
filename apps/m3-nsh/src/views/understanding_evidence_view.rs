@@ -9,7 +9,7 @@ use m3_core::i18n::UiLang;
 use m3_core::store::{WorkspacePaths, now_ms};
 use m3_core::understanding::{
     self, BoundPrimaryExcerpt, CompanyUnderstandingRecord, ConfirmUnderstandingRequest,
-    UnderstandingVersion,
+    ExcerptVerificationStatus, UnderstandingVersion,
 };
 use nsh_core::prelude::*;
 
@@ -114,6 +114,20 @@ pub fn render_version_evidence_section(ver: &UnderstandingVersion, l: UiLang) ->
             .as_deref()
             .map(|s| s.chars().take(12).collect::<String>())
             .unwrap_or_else(|| "—".to_owned());
+        let provenance_badge = match ex.verification_status {
+            ExcerptVerificationStatus::VerifiedPrimarySource => badge_pill(
+                l.t("已核验原文", "Verified Primary"),
+                EMERALD_FG,
+                EMERALD_BG,
+                EMERALD_BORDER,
+            ),
+            ExcerptVerificationStatus::HumanEnteredExcerpt => badge_pill(
+                l.t("本人摘录", "Human Excerpt"),
+                GOLD_FG,
+                GOLD_BG,
+                GOLD_BORDER,
+            ),
+        };
         box_view = box_view.child(
             view()
                 .w_full()
@@ -126,13 +140,23 @@ pub fn render_version_evidence_section(ver: &UnderstandingVersion, l: UiLang) ->
                 .flex_col()
                 .gap(px(2.0))
                 .child(
-                    text(format!(
-                        "{} · {} · {} · sha256:{sha_short}",
-                        ex.form_type, ex.filing_period, ex.section_label
-                    ))
-                    .font_family(FONT_MONO_TERM)
-                    .text_size(px(TEXT_2XS))
-                    .text_color(rgb(INK_MUTED)),
+                    view()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            text(format!(
+                                "{} · {} · {} · sha256:{sha_short}",
+                                ex.form_type, ex.filing_period, ex.section_label
+                            ))
+                            .font_family(FONT_MONO_TERM)
+                            .text_size(px(TEXT_2XS))
+                            .text_color(rgb(INK_MUTED)),
+                        )
+                        .child(provenance_badge),
                 )
                 .child(
                     text(ex.excerpt_text.clone())

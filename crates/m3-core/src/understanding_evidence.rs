@@ -15,6 +15,22 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// Provenance verification status for a [`BoundPrimaryExcerpt`].
+///
+/// Distinguishes excerpts cryptographically verified against a local primary SEC filing or
+/// preserved raw SEC file (matching SHA-256 + verbatim substring) from excerpts manually entered
+/// or imported by the user without a matching local primary source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExcerptVerificationStatus {
+    /// Cryptographically verified against a local primary SEC filing / preserved raw SEC file
+    /// (matching 64-hex SHA-256 and verbatim substring).
+    VerifiedPrimarySource,
+    /// Manually entered or imported excerpt without a matching local primary SEC source.
+    #[default]
+    HumanEnteredExcerpt,
+}
+
 /// Immutable primary-source filing excerpt captured at P2 understanding sign-off.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoundPrimaryExcerpt {
@@ -29,6 +45,8 @@ pub struct BoundPrimaryExcerpt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_sha256: Option<String>,
     pub captured_at_ms: u64,
+    #[serde(default)]
+    pub verification_status: ExcerptVerificationStatus,
 }
 
 impl BoundPrimaryExcerpt {
@@ -57,6 +75,7 @@ impl BoundPrimaryExcerpt {
             source_url: ex.source_url.clone().filter(|s| !s.trim().is_empty()),
             source_sha256: ex.source_sha256.clone().filter(|s| !s.trim().is_empty()),
             captured_at_ms,
+            verification_status: ExcerptVerificationStatus::HumanEnteredExcerpt,
         })
     }
 
@@ -82,6 +101,8 @@ pub struct BoundExcerptRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_sha256: Option<String>,
     pub excerpt_sha256: String,
+    #[serde(default)]
+    pub verification_status: ExcerptVerificationStatus,
 }
 
 /// Explicit evidence presence and gap summary for an [`UnderstandingVersion`].
@@ -90,6 +111,8 @@ pub struct BoundExcerptRef {
 pub struct JudgmentEvidenceSummary {
     pub has_primary_evidence: bool,
     pub excerpt_count: usize,
+    #[serde(default)]
+    pub verified_excerpt_count: usize,
     pub has_evidence_snapshot: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_gap_note: Option<String>,
@@ -121,7 +144,134 @@ pub struct PlanBoundEvidence {
     pub evidence_gap_note: Option<String>,
 }
 
+const MAX_VERIFICATION_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn is_valid_nonzero_sha256(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() == 64
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        && trimmed.bytes().any(|b| b != b'0')
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn normalize_ws(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                out.push(' ');
+            }
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn scan_dir_for_verified_excerpt(
+    dir: &std::path::Path,
+    expected_sha_lower: &str,
+    normalized_excerpt: &str,
+    depth: usize,
+) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if scan_dir_for_verified_excerpt(
+                &entry.path(),
+                expected_sha_lower,
+                normalized_excerpt,
+                depth + 1,
+            ) {
+                return true;
+            }
+            continue;
+        }
+        if !meta.is_file() || meta.len() > MAX_VERIFICATION_FILE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        if sha256_hex(&bytes) != expected_sha_lower {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        if normalize_ws(&text).contains(normalized_excerpt)
+            || normalize_ws(&strip_html_tags(&text)).contains(normalized_excerpt)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Cryptographically checks whether `excerpt` matches a local primary SEC filing (under
+/// `lake/raw/filings/` or `lake/raw/sec/`, including `preserved/`) by both 64-hex SHA-256 and
+/// verbatim text containment. Returns [`ExcerptVerificationStatus::VerifiedPrimarySource`] only
+/// when both checks pass; otherwise returns [`ExcerptVerificationStatus::HumanEnteredExcerpt`].
+pub fn verify_excerpt_against_workspace(
+    paths: &WorkspacePaths,
+    excerpt: &BoundPrimaryExcerpt,
+) -> ExcerptVerificationStatus {
+    let Some(expected_sha) = excerpt
+        .source_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_valid_nonzero_sha256(s))
+    else {
+        return ExcerptVerificationStatus::HumanEnteredExcerpt;
+    };
+    let normalized_excerpt = normalize_ws(&excerpt.excerpt_text);
+    if normalized_excerpt.is_empty() {
+        return ExcerptVerificationStatus::HumanEnteredExcerpt;
+    }
+    let expected_lower = expected_sha.to_ascii_lowercase();
+    let roots = [
+        paths.lake_dir().join("raw/filings"),
+        paths.lake_raw_sec_dir(),
+    ];
+    for root in &roots {
+        if scan_dir_for_verified_excerpt(root, &expected_lower, &normalized_excerpt, 0) {
+            return ExcerptVerificationStatus::VerifiedPrimarySource;
+        }
+    }
+    ExcerptVerificationStatus::HumanEnteredExcerpt
+}
+
 /// Validates and normalizes `excerpts` before binding them to an understanding version for `ticker`.
+/// Without a workspace context, excerpts default to [`ExcerptVerificationStatus::HumanEnteredExcerpt`]
+/// unless verified via [`validate_bound_excerpts_in_workspace`].
 pub fn validate_bound_excerpts(
     expected_ticker: &str,
     excerpts: &[BoundPrimaryExcerpt],
@@ -152,9 +302,25 @@ pub fn validate_bound_excerpts(
             source_url: ex.source_url.clone().filter(|s| !s.trim().is_empty()),
             source_sha256: ex.source_sha256.clone().filter(|s| !s.trim().is_empty()),
             captured_at_ms: ex.captured_at_ms,
+            verification_status: ExcerptVerificationStatus::HumanEnteredExcerpt,
         });
     }
     Ok(out)
+}
+
+/// Validates `excerpts` and sets each excerpt's [`ExcerptVerificationStatus`] by cryptographically
+/// verifying its `source_sha256` and verbatim `excerpt_text` against local primary SEC filings in
+/// `paths`.
+pub fn validate_bound_excerpts_in_workspace(
+    paths: &WorkspacePaths,
+    expected_ticker: &str,
+    excerpts: &[BoundPrimaryExcerpt],
+) -> Result<Vec<BoundPrimaryExcerpt>> {
+    let mut normalized = validate_bound_excerpts(expected_ticker, excerpts)?;
+    for ex in &mut normalized {
+        ex.verification_status = verify_excerpt_against_workspace(paths, ex);
+    }
+    Ok(normalized)
 }
 
 /// Computes an explicit [`JudgmentEvidenceSummary`] for an [`UnderstandingVersion`].
@@ -162,6 +328,11 @@ pub fn validate_bound_excerpts(
 /// `evidence_gap_note` and `has_primary_evidence = false`.
 pub fn summarize_version_evidence(ver: &UnderstandingVersion) -> JudgmentEvidenceSummary {
     let excerpt_count = ver.bound_excerpts.len();
+    let verified_excerpt_count = ver
+        .bound_excerpts
+        .iter()
+        .filter(|e| e.verification_status == ExcerptVerificationStatus::VerifiedPrimarySource)
+        .count();
     let has_evidence_snapshot = ver
         .evidence_snapshot_id
         .as_deref()
@@ -185,6 +356,7 @@ pub fn summarize_version_evidence(ver: &UnderstandingVersion) -> JudgmentEvidenc
     JudgmentEvidenceSummary {
         has_primary_evidence,
         excerpt_count,
+        verified_excerpt_count,
         has_evidence_snapshot,
         evidence_gap_note,
     }
@@ -256,6 +428,7 @@ pub fn carry_judgment_evidence_to_plan(
             section_label: ex.section_label.clone(),
             source_sha256: ex.source_sha256.clone(),
             excerpt_sha256: ex.excerpt_sha256(),
+            verification_status: ex.verification_status,
         })
         .collect();
 
@@ -544,6 +717,7 @@ mod tests {
             source_url: None,
             source_sha256: Some("b".repeat(64)),
             captured_at_ms: 1_750_000_000_000,
+            verification_status: ExcerptVerificationStatus::HumanEnteredExcerpt,
         };
         let rec_v2 = confirm_understanding_with_excerpts(
             &paths,
@@ -602,13 +776,104 @@ mod tests {
                 .contains("Period One FY2024 membership renewal")
         );
         assert_eq!(restored_v1.bound_excerpts[0].source_sha256, expected_v1_sha);
+        assert_eq!(
+            restored_v1.bound_excerpts[0].verification_status,
+            ExcerptVerificationStatus::VerifiedPrimarySource
+        );
+        assert_eq!(restored_v1.summary.verified_excerpt_count, 1);
         assert!(restored_v1.summary.has_primary_evidence);
         assert!(restored_v1.summary.evidence_gap_note.is_none());
         evidence_snapshot::verify_evidence_snapshot(&restored_paths, &snap_v1.snapshot_id).unwrap();
 
+        let restored_v2 = load_understanding_version_evidence(&restored_paths, "COST", 2)
+            .unwrap()
+            .expect("v2 historical evidence survived");
+        assert_eq!(
+            restored_v2.bound_excerpts[0].verification_status,
+            ExcerptVerificationStatus::HumanEnteredExcerpt
+        );
+        assert_eq!(restored_v2.summary.verified_excerpt_count, 0);
+
         let _ = fs::remove_dir_all(&paths.repo_root);
         let _ = fs::remove_dir_all(&backup_dir);
         let _ = fs::remove_dir_all(&restored_root);
+    }
+
+    #[test]
+    fn h4_excerpt_provenance_distinguishes_verified_primary_from_human_entered_import() {
+        let paths = temp_ws("h4_provenance");
+        let cik = "0000909832";
+        let filing_dir = paths.lake_dir().join("raw/filings").join(cik);
+        fs::create_dir_all(&filing_dir).unwrap();
+        let raw_bytes = b"FORM 10-K\n\nITEM 1. BUSINESS\nVerified primary passage: membership fees represent over 70 percent of operating income.\n";
+        let real_sha = sha256_hex(raw_bytes);
+        fs::write(filing_dir.join("0000909832-25-000001.txt"), raw_bytes).unwrap();
+
+        let verified_input = BoundPrimaryExcerpt {
+            ticker: "COST".to_owned(),
+            filing_period: "2025-08-31".to_owned(),
+            form_type: "10-K".to_owned(),
+            section_label: "Item 1. Business".to_owned(),
+            excerpt_text: "membership fees represent over 70 percent of operating income."
+                .to_owned(),
+            surrounding_context: String::new(),
+            source_url: Some(
+                "https://www.sec.gov/Archives/edgar/data/909832/cost-2025.txt".to_owned(),
+            ),
+            source_sha256: Some(real_sha.clone()),
+            captured_at_ms: 1_750_000_000_000,
+            verification_status: ExcerptVerificationStatus::HumanEnteredExcerpt,
+        };
+        let tampered_text_input = BoundPrimaryExcerpt {
+            excerpt_text: "Manually altered claim that is NOT in the SEC filing.".to_owned(),
+            ..verified_input.clone()
+        };
+        let human_entered_input = BoundPrimaryExcerpt {
+            source_sha256: None,
+            excerpt_text: "Owner typed summary from analyst call notes.".to_owned(),
+            ..verified_input.clone()
+        };
+
+        let rec = confirm_understanding_with_excerpts(
+            &paths,
+            &ConfirmUnderstandingRequest {
+                ticker: "COST".to_owned(),
+                expected_version: 0,
+                origin: JudgmentOrigin::HumanDirect,
+                understanding: UnderstandingLevel::Understood,
+                willing_to_own: OwnershipWillingness::Yes,
+                notes: SixQuestionNotes {
+                    how_it_makes_money: "Membership club".to_owned(),
+                    ..SixQuestionNotes::default()
+                },
+                change_summary: "H4 provenance test".to_owned(),
+                evidence_snapshot_id: None,
+            },
+            &[verified_input, tampered_text_input, human_entered_input],
+        )
+        .unwrap();
+
+        let hist = load_understanding_version_evidence(&paths, "COST", rec.current_version)
+            .unwrap()
+            .expect("v1 exists");
+        assert_eq!(hist.bound_excerpts.len(), 3);
+        assert_eq!(
+            hist.bound_excerpts[0].verification_status,
+            ExcerptVerificationStatus::VerifiedPrimarySource
+        );
+        assert_eq!(
+            hist.bound_excerpts[1].verification_status,
+            ExcerptVerificationStatus::HumanEnteredExcerpt,
+            "SHA match without verbatim substring must NOT be marked VerifiedPrimarySource"
+        );
+        assert_eq!(
+            hist.bound_excerpts[2].verification_status,
+            ExcerptVerificationStatus::HumanEnteredExcerpt
+        );
+        assert_eq!(hist.summary.excerpt_count, 3);
+        assert_eq!(hist.summary.verified_excerpt_count, 1);
+
+        let _ = fs::remove_dir_all(&paths.repo_root);
     }
 
     #[test]
