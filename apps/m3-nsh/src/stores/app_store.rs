@@ -78,7 +78,7 @@ mod secondary_startup;
 pub(crate) use alan_events::apply_interrogator_event;
 use alan_events::{
     append_text_deltas, apply_interrogator_event_buffered, enrich_cross_ticker_tokens,
-    flush_streaming_buffer, is_pure_streaming_delta_batch, refresh_evidence_cards_map,
+    is_pure_streaming_delta_batch, refresh_evidence_cards_map,
 };
 use secondary_startup::{SecondaryStartupSnapshot, load_secondary_startup_snapshot};
 const AUTO_CATCHUP_INTERVAL: Duration = Duration::from_secs(20 * 60);
@@ -4748,18 +4748,21 @@ impl AppStore {
         if self.alan_scope.get_untracked() == norm {
             return;
         }
+        self.flush_pending_agent_stream();
         self.save_alan_session();
-        self.alan_scope.set(norm.clone());
-        self.agent_expanded_evidence.set(None);
-        self.agent_expanded_tape.set(None);
-        self.alan_anchor_label.set(None);
-        self.agent_tape.set(Vec::new());
-        self.agent_streaming.set(false);
-        self.agent_streaming_text.set(String::new());
-        self.agent_status_hint.set(None);
-        self.agent_session_ticker.set(match &norm {
-            AlanScope::Company(t) => Some(t.clone()),
-            _ => None,
+        batch(|| {
+            self.alan_scope.set(norm.clone());
+            self.agent_expanded_evidence.set(None);
+            self.agent_expanded_tape.set(None);
+            self.alan_anchor_label.set(None);
+            self.agent_tape.set(Vec::new());
+            self.agent_streaming.set(false);
+            self.agent_streaming_text.set(String::new());
+            self.agent_status_hint.set(None);
+            self.agent_session_ticker.set(match &norm {
+                AlanScope::Company(t) => Some(t.clone()),
+                _ => None,
+            });
         });
         if self.alan_handle.with(|opt| opt.is_some()) {
             self.alan_ignore_reset_done.with(|cnt| *cnt += 1);
@@ -5231,9 +5234,8 @@ impl AppStore {
             }
         });
         let l = self.lang.get_untracked();
-        let mut pending = self.agent_streaming_text.get_untracked();
-        let mut seq = self.agent_seq.get();
         batch(|| {
+            self.flush_pending_agent_stream();
             self.agent_streaming.set(false);
             self.industry_alan_streaming.set(false);
             self.agent_streaming_text.set(String::new());
@@ -5242,23 +5244,7 @@ impl AppStore {
                 l.t("已中断当前审讯", "Interrogation interrupted")
                     .to_owned(),
             ));
-            if !pending.trim().is_empty() {
-                let reports = self.reports.get_untracked();
-                let focus_ticker = self.selected_ticker.get_untracked();
-                let dossiers = HashMap::new();
-                self.agent_messages.update(|msgs| {
-                    flush_streaming_buffer(
-                        &mut pending,
-                        msgs,
-                        &mut seq,
-                        &focus_ticker,
-                        &reports,
-                        &dossiers,
-                    );
-                });
-            }
         });
-        self.agent_seq.replace(seq);
     }
 
     pub fn reset_alan_session(self) {
@@ -5341,8 +5327,8 @@ impl AppStore {
                 self.industry_alan_messages.get_untracked(),
             ),
         };
-        let (prev_streaming, prev_status_hint, prev_streaming_buf_len) =
-            (streaming, status_hint.clone(), streaming_buf.len());
+        let (prev_streaming, prev_status_hint, prev_streaming_buf) =
+            (streaming, status_hint.clone(), streaming_buf.clone());
         let prev_tape = self.agent_tape.get_untracked();
         let mut tape = prev_tape.clone();
         let prev_msg_len = messages.len();
@@ -5393,8 +5379,7 @@ impl AppStore {
         }
 
         let tape_changed = tape != prev_tape;
-        let streaming_buf_changed = streaming_buf.len() != prev_streaming_buf_len
-            || (prev_streaming_buf_len > 0 && streaming_buf.is_empty());
+        let streaming_buf_changed = streaming_buf != prev_streaming_buf;
         let last_tokens_changed = messages.last().map(|m| &m.tokens) != prev_last_tokens.as_ref();
         let msgs_changed = messages.len() != prev_msg_len
             || messages.last().map(|m| m.raw_text.len()).unwrap_or(0) != prev_last_text_len

@@ -8,6 +8,30 @@ use m3_core::model::{Dossier, MungerReport};
 use m3_core::store::{self, WorkspacePaths};
 use std::collections::HashMap;
 
+impl super::AppStore {
+    pub(super) fn flush_pending_agent_stream(self) {
+        let mut pending = self.agent_streaming_text.get_untracked();
+        if pending.trim().is_empty() {
+            return;
+        }
+        let mut seq = self.agent_seq.get();
+        let reports = self.reports.get_untracked();
+        let focus_ticker = self.selected_ticker.get_untracked();
+        let dossiers = HashMap::new();
+        self.agent_messages.update(|msgs| {
+            flush_streaming_buffer(
+                &mut pending,
+                msgs,
+                &mut seq,
+                &focus_ticker,
+                &reports,
+                &dossiers,
+            );
+        });
+        self.agent_seq.replace(seq);
+    }
+}
+
 /// Returns `true` when every event in the batch is a non-final `TextDelta`.
 pub(crate) fn is_pure_streaming_delta_batch(events: &[InterrogatorEvent]) -> bool {
     events.iter().all(|e| {
