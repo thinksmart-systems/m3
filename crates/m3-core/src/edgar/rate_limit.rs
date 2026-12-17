@@ -70,6 +70,18 @@ impl SecRateLimiter {
             _ => *guard = Some(floor),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn remaining_cooldown(&self) -> Duration {
+        let guard = self
+            .next_allowed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match *guard {
+            Some(target) => target.saturating_duration_since(Instant::now()),
+            None => Duration::ZERO,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -140,7 +152,7 @@ pub(crate) fn send_sec_get_with_policy(
             let delay = if let Some(raw_header) = retry_after_header.as_deref() {
                 if let Some(server_delay) = parse_retry_after_seconds(raw_header) {
                     if server_delay > policy.max_retry_after {
-                        limiter.defer_at_least(policy.max_retry_after);
+                        limiter.defer_at_least(server_delay);
                         bail!(
                             "{context_label} returned HTTP 429 Too Many Requests (Retry-After {}s exceeds bounded backoff limit {}s)",
                             server_delay.as_secs(),
@@ -154,6 +166,8 @@ pub(crate) fn send_sec_get_with_policy(
             } else {
                 exponential_backoff(policy.base_backoff, attempt, policy.max_retry_after)
             };
+
+            limiter.defer_at_least(delay);
 
             if attempt == policy.max_429_retries {
                 bail!(
@@ -169,7 +183,6 @@ pub(crate) fn send_sec_get_with_policy(
                 delay_ms = delay.as_millis(),
                 "SEC EDGAR returned HTTP 429; backing off before retry"
             );
-            limiter.defer_at_least(delay);
             if !delay.is_zero() {
                 thread::sleep(delay);
             }

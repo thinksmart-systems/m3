@@ -83,6 +83,13 @@ fn http_403_429_451_fail_diagnostically_without_clobbering_existing_cache() {
             msg.contains(expected_code),
             "expected diagnostic error to mention HTTP {expected_code}, got: {msg}"
         );
+        if expected_code == "429" {
+            assert!(
+                limiter.remaining_cooldown() >= Duration::from_secs(55),
+                "over-limit Retry-After: 60 must preserve full server cooldown in shared limiter, got {:?}",
+                limiter.remaining_cooldown()
+            );
+        }
         let after_bytes = std::fs::read(&cache_path).expect("read cache after failed fetch");
         assert_eq!(
             after_bytes.as_slice(),
@@ -224,6 +231,11 @@ fn http_429_exhausted_retries_preserves_existing_cache() {
     let msg = format!("{err:#}");
     assert!(msg.contains("429"), "expected HTTP 429 in error: {msg}");
     assert_eq!(hits.load(Ordering::SeqCst), 3);
+    assert!(
+        limiter.remaining_cooldown() > Duration::from_millis(5),
+        "terminal 429 must record final cooldown in limiter before returning, got {:?}",
+        limiter.remaining_cooldown()
+    );
     let after_bytes = std::fs::read(&cache_path).expect("read cache after 429 exhaustion");
     assert_eq!(after_bytes.as_slice(), original_bytes.as_slice());
     assert_eq!(hex::encode(Sha256::digest(&after_bytes)), original_sha);
