@@ -200,10 +200,73 @@ fn read_kline_state(store: AppStore) -> KlineRenderState {
     }
 }
 
+/// Quantizes a hover point to `(bar_index, clamped_y_points)` so sub-pixel mouse jitter
+/// within the same candle and integer Y pixel triggers zero repaints.
+pub fn quantize_kline_hover(
+    pos: Point<Points>,
+    sz: Size<Points>,
+    bar_count: usize,
+) -> Option<(usize, i32)> {
+    let w = sz.width.0;
+    let h = sz.height.0;
+    if w <= 20.0 || h <= 40.0 || bar_count == 0 {
+        return None;
+    }
+    let idx = kline_hover_bar_index(pos.x.0, w, bar_count)?;
+    let price_top = 8.0f32;
+    let price_h = (h * 0.72).max(10.0);
+    let y_px = pos.y.0.clamp(price_top, price_top + price_h).round() as i32;
+    Some((idx, y_px))
+}
+
+#[derive(Clone, PartialEq)]
+struct KlineHoverHud {
+    idx: usize,
+    close_f: Option<f64>,
+    is_up: bool,
+    vs_strike_color: u32,
+    line1: String,
+    line2: String,
+}
+
+fn build_kline_hover_hud(st: &KlineRenderState, idx: usize, lang: UiLang) -> Option<KlineHoverHud> {
+    let bar = st.bars.get(idx)?;
+    let pfx = currency_prefix(&st.currency);
+    let date_str = civil_ymd_from_ms(bar.ts_ms);
+    let (vs_label, vs_strike_color) = match st.overlay.strike_price {
+        Some(s) if s > Decimal::ZERO => {
+            let diff = ((bar.close - s) / s) * Decimal::from(100);
+            let (pct_s, _) = fmt_pct_clean(Some(diff), true);
+            let in_zone = diff <= Decimal::ZERO;
+            (
+                format!("{} {pct_s}", lang.t("距击球", "vs Strike")),
+                if in_zone { EMERALD_FG } else { GOLD_FG },
+            )
+        }
+        _ => (lang.t("无击球锚", "No Strike").to_owned(), INK_MUTED),
+    };
+    let line1 = format!("{date_str}   C {pfx}{:.2}   {vs_label}", bar.close);
+    let line2 = format!(
+        "O {pfx}{:.2}   H {pfx}{:.2}   L {pfx}{:.2}   Vol {}",
+        bar.open,
+        bar.high,
+        bar.low,
+        fmt_volume_compact(bar.volume)
+    );
+    Some(KlineHoverHud {
+        idx,
+        close_f: dec_to_f64(bar.close),
+        is_up: bar.close >= bar.open,
+        vs_strike_color,
+        line1,
+        line2,
+    })
+}
+
 /// Interactive K-line candlestick, volume, and live Charlie Sandbox valuation overlay canvas.
 pub fn chart_placeholder(store: AppStore) -> impl IntoElement {
     let chart_size = signal(size(px(0.0), px(0.0)));
-    let hover_pt: Signal<Option<Point<Points>>> = signal(None);
+    let hover_state: Signal<Option<(usize, i32)>> = signal(None);
 
     let kline_state = computed(move || read_kline_state(store));
     let has_domain = computed(move || kline_state.with(|s| s.domain.is_some()));
@@ -343,7 +406,7 @@ pub fn chart_placeholder(store: AppStore) -> impl IntoElement {
         // Main chart or empty/loading placeholder
         .child(when(
             move || has_domain.get(),
-            move || render_kline_canvas_block(store, kline_state, chart_size, hover_pt),
+            move || render_kline_canvas_block(store, kline_state, chart_size, hover_state),
         ))
         .child(when(
             move || !has_domain.get(),
@@ -355,7 +418,7 @@ fn render_kline_canvas_block(
     store: AppStore,
     kline_state: Memo<KlineRenderState>,
     chart_size: Signal<Size<Points>>,
-    hover_pt: Signal<Option<Point<Points>>>,
+    hover_state: Signal<Option<(usize, i32)>>,
 ) -> View {
     let strike_below_visible = computed(move || {
         kline_state.with(|s| {
@@ -367,6 +430,12 @@ fn render_kline_canvas_block(
                 .and_then(dec_to_f64)
                 .is_some_and(|st| st < y_min)
         })
+    });
+    let hover_bar_idx = computed(move || hover_state.get().map(|(idx, _)| idx));
+    let hover_hud = computed(move || {
+        let idx = hover_bar_idx.get()?;
+        let l = store.lang.get();
+        kline_state.with(|st| build_kline_hover_hud(st, idx, l))
     });
 
     view()
@@ -390,17 +459,51 @@ fn render_kline_canvas_block(
                         .border_color(rgb(BORDER_HAIRLINE))
                         .overflow_hidden()
                         .child(
+                            // Static base layer: candles, volume, grid, and Strike band.
+                            // Zero subscription to hover_state so 120Hz hover never repaints bars.
                             canvas(move || {
                                 let sz = chart_size.get();
-                                let hover = hover_pt.get();
                                 let l = store.lang.get();
-                                kline_state.with(|st| paint_kline_canvas(st, sz, hover, l))
+                                kline_state.with(|st| paint_kline_base(st, sz, l))
                             })
                             .w_full()
                             .h_full()
-                            .on_layout(move |b: &Bounds<Points>| chart_size.set(b.size))
-                            .on_mouse_move(move |e: &MouseEvent| hover_pt.set(Some(e.position)))
-                            .on_mouse_leave(move |_: &MouseEvent| hover_pt.set(None)),
+                            .on_layout(move |b: &Bounds<Points>| {
+                                if chart_size.get_untracked() != b.size {
+                                    chart_size.set(b.size);
+                                }
+                            }),
+                        )
+                        .child(
+                            // Lightweight interactive overlay: crosshair, close dot, and cached HUD.
+                            canvas(move || {
+                                let Some((_, y_px)) = hover_state.get() else {
+                                    return Painter::new();
+                                };
+                                let sz = chart_size.get();
+                                kline_state.with(|st| {
+                                    hover_hud.with(|hud| {
+                                        paint_kline_hover_overlay(st, sz, hud.as_ref(), y_px as f32)
+                                    })
+                                })
+                            })
+                            .absolute()
+                            .inset_0()
+                            .w_full()
+                            .h_full()
+                            .on_mouse_move(move |e: &MouseEvent| {
+                                let sz = chart_size.get_untracked();
+                                let bar_count = kline_state.with(|s| s.bars.len());
+                                let next = quantize_kline_hover(e.position, sz, bar_count);
+                                if hover_state.get_untracked() != next {
+                                    hover_state.set(next);
+                                }
+                            })
+                            .on_mouse_leave(move |_: &MouseEvent| {
+                                if hover_state.get_untracked().is_some() {
+                                    hover_state.set(None);
+                                }
+                            }),
                         )
                         .child(when(
                             move || strike_below_visible.get(),
@@ -543,12 +646,7 @@ fn render_kline_empty_placeholder(store: AppStore, kline_state: Memo<KlineRender
         ))
 }
 
-fn paint_kline_canvas(
-    st: &KlineRenderState,
-    sz: Size<Points>,
-    hover: Option<Point<Points>>,
-    lang: UiLang,
-) -> Painter {
+fn paint_kline_base(st: &KlineRenderState, sz: Size<Points>, lang: UiLang) -> Painter {
     let mut p = Painter::new();
     let w = sz.width.0;
     let h = sz.height.0;
@@ -676,93 +774,113 @@ fn paint_kline_canvas(
             .fill_text(&badge_txt, 14.0, badge_y + badge_h * 0.5);
     }
 
-    // 5. Interactive hover crosshair + floating OHLCV + date + % vs Strike readout
-    if let Some(pos) = hover
-        && let Some(idx) = kline_hover_bar_index(pos.x.0, w, st.bars.len())
-        && let Some(bar) = st.bars.get(idx)
-    {
-        let cx_p = PAD_X + (idx as f32 + 0.5) * step;
-        let cursor_y = pos.y.0.clamp(price_top, price_top + price_h);
+    p
+}
 
-        // Vertical & horizontal crosshair hairlines
-        p = p
-            .stroke_color(rgba(0xFFFFFF38))
-            .line_width(1.0)
-            .line_dash(&[px(3.0), px(3.0)])
-            .begin_path()
-            .move_to(cx_p, 0.0)
-            .line_to(cx_p, h)
-            .move_to(0.0, cursor_y)
-            .line_to(w, cursor_y)
-            .stroke()
-            .line_dash(&[]);
-
-        // Close dot highlight
-        if let Some(close_f) = dec_to_f64(bar.close) {
-            let cy_c = kline_price_to_y(close_f, y_min, y_max, h);
-            let is_up = bar.close >= bar.open;
-            p = p
-                .fill_color(rgb(INK_HERO))
-                .begin_path()
-                .arc(cx_p, cy_c, 4.0, radians(0.0), radians(TAU))
-                .fill()
-                .fill_color(rgb(if is_up { EMERALD_FG } else { CORAL_FG }))
-                .begin_path()
-                .arc(cx_p, cy_c, 2.5, radians(0.0), radians(TAU))
-                .fill();
-        }
-
-        // Floating OHLCV + Date + % vs Strike HUD card (auto-flips left/right)
-        let pfx = currency_prefix(&st.currency);
-        let date_str = civil_ymd_from_ms(bar.ts_ms);
-        let vs_strike = match st.overlay.strike_price {
-            Some(s) if s > Decimal::ZERO => {
-                let diff = ((bar.close - s) / s) * Decimal::from(100);
-                let (pct_s, _) = fmt_pct_clean(Some(diff), true);
-                let in_zone = diff <= Decimal::ZERO;
-                (
-                    format!("{} {pct_s}", lang.t("距击球", "vs Strike")),
-                    if in_zone { EMERALD_FG } else { GOLD_FG },
-                )
-            }
-            _ => (lang.t("无击球锚", "No Strike").to_owned(), INK_MUTED),
-        };
-        let line1 = format!("{date_str}   C {pfx}{:.2}   {}", bar.close, vs_strike.0);
-        let line2 = format!(
-            "O {pfx}{:.2}   H {pfx}{:.2}   L {pfx}{:.2}   Vol {}",
-            bar.open,
-            bar.high,
-            bar.low,
-            fmt_volume_compact(bar.volume)
-        );
-        let max_chars = line1.chars().count().max(line2.chars().count()) as f32;
-        let box_w = (max_chars * 6.1 + 20.0).min(w - 16.0).max(210.0);
-        let box_h = 38.0f32;
-        let box_x = if cx_p > w * 0.5 {
-            8.0
-        } else {
-            (w - box_w - 8.0).max(8.0)
-        };
-        let box_y = 8.0f32;
-        let box_rect = bounds(point(px(box_x), px(box_y)), size(px(box_w), px(box_h)));
-
-        p = p
-            .fill_color(rgba(0x13131CEB))
-            .stroke_color(rgb(BORDER_STRONG))
-            .line_width(1.0)
-            .begin_path()
-            .round_rect(box_rect, px(5.0))
-            .fill()
-            .stroke()
-            .font(&format!("10px {FONT_MONO_NUM}"))
-            .font_variant_numeric(FontVariant(FontVariant::TABULAR_NUMS))
-            .text_align(CanvasTextAlign::Left)
-            .text_baseline(CanvasTextBaseline::Middle)
-            .fill_color(rgb(vs_strike.1))
-            .fill_text(&line1, box_x + 10.0, box_y + 12.0)
-            .fill_color(rgb(INK_SECONDARY))
-            .fill_text(&line2, box_x + 10.0, box_y + 26.0);
+fn paint_kline_hover_overlay(
+    st: &KlineRenderState,
+    sz: Size<Points>,
+    hud: Option<&KlineHoverHud>,
+    cursor_y: f32,
+) -> Painter {
+    let mut p = Painter::new();
+    let w = sz.width.0;
+    let h = sz.height.0;
+    let Some(hud) = hud else {
+        return p;
+    };
+    let Some((y_min, y_max, _)) = st.domain else {
+        return p;
+    };
+    if w <= 20.0 || h <= 40.0 || st.bars.is_empty() {
+        return p;
     }
 
-    p
+    let plot_w = (w - PAD_X * 2.0).max(10.0);
+    let step = plot_w / st.bars.len() as f32;
+    let cx_p = PAD_X + (hud.idx as f32 + 0.5) * step;
+
+    // Vertical & horizontal crosshair hairlines
+    p = p
+        .stroke_color(rgba(0xFFFFFF38))
+        .line_width(1.0)
+        .line_dash(&[px(3.0), px(3.0)])
+        .begin_path()
+        .move_to(cx_p, 0.0)
+        .line_to(cx_p, h)
+        .move_to(0.0, cursor_y)
+        .line_to(w, cursor_y)
+        .stroke()
+        .line_dash(&[]);
+
+    // Close dot highlight
+    if let Some(close_f) = hud.close_f {
+        let cy_c = kline_price_to_y(close_f, y_min, y_max, h);
+        p = p
+            .fill_color(rgb(INK_HERO))
+            .begin_path()
+            .arc(cx_p, cy_c, 4.0, radians(0.0), radians(TAU))
+            .fill()
+            .fill_color(rgb(if hud.is_up { EMERALD_FG } else { CORAL_FG }))
+            .begin_path()
+            .arc(cx_p, cy_c, 2.5, radians(0.0), radians(TAU))
+            .fill();
+    }
+
+    // Floating OHLCV + Date + % vs Strike HUD card (auto-flips left/right)
+    let max_chars = hud.line1.chars().count().max(hud.line2.chars().count()) as f32;
+    let box_w = (max_chars * 6.1 + 20.0).min(w - 16.0).max(210.0);
+    let box_h = 38.0f32;
+    let box_x = if cx_p > w * 0.5 {
+        8.0
+    } else {
+        (w - box_w - 8.0).max(8.0)
+    };
+    let box_y = 8.0f32;
+    let box_rect = bounds(point(px(box_x), px(box_y)), size(px(box_w), px(box_h)));
+
+    p.fill_color(rgba(0x13131CEB))
+        .stroke_color(rgb(BORDER_STRONG))
+        .line_width(1.0)
+        .begin_path()
+        .round_rect(box_rect, px(5.0))
+        .fill()
+        .stroke()
+        .font(&format!("10px {FONT_MONO_NUM}"))
+        .font_variant_numeric(FontVariant(FontVariant::TABULAR_NUMS))
+        .text_align(CanvasTextAlign::Left)
+        .text_baseline(CanvasTextBaseline::Middle)
+        .fill_color(rgb(hud.vs_strike_color))
+        .fill_text(&hud.line1, box_x + 10.0, box_y + 12.0)
+        .fill_color(rgb(INK_SECONDARY))
+        .fill_text(&hud.line2, box_x + 10.0, box_y + 26.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantize_kline_hover_coalesces_subpixel_jitter_within_same_candle() {
+        let sz = size(px(500.0), px(228.0));
+        let a = quantize_kline_hover(point(px(100.1), px(80.2)), sz, 50);
+        let b = quantize_kline_hover(point(px(100.4), px(80.4)), sz, 50);
+        assert_eq!(a, b);
+        assert!(a.is_some());
+
+        // Moving to a different integer Y pixel updates state.
+        let c = quantize_kline_hover(point(px(100.4), px(82.0)), sz, 50);
+        assert_ne!(a, c);
+        assert_eq!(a.map(|(i, _)| i), c.map(|(i, _)| i));
+
+        // Out-of-bounds or empty bars returns None.
+        assert_eq!(
+            quantize_kline_hover(point(px(-5.0), px(80.0)), sz, 50),
+            None
+        );
+        assert_eq!(
+            quantize_kline_hover(point(px(100.0), px(80.0)), sz, 0),
+            None
+        );
+    }
 }

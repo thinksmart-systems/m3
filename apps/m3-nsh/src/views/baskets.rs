@@ -824,7 +824,6 @@ fn render_baskets_list(
     let status_filter = store.status_filter.get();
     let sort_col = store.sort_col.get();
     let sort_asc = store.sort_asc.get();
-    let cursor_index = store.baskets_cursor_index.get();
 
     let order: Vec<Bucket> = match basket_filter {
         Some(b) => vec![b],
@@ -1062,13 +1061,11 @@ fn render_baskets_list(
                 for (local_idx, rep) in rows.into_iter().enumerate() {
                     let global_idx = linear_idx;
                     linear_idx += 1;
-                    let is_cursor = global_idx == cursor_index;
                     block = block.child(render_core_watch_row(
                         store,
                         rep,
                         local_idx,
                         global_idx,
-                        is_cursor,
                         circle_filter.as_deref(),
                         l,
                     ));
@@ -1077,13 +1074,11 @@ fn render_baskets_list(
                 for (local_idx, rep) in rows.into_iter().enumerate() {
                     let global_idx = linear_idx;
                     linear_idx += 1;
-                    let is_cursor = global_idx == cursor_index;
                     block = block.child(render_specimen_row(
                         store,
                         rep,
                         local_idx,
                         global_idx,
-                        is_cursor,
                         circle_filter.as_deref(),
                         l,
                     ));
@@ -1097,12 +1092,19 @@ fn render_baskets_list(
     cards
 }
 
+fn cursor_rgb(store: AppStore, idx: usize, on: u32, off: u32) -> Rgba {
+    rgb(if store.baskets_cursor_index.get() == idx {
+        on
+    } else {
+        off
+    })
+}
+
 fn render_core_watch_row(
     store: AppStore,
     rep: &MungerReport,
     local_idx: usize,
     global_idx: usize,
-    is_cursor: bool,
     circle_filter: Option<&str>,
     l: UiLang,
 ) -> View {
@@ -1140,9 +1142,7 @@ fn render_core_watch_row(
     } else {
         INK_MUTED
     };
-    let row_bg = if is_cursor {
-        BG_SELECTED_ROW
-    } else if local_idx.is_multiple_of(2) {
+    let base_bg = if local_idx.is_multiple_of(2) {
         BG_VIEWPORT
     } else {
         BG_ROW_ALT
@@ -1269,7 +1269,7 @@ fn render_core_watch_row(
         .items_center()
         .px(px(16.0))
         .py(px(10.0))
-        .bg(rgb(row_bg))
+        .bg(move || cursor_rgb(store, global_idx, BG_SELECTED_ROW, base_bg))
         .border_b_1()
         .border_color(rgb(BORDER_HAIRLINE))
         .hover(|s| s.bg(rgb(BG_HOVER)))
@@ -1282,13 +1282,10 @@ fn render_specimen_row(
     rep: &MungerReport,
     local_idx: usize,
     global_idx: usize,
-    is_cursor: bool,
     circle_filter: Option<&str>,
     l: UiLang,
 ) -> View {
-    let row_bg = if is_cursor {
-        BG_SELECTED_ROW
-    } else if local_idx.is_multiple_of(2) {
+    let base_bg = if local_idx.is_multiple_of(2) {
         BG_VIEWPORT
     } else {
         BG_ROW_ALT
@@ -1308,7 +1305,7 @@ fn render_specimen_row(
     view()
         .px(px(16.0))
         .py(px(12.0))
-        .bg(rgb(row_bg))
+        .bg(move || cursor_rgb(store, global_idx, BG_SELECTED_ROW, base_bg))
         .border_b_1()
         .border_color(rgb(BORDER_HAIRLINE))
         .hover(|s| s.bg(rgb(BG_HOVER)))
@@ -1397,7 +1394,6 @@ fn render_baskets_board(store: AppStore, reports: &[MungerReport], l: UiLang) ->
     let status_filter = store.status_filter.get();
     let sort_col = store.sort_col.get();
     let sort_asc = store.sort_asc.get();
-    let cursor_index = store.baskets_cursor_index.get();
     let mut linear_idx: usize = 0;
 
     view()
@@ -1440,7 +1436,6 @@ fn render_baskets_board(store: AppStore, reports: &[MungerReport], l: UiLang) ->
                 for rep in rows {
                     let global_idx = linear_idx;
                     linear_idx += 1;
-                    let is_cursor = global_idx == cursor_index;
                     let val = primary_val(rep, true);
                     let (s_fg, s_bg, s_br) = status_colors(rep.status);
                     let price_txt = fmt_price(rep.price.as_ref().map(|p| p.price), &rep.currency);
@@ -1565,13 +1560,11 @@ fn render_baskets_board(store: AppStore, reports: &[MungerReport], l: UiLang) ->
                         view()
                             .p(px(10.0))
                             .rounded_md()
-                            .bg(rgb(if is_cursor {
-                                BG_SELECTED_ROW
-                            } else {
-                                BG_SURFACE
-                            }))
+                            .bg(move || cursor_rgb(store, global_idx, BG_SELECTED_ROW, BG_SURFACE))
                             .border_1()
-                            .border_color(rgb(if is_cursor { INK_HERO } else { BORDER_SUBTLE }))
+                            .border_color(move || {
+                                cursor_rgb(store, global_idx, INK_HERO, BORDER_SUBTLE)
+                            })
                             .hover(|s| s.bg(rgb(BG_HOVER)))
                             .flex()
                             .flex_col()

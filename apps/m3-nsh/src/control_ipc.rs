@@ -473,11 +473,17 @@ pub fn snapshot_app_control_state(store: AppStore) -> AppControlState {
 
     let alan_scope = format_alan_scope(&store.alan_scope.get_untracked());
     let alan_message_count = store.agent_messages.with_untracked(|msgs| msgs.len());
-    let last_alan_preview = store.agent_messages.with_untracked(|msgs| {
-        msgs.iter()
-            .rev()
-            .find(|m| !m.text.trim().is_empty())
-            .map(|m| truncate_chars(m.text.trim(), 240))
+    let streaming_preview = store.agent_streaming_text.with_untracked(|s| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| truncate_chars(t, 240))
+    });
+    let last_alan_preview = streaming_preview.or_else(|| {
+        store.agent_messages.with_untracked(|msgs| {
+            msgs.iter()
+                .rev()
+                .find(|m| !m.text.trim().is_empty())
+                .map(|m| truncate_chars(m.text.trim(), 240))
+        })
     });
 
     AppControlState {
@@ -721,6 +727,7 @@ pub(crate) fn set_alan_scope_preserving_closed(store: AppStore, next_scope: &Ala
     store.alan_anchor_label.set(None);
     store.agent_tape.set(Vec::new());
     store.agent_streaming.set(false);
+    store.agent_streaming_text.set(String::new());
     store.agent_status_hint.set(None);
     store.agent_session_ticker.set(match &norm {
         AlanScope::Company(t) => Some(t.clone()),
