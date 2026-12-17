@@ -75,6 +75,21 @@ formal-check:
         quint run --backend=typescript --max-steps=50 --max-samples=500 --invariant=safety_invariant --verbosity=1 "$spec"
     done
 
+# Check Rust AST invariants with ast-grep (falls back to npx @ast-grep/cli)
+ast-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if command -v ast-grep >/dev/null 2>&1; then
+        ast-grep test -c ast-grep/sgconfig.yml
+        ast-grep scan -c ast-grep/sgconfig.yml crates apps
+    elif command -v npx >/dev/null 2>&1; then
+        npx -y --package @ast-grep/cli ast-grep test -c ast-grep/sgconfig.yml
+        npx -y --package @ast-grep/cli ast-grep scan -c ast-grep/sgconfig.yml crates apps
+    else
+        echo "error: ast-grep is not installed (install with: brew install ast-grep or cargo install ast-grep --locked)" >&2
+        exit 1
+    fi
+
 # Canonical non-mutating quality gate
 quality: fmt-check lint source-size arch governance-test
 

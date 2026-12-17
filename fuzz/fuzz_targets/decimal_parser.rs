@@ -10,8 +10,8 @@ fuzz_target!(|data: &[u8]| {
     let _ = parse_companyfacts_bytes(
         data,
         "FUZZ",
-        "0000000000",
-        "https://data.sec.gov/api/xbrl/companyfacts/CIK0000000000.json",
+        "0000320193",
+        "https://data.sec.gov/api/xbrl/companyfacts/CIK0000320193.json",
         0,
     );
 });
