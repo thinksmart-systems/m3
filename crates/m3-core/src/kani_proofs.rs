@@ -54,10 +54,12 @@ fn proof_cik_validation_and_ten_digit_padding() {
     let Ok(raw) = std::str::from_utf8(&bytes) else {
         panic!("ASCII is always UTF-8");
     };
-    let all_digits = bytes.iter().all(|b| b.is_ascii_digit());
-    let any_nonzero = bytes.iter().any(|b| matches!(b, b'1'..=b'9'));
+    let trimmed = raw.trim().as_bytes();
+    let expected = !trimmed.is_empty()
+        && trimmed.iter().all(|b| b.is_ascii_digit())
+        && trimmed.iter().any(|b| matches!(b, b'1'..=b'9'));
     let parsed = Cik::parse(raw);
-    assert!(parsed.is_ok() == (all_digits && any_nonzero));
+    assert!(parsed.is_ok() == expected);
     if let Ok(cik) = parsed {
         assert!(cik.as_str().len() == 10);
         assert!(cik.as_str().bytes().all(|b| b.is_ascii_digit()));
