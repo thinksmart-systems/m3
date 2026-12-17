@@ -14,43 +14,53 @@ pub const DEFAULT_MAX_429_RETRIES: u32 = 2;
 pub const DEFAULT_RETRY_BASE_BACKOFF: Duration = Duration::from_millis(500);
 pub const DEFAULT_MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
 
+#[derive(Default)]
+struct LimiterState {
+    next_slot: Option<Instant>,
+    cooldown_until: Option<Instant>,
+}
+
 /// Thread-safe minimum-interval rate limiter for SEC EDGAR Fair Access compliance.
 ///
-/// Reserves the next eligible request slot under a mutex and releases the lock
-/// before sleeping so concurrent callers serialize without holding the lock across sleeps.
+/// Revalidates both minimum inter-request spacing and any server-requested cooldown
+/// after waking from sleep so queued concurrent callers can never bypass a 429
+/// `Retry-After` window recorded while they were waiting.
 pub(crate) struct SecRateLimiter {
     min_interval: Duration,
-    next_allowed: Mutex<Option<Instant>>,
+    state: Mutex<LimiterState>,
 }
 
 impl SecRateLimiter {
     pub(crate) const fn new(min_interval: Duration) -> Self {
         Self {
             min_interval,
-            next_allowed: Mutex::new(None),
+            state: Mutex::new(LimiterState {
+                next_slot: None,
+                cooldown_until: None,
+            }),
         }
     }
 
     pub(crate) fn acquire(&self) {
-        let sleep_for = {
-            let mut guard = self
-                .next_allowed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let now = Instant::now();
-            match *guard {
-                Some(target) if target > now => {
-                    let wait = target.saturating_duration_since(now);
-                    *guard = target.checked_add(self.min_interval).or(Some(target));
-                    wait
+        loop {
+            let sleep_for = {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let now = Instant::now();
+                let earliest = match (guard.next_slot, guard.cooldown_until) {
+                    (Some(slot), Some(cooldown)) => Some(slot.max(cooldown)),
+                    (slot, cooldown) => slot.or(cooldown),
+                };
+                match earliest {
+                    Some(target) if target > now => target.saturating_duration_since(now),
+                    _ => {
+                        guard.next_slot = now.checked_add(self.min_interval).or(Some(now));
+                        return;
+                    }
                 }
-                _ => {
-                    *guard = now.checked_add(self.min_interval).or(Some(now));
-                    Duration::ZERO
-                }
-            }
-        };
-        if !sleep_for.is_zero() {
+            };
             thread::sleep(sleep_for);
         }
     }
@@ -60,24 +70,28 @@ impl SecRateLimiter {
             return;
         }
         let mut guard = self
-            .next_allowed
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
         let floor = now.checked_add(delay).unwrap_or(now);
-        match *guard {
+        match guard.cooldown_until {
             Some(existing) if existing >= floor => {}
-            _ => *guard = Some(floor),
+            _ => guard.cooldown_until = Some(floor),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn remaining_cooldown(&self) -> Duration {
         let guard = self
-            .next_allowed
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match *guard {
+        let earliest = match (guard.next_slot, guard.cooldown_until) {
+            (Some(slot), Some(cooldown)) => Some(slot.max(cooldown)),
+            (slot, cooldown) => slot.or(cooldown),
+        };
+        match earliest {
             Some(target) => target.saturating_duration_since(Instant::now()),
             None => Duration::ZERO,
         }
@@ -183,9 +197,6 @@ pub(crate) fn send_sec_get_with_policy(
                 delay_ms = delay.as_millis(),
                 "SEC EDGAR returned HTTP 429; backing off before retry"
             );
-            if !delay.is_zero() {
-                thread::sleep(delay);
-            }
             continue;
         }
 
@@ -246,5 +257,31 @@ mod tests {
         assert_eq!(exponential_backoff(base, 1, cap), Duration::from_secs(1));
         assert_eq!(exponential_backoff(base, 2, cap), Duration::from_secs(2));
         assert_eq!(exponential_backoff(base, 10, cap), cap);
+    }
+
+    #[test]
+    fn queued_acquire_rechecks_cooldown_recorded_while_sleeping() {
+        use std::sync::Arc;
+
+        let limiter = Arc::new(SecRateLimiter::new(Duration::from_millis(40)));
+        // Consume the initial immediate slot so the next caller sleeps for 40ms.
+        limiter.acquire();
+
+        let limiter_bg = Arc::clone(&limiter);
+        let start = Instant::now();
+        let waiter = thread::spawn(move || {
+            limiter_bg.acquire();
+            start.elapsed()
+        });
+
+        // While the waiter is sleeping for the 40ms spacing slot, record a 120ms 429 cooldown.
+        thread::sleep(Duration::from_millis(15));
+        limiter.defer_at_least(Duration::from_millis(120));
+
+        let elapsed = waiter.join().expect("waiter thread must not panic");
+        assert!(
+            elapsed >= Duration::from_millis(125),
+            "queued acquire must respect 120ms cooldown added while sleeping, returned after {elapsed:?}"
+        );
     }
 }
