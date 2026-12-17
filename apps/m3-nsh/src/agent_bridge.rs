@@ -5,8 +5,12 @@
 //! coordinator + IPC dispatcher with zero manual shadow registration.
 
 use crate::stores::AppStore;
+use nsh_core::prelude::{provide_context, use_context};
 use nsh_ui_sdk::nsh_ui_agent::{IpcRequest, IpcResponse};
-use nsh_ui_sdk::{AgentRegistry, dispatch_ipc_request, fail_closed_confirm_policy, use_agent_root};
+use nsh_ui_sdk::{
+    AgentRegistry, LiveAgentBridge, dispatch_ipc_request, fail_closed_confirm_policy,
+    use_agent_root, use_live_agent_bridge,
+};
 
 /// Stable semantic control identifiers preserved for agents and scripts.
 pub mod ids {
@@ -38,10 +42,16 @@ pub mod ids {
     pub const GOV_REMOVE_FROM_CIRCLE: &str = "m3.governance.remove_from_circle";
 }
 
-/// Ensures an ambient [`AgentRegistry`] & [`nsh_ui_sdk::AgentLayerStack`] exist on
-/// the root owner and mounts M3's declarative semantic Parts from their owning views.
-pub fn install_agent_bridge(store: AppStore) -> AgentRegistry {
+/// Ensures an ambient [`AgentRegistry`], [`nsh_ui_sdk::AgentLayerStack`], and lifecycle-aware
+/// [`LiveAgentBridge`] exist on the root owner and mounts M3's declarative semantic Parts from
+/// their owning views.
+///
+/// The returned [`LiveAgentBridge`] automatically detaches when the root owner cleans up,
+/// protecting out-of-process or embedded callers from stale/re-entrant dispatch.
+pub fn install_live_agent_bridge(store: AppStore) -> (AgentRegistry, LiveAgentBridge) {
+    let bridge = use_live_agent_bridge();
     let registry = use_agent_root();
+    provide_context(bridge.clone());
 
     crate::app::register_shell_controls(store);
     crate::views::universe::register_universe_controls(store);
@@ -50,10 +60,104 @@ pub fn install_agent_bridge(store: AppStore) -> AgentRegistry {
     crate::views::agent::register_alan_controls(store);
     crate::views::settings::register_settings_controls(store);
 
-    registry
+    (registry, bridge)
+}
+
+/// Ensures an ambient [`AgentRegistry`] & [`nsh_ui_sdk::AgentLayerStack`] exist on
+/// the root owner and mounts M3's declarative semantic Parts from their owning views.
+pub fn install_agent_bridge(store: AppStore) -> AgentRegistry {
+    install_live_agent_bridge(store).0
+}
+
+/// Returns the ambient [`LiveAgentBridge`] installed by [`install_live_agent_bridge`], if any.
+pub fn live_agent_bridge_context() -> Option<LiveAgentBridge> {
+    use_context::<LiveAgentBridge>()
 }
 
 /// Dispatches an IPC request with fail-closed two-phase `confirmToken` minting on guarded controls.
 pub fn dispatch_agent_ipc_request(registry: &AgentRegistry, req: &IpcRequest) -> IpcResponse {
     dispatch_ipc_request(registry, req, Some(&fail_closed_confirm_policy()))
+}
+
+#[cfg(test)]
+mod live_bridge_tests {
+    use super::{ids, install_live_agent_bridge, live_agent_bridge_context};
+    use crate::stores::{AppStore, WorkspaceTab};
+    use m3_core::store::WorkspacePaths;
+    use nsh_core::element::{RustCall, RustOp, ToJs, create_root};
+    use nsh_core::prelude::{px, size};
+    use nsh_core::{ApproxTextEngine, Core, Op};
+    use nsh_ui_sdk::nsh_ui_agent::AgentStep;
+    use nsh_ui_sdk::{LiveBridgeError, LiveSnapshotOptions};
+
+    #[test]
+    fn live_agent_bridge_snapshots_acts_and_detaches_on_root_cleanup() {
+        let dir = std::env::temp_dir().join(format!(
+            "m3_live_bridge_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let init_res = m3_core::app_config::ensure_initialized_workspace(&dir);
+        assert!(init_res.is_ok(), "init workspace failed: {init_res:?}");
+
+        let paths = WorkspacePaths::from_root(dir.clone());
+        let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
+        let apply_res = core.apply(Op::Rust(RustOp {
+            call: 1,
+            run: RustCall::Op(Box::new(move |_| {
+                let (owner, (store, bridge, ctx_attached)) = create_root(move || {
+                    let store = AppStore::new(paths);
+                    let (_registry, bridge) = install_live_agent_bridge(store);
+                    let ctx_attached = live_agent_bridge_context().is_some_and(|b| b.is_attached());
+                    (store, bridge, ctx_attached)
+                });
+
+                assert!(
+                    ctx_attached,
+                    "LiveAgentBridge should be provided in context"
+                );
+                assert!(bridge.is_attached());
+
+                let workspace_controls =
+                    bridge.snapshot(LiveSnapshotOptions::default().with_section("Workspace"));
+                assert!(
+                    workspace_controls.as_ref().is_ok_and(|items| {
+                        items
+                            .iter()
+                            .any(|c| c.test_id.as_deref() == Some(ids::WORKSPACE_TABS))
+                    }),
+                    "expected workspace tabs in Workspace snapshot: {workspace_controls:?}"
+                );
+
+                let act_res = bridge
+                    .act(&[AgentStep::new(ids::WORKSPACE_TABS, "select").with_arg("journal")]);
+                assert!(
+                    act_res
+                        .as_ref()
+                        .is_ok_and(|steps| steps.len() == 1 && steps[0].ok),
+                    "expected live bridge action to succeed: {act_res:?}"
+                );
+                assert_eq!(store.active_tab.get_untracked(), WorkspaceTab::Journal);
+
+                owner.dispose();
+                assert!(!bridge.is_attached());
+                assert_eq!(
+                    bridge.snapshot(LiveSnapshotOptions::default()),
+                    Err(LiveBridgeError::Detached)
+                );
+
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }));
+        assert!(
+            apply_res.is_ok(),
+            "reactive runtime apply failed: {apply_res:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

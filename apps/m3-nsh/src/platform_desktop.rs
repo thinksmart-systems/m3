@@ -311,16 +311,19 @@ pub fn count_circle_tray_badges(
     (active_alerts, strike_hits)
 }
 
-/// Returns `true` when `M3_NSH_BACKGROUND=1` requests non-intrusive background launch.
+/// Returns `true` when `NSH_AGENT_BACKGROUND`, `M3_NSH_BACKGROUND`, or
+/// `M3_BACKGROUND` requests non-intrusive background launch.
 pub fn is_background_launch() -> bool {
-    std::env::var("M3_NSH_BACKGROUND").as_deref() == Ok("1")
+    nsh_ui_sdk::is_background_launch_requested(Some("M3_NSH_BACKGROUND"))
+        || nsh_ui_sdk::is_background_launch_requested(Some("M3_BACKGROUND"))
 }
 
 /// Decides whether the reactive tray effect should apply Dock visibility/activation.
-/// On initial startup in background mode, skips activation so `M3_NSH_BACKGROUND=1`
-/// does not steal foreground focus; subsequent hide/reopen transitions still apply.
+/// On initial startup in background mode, skips activation so background launches
+/// (`NSH_AGENT_BACKGROUND`, `M3_NSH_BACKGROUND`, `M3_BACKGROUND`) do not steal
+/// foreground focus; subsequent hide/reopen transitions still apply.
 fn should_apply_dock_visibility(is_initial: bool, open: bool, background: bool) -> bool {
-    !(is_initial && open && background)
+    nsh_ui_sdk::should_apply_startup_activation(is_initial, open, background)
 }
 
 /// Shows (`Regular`) or hides (`Accessory`) the macOS Dock icon while keeping the tray-resident app alive.
@@ -808,11 +811,58 @@ pub fn show_company_context_menu(store: AppStore, ticker: String, at: Point<Poin
 
 #[cfg(test)]
 mod background_launch_tests {
-    use super::should_apply_dock_visibility;
+    use super::{is_background_launch, should_apply_dock_visibility};
+    use std::sync::Mutex;
+
+    fn eval_m3_background_launch(
+        global_val: Option<&str>,
+        m3_nsh_val: Option<&str>,
+        m3_val: Option<&str>,
+    ) -> bool {
+        nsh_ui_sdk::eval_background_launch(global_val, m3_nsh_val)
+            || nsh_ui_sdk::eval_background_launch(global_val, m3_val)
+    }
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: Option<&str>) -> Self {
+            let previous = std::env::var(key).ok();
+            // SAFETY: serialized by `ENV_LOCK` within this test module; no other
+            // test reads these background-launch env vars concurrently.
+            unsafe {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            // SAFETY: serialized by `ENV_LOCK`; restores original process env state.
+            unsafe {
+                match &self.previous {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
 
     #[test]
     fn initial_background_launch_skips_startup_activation() {
         assert!(!should_apply_dock_visibility(true, true, true));
+        assert!(!nsh_ui_sdk::should_apply_startup_activation(
+            true, true, true
+        ));
     }
 
     #[test]
@@ -820,5 +870,63 @@ mod background_launch_tests {
         assert!(should_apply_dock_visibility(true, true, false));
         assert!(should_apply_dock_visibility(false, false, true));
         assert!(should_apply_dock_visibility(false, true, true));
+        assert!(nsh_ui_sdk::should_apply_startup_activation(
+            true, true, false
+        ));
+        assert!(nsh_ui_sdk::should_apply_startup_activation(
+            false, false, true
+        ));
+        assert!(nsh_ui_sdk::should_apply_startup_activation(
+            false, true, true
+        ));
+    }
+
+    #[test]
+    fn eval_m3_background_launch_honors_global_and_m3_overrides() {
+        assert!(!eval_m3_background_launch(None, None, None));
+        assert!(!eval_m3_background_launch(
+            Some("0"),
+            Some("false"),
+            Some("no")
+        ));
+        assert!(eval_m3_background_launch(Some("1"), None, None));
+        assert!(eval_m3_background_launch(Some("true"), None, None));
+        assert!(eval_m3_background_launch(None, Some("1"), None));
+        assert!(eval_m3_background_launch(None, None, Some("1")));
+        assert!(eval_m3_background_launch(Some("0"), Some("yes"), None));
+        assert!(eval_m3_background_launch(Some("0"), None, Some("on")));
+    }
+
+    #[test]
+    fn is_background_launch_reads_nsh_and_m3_env_vars() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        {
+            let _g1 = EnvVarGuard::set("NSH_AGENT_BACKGROUND", None);
+            let _g2 = EnvVarGuard::set("M3_NSH_BACKGROUND", None);
+            let _g3 = EnvVarGuard::set("M3_BACKGROUND", None);
+            assert!(!is_background_launch());
+        }
+
+        {
+            let _g1 = EnvVarGuard::set("NSH_AGENT_BACKGROUND", Some("1"));
+            let _g2 = EnvVarGuard::set("M3_NSH_BACKGROUND", None);
+            let _g3 = EnvVarGuard::set("M3_BACKGROUND", None);
+            assert!(is_background_launch());
+        }
+
+        {
+            let _g1 = EnvVarGuard::set("NSH_AGENT_BACKGROUND", None);
+            let _g2 = EnvVarGuard::set("M3_NSH_BACKGROUND", Some("1"));
+            let _g3 = EnvVarGuard::set("M3_BACKGROUND", None);
+            assert!(is_background_launch());
+        }
+
+        {
+            let _g1 = EnvVarGuard::set("NSH_AGENT_BACKGROUND", None);
+            let _g2 = EnvVarGuard::set("M3_NSH_BACKGROUND", None);
+            let _g3 = EnvVarGuard::set("M3_BACKGROUND", Some("1"));
+            assert!(is_background_launch());
+        }
     }
 }
