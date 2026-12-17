@@ -1473,11 +1473,11 @@ fn human_judgment_card(store: AppStore, ticker: &str, metric_draft: Signal<Strin
             let (pending_review, my_stance, weight_rationale, metrics, checked_at) =
                 match dossier_opt.as_ref() {
                     Some(d) => (
-                        d.human_judgment.pending_human_review,
-                        d.human_judgment.my_stance.clone(),
-                        d.human_judgment.weight_rationale.clone(),
-                        d.human_judgment.falsification_metrics.clone(),
-                        d.human_judgment.feynman_checked_at.clone(),
+                        d.human_judgment().pending_human_review,
+                        d.human_judgment().my_stance.clone(),
+                        d.human_judgment().weight_rationale.clone(),
+                        d.human_judgment().falsification_metrics.clone(),
+                        d.human_judgment().feynman_checked_at.clone(),
                     ),
                     None => (true, None, None, Vec::new(), None),
                 };
@@ -2392,7 +2392,7 @@ fn deterministic_kpi_section(
     };
 
     let dossier_verdict = store.selected_dossier.with(|d| match d {
-        Some(dos) if !dos.human_judgment.pending_human_review => {
+        Some(dos) if !dos.human_judgment().pending_human_review => {
             l.t("已费曼核验", "Feynman Verified")
         }
         Some(_) => l.t("待人类答辩", "Pending Human Review"),
@@ -2916,7 +2916,7 @@ fn xbrl_inspector_body(store: AppStore, rep: &MungerReport) -> View {
     let dossier_provenance = dossier_opt
         .as_ref()
         .map(|d| {
-            let status = if d.human_judgment.pending_human_review {
+            let status = if d.human_judgment().pending_human_review {
                 l.t("待人类答辩", "pending_human_review")
             } else {
                 l.t("已费曼核验", "verified")
@@ -2926,7 +2926,7 @@ fn xbrl_inspector_body(store: AppStore, rep: &MungerReport) -> View {
                 d.draft_source,
                 d.updated_at,
                 status,
-                d.human_judgment
+                d.human_judgment()
                     .feynman_checked_at
                     .as_deref()
                     .unwrap_or("—")
@@ -3287,7 +3287,7 @@ fn properties_rail(store: AppStore) -> Scroll {
 
             let pending_feynman = store.selected_dossier.with(|d| {
                 d.as_ref()
-                    .is_none_or(|x| x.human_judgment.pending_human_review)
+                    .is_none_or(|x| x.human_judgment().pending_human_review)
             });
             let (strike_dot, strike_lbl, strike_col) = match dist_live {
                 Some(d) if d <= Decimal::ZERO => {

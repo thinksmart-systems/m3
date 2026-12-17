@@ -844,7 +844,7 @@ fn handle_screenshot(store: AppStore, raw_output_path: &str) -> AppControlRespon
 #[cfg(target_os = "macos")]
 fn capture_process_window_to_path(out_path: &Path) -> Result<u32, String> {
     let pid = std::process::id();
-    let wid = macos_window::find_onscreen_window_id(pid)?;
+    let wid = crate::platform_desktop::find_onscreen_window_id(pid)?;
 
     let out_str = out_path.to_string_lossy().into_owned();
     let output = std::process::Command::new("screencapture")
@@ -888,111 +888,6 @@ fn capture_process_window_to_path(out_path: &Path) -> Result<u32, String> {
 #[cfg(not(target_os = "macos"))]
 fn capture_process_window_to_path(_out_path: &Path) -> Result<u32, String> {
     Err("window screenshot capture is currently supported only on macOS".to_owned())
-}
-
-#[cfg(target_os = "macos")]
-mod macos_window {
-    use std::ffi::c_void;
-
-    type CFArrayRef = *const c_void;
-    type CFDictionaryRef = *const c_void;
-    type CFNumberRef = *const c_void;
-    type CFStringRef = *const c_void;
-
-    const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
-    const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
-    const K_CG_NULL_WINDOW_ID: u32 = 0;
-    const K_CF_NUMBER_SINT32_TYPE: isize = 3;
-
-    #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {
-        static kCGWindowOwnerPID: CFStringRef;
-        static kCGWindowNumber: CFStringRef;
-        static kCGWindowLayer: CFStringRef;
-
-        fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
-    }
-
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFArrayGetCount(the_array: CFArrayRef) -> isize;
-        fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: isize) -> *const c_void;
-        fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
-        fn CFNumberGetValue(number: CFNumberRef, the_type: isize, value_ptr: *mut c_void) -> u8;
-        fn CFRelease(cf: *const c_void);
-    }
-
-    struct CfArrayGuard(CFArrayRef);
-
-    impl Drop for CfArrayGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` was retained by `CGWindowListCopyWindowInfo`.
-                unsafe { CFRelease(self.0) };
-            }
-        }
-    }
-
-    fn dict_i32(dict: CFDictionaryRef, key: CFStringRef) -> Option<i32> {
-        if dict.is_null() || key.is_null() {
-            return None;
-        }
-        // SAFETY: `dict` and `key` are valid CoreFoundation references from the window list.
-        let num = unsafe { CFDictionaryGetValue(dict, key) };
-        if num.is_null() {
-            return None;
-        }
-        let mut out: i32 = 0;
-        // SAFETY: `num` is a CFNumber entry in the window info dictionary and `out` is valid.
-        let ok = unsafe {
-            CFNumberGetValue(
-                num,
-                K_CF_NUMBER_SINT32_TYPE,
-                (&raw mut out).cast::<c_void>(),
-            )
-        };
-        (ok != 0).then_some(out)
-    }
-
-    /// Finds the frontmost normal-layer onscreen window ID owned by `pid`.
-    pub(super) fn find_onscreen_window_id(pid: u32) -> Result<u32, String> {
-        let target_pid = i32::try_from(pid).map_err(|_| format!("invalid PID {pid}"))?;
-        let opts =
-            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS;
-        // SAFETY: CoreGraphics returns a newly retained CFArray or NULL.
-        let list = unsafe { CGWindowListCopyWindowInfo(opts, K_CG_NULL_WINDOW_ID) };
-        if list.is_null() {
-            return Err("CoreGraphics returned no window list".to_owned());
-        }
-        let _guard = CfArrayGuard(list);
-
-        // SAFETY: `list` is a valid non-null CFArrayRef.
-        let count = unsafe { CFArrayGetCount(list) };
-        for idx in 0..count {
-            // SAFETY: `idx` is within `0..count` on `list`.
-            let dict = unsafe { CFArrayGetValueAtIndex(list, idx) };
-            if dict.is_null() {
-                continue;
-            }
-            // SAFETY: `kCGWindowOwnerPID`, `kCGWindowLayer`, `kCGWindowNumber` are CoreGraphics globals.
-            let (owner_pid, layer, wid) = unsafe {
-                (
-                    dict_i32(dict, kCGWindowOwnerPID),
-                    dict_i32(dict, kCGWindowLayer),
-                    dict_i32(dict, kCGWindowNumber),
-                )
-            };
-            if owner_pid == Some(target_pid)
-                && layer == Some(0)
-                && let Some(raw_wid) = wid
-                && raw_wid > 0
-            {
-                return Ok(raw_wid as u32);
-            }
-        }
-
-        Err(format!("no onscreen M3 window found for PID {pid}"))
-    }
 }
 
 fn error_response(

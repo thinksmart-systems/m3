@@ -658,6 +658,7 @@ fn build_company_profiles(
                         centroid = vec![0.0f32; vec.len()];
                     }
                     if centroid.len() == vec.len() {
+                        #[allow(clippy::float_arithmetic)]
                         for (acc, val) in centroid.iter_mut().zip(vec.iter()) {
                             *acc += weight * val;
                         }
@@ -688,6 +689,7 @@ struct MutableCluster {
 }
 
 impl MutableCluster {
+    #[allow(clippy::float_arithmetic)]
     fn recompute_centroid(&mut self) {
         let Some(dim) = self
             .members
@@ -771,6 +773,7 @@ fn cluster_company_profiles(profiles: Vec<CompanyProfile>) -> Vec<ThemeCluster> 
             };
 
             if joins {
+                #[allow(clippy::float_arithmetic)]
                 let effective = sim
                     + if same_exact_sic {
                         0.20
@@ -870,22 +873,25 @@ fn finalize_cluster(cluster: MutableCluster) -> ThemeCluster {
     kw_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let keywords: Vec<String> = kw_list.into_iter().take(6).map(|(k, _)| k).collect();
 
-    let mut sim_sum = 0.0f32;
-    let mut sim_cnt = 0usize;
-    if !cluster.centroid.is_empty() {
-        for p in &cluster.members {
-            if p.centroid.len() == cluster.centroid.len() {
-                sim_sum += cosine_similarity(&p.centroid, &cluster.centroid).clamp(0.0, 1.0);
-                sim_cnt += 1;
+    #[allow(clippy::float_arithmetic)]
+    let avg_similarity = {
+        let mut sim_sum = 0.0f32;
+        let mut sim_cnt = 0usize;
+        if !cluster.centroid.is_empty() {
+            for p in &cluster.members {
+                if p.centroid.len() == cluster.centroid.len() {
+                    sim_sum += cosine_similarity(&p.centroid, &cluster.centroid).clamp(0.0, 1.0);
+                    sim_cnt += 1;
+                }
             }
         }
-    }
-    let avg_similarity = if sim_cnt > 0 {
-        sim_sum / (sim_cnt as f32)
-    } else if sic_codes.len() == 1 {
-        1.0
-    } else {
-        0.0
+        if sim_cnt > 0 {
+            sim_sum / (sim_cnt as f32)
+        } else if sic_codes.len() == 1 {
+            1.0
+        } else {
+            0.0
+        }
     };
 
     let median_roic_5y_pct = decimal_median(&mut roics);

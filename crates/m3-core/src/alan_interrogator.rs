@@ -983,16 +983,20 @@ fn build_company_context_preamble(paths: &WorkspacePaths, ticker: &str, lang: Ui
     }
 
     if let Some(d) = dossier_opt {
-        let stance = d.human_judgment.my_stance.as_deref().unwrap_or("UNDECIDED");
+        let stance = d
+            .human_judgment()
+            .my_stance
+            .as_deref()
+            .unwrap_or("UNDECIDED");
         let excerpt = truncate_chars(d.three_sentence_business.trim(), 240);
         lines.push(match lang {
             UiLang::Zh => format!(
                 "现有档案摘要（人类立场只读 {stance} | 待人类答辩 {}）：{excerpt}",
-                d.human_judgment.pending_human_review
+                d.human_judgment().pending_human_review
             ),
             UiLang::En => format!(
                 "Existing dossier (read-only human stance {stance} | pending_review={}): {excerpt}",
-                d.human_judgment.pending_human_review
+                d.human_judgment().pending_human_review
             ),
         });
     }
@@ -1418,7 +1422,7 @@ fn build_evidence_token(
         }
         AcmeEvidenceKind::Dossier => {
             let summary = if let Some(d) = dossier {
-                let review = if d.human_judgment.pending_human_review {
+                let review = if d.human_judgment().pending_human_review {
                     "human_judgment 待人类答辩拍板"
                 } else {
                     "已完成人类答辩"
@@ -2078,32 +2082,28 @@ mod tests {
             },
         )
         .unwrap();
-        store::save_dossier(
-            &paths,
-            &Dossier {
-                schema_version: 1,
-                ticker: "AAPL".into(),
-                name: "Apple Inc.".into(),
-                updated_at: "2026-12-01".into(),
-                draft_source: "test".into(),
-                three_sentence_business: "Ecosystem lock-in.".into(),
-                latticework: Latticework {
-                    microeconomics: String::new(),
-                    ecology: String::new(),
-                    psychology_incentives: String::new(),
-                    capital_allocation: String::new(),
-                },
-                premortem: vec!["Antitrust".into()],
-                open_questions: vec!["Services durability".into()],
-                human_judgment: crate::model::HumanJudgment {
-                    pending_human_review: false,
-                    my_stance: Some("Core compounder".into()),
-                    weight_rationale: None,
-                    falsification_metrics: vec!["Services GM < 65%".into()],
-                    feynman_checked_at: Some("2026-12-01".into()),
-                    evidence_snapshot_id: None,
-                },
+        let d = crate::domain_types::DossierDraftUpdate {
+            ticker: crate::domain_types::Ticker::parse("AAPL").unwrap(),
+            name: Some("Apple Inc.".into()),
+            updated_at: Some("2026-12-01".into()),
+            draft_source: "test".into(),
+            three_sentence_business: "Ecosystem lock-in.".into(),
+            latticework: Latticework {
+                microeconomics: String::new(),
+                ecology: String::new(),
+                psychology_incentives: String::new(),
+                capital_allocation: String::new(),
             },
+            premortem: vec!["Antitrust".into()],
+            open_questions: vec!["Services durability".into()],
+        };
+        crate::domain_types::save_ai_draft(&paths, &d).unwrap();
+        store::apply_feynman_sign_off(
+            &paths,
+            "AAPL",
+            "Core compounder".into(),
+            vec!["Services GM < 65%".into()],
+            "2026-12-01".into(),
         )
         .unwrap();
 

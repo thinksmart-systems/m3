@@ -647,32 +647,47 @@ pub(crate) fn execute_falsification_update(
 ) -> Result<serde_json::Value> {
     let upper = ticker.trim().to_ascii_uppercase();
     ensure!(!upper.is_empty(), "ticker cannot be empty");
-    let dossier = match action {
+    let typed_ticker = m3_core::Ticker::parse(&upper)?;
+    let existing = store::load_or_init_dossier(paths, typed_ticker.as_str())?;
+    let confirmed_at = store::civil_today_iso();
+    let confirmation = match action {
         "add" => {
             let text = metric
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .context("metric text is required for `add`")?;
-            store::add_falsification_metric(paths, &upper, text)?
+            m3_core::HumanJudgmentConfirmation::add_falsification_metric(
+                existing.human_judgment(),
+                text,
+                confirmed_at,
+            )?
         }
         "remove" => {
             let idx = index.context("index is required for `remove`")?;
-            let existing = store::load_or_init_dossier(paths, &upper)?;
-            let count = existing.human_judgment.falsification_metrics.len();
+            let count = existing.human_judgment().falsification_metrics.len();
             ensure!(
                 idx < count,
                 "falsification metric index {idx} out of range (count: {count})"
             );
-            store::remove_falsification_metric(paths, &upper, idx)?
+            m3_core::HumanJudgmentConfirmation::remove_falsification_metric(
+                existing.human_judgment(),
+                idx,
+                confirmed_at,
+            )?
         }
         "replace" => {
             let list = metrics.context("metrics array is required for `replace`")?;
-            store::update_falsification_metrics(paths, &upper, list)?
+            m3_core::HumanJudgmentConfirmation::with_falsification_metrics(
+                existing.human_judgment(),
+                list,
+                confirmed_at,
+            )?
         }
         other => {
             anyhow::bail!("unknown falsification action `{other}`; expected add | remove | replace")
         }
     };
+    let dossier = m3_core::save_human_judgment(paths, &typed_ticker, &confirmation)?;
 
     Ok(json!({
         "schema_version": 1,
@@ -680,8 +695,8 @@ pub(crate) fn execute_falsification_update(
         "data": {
             "ticker": dossier.ticker,
             "name": dossier.name,
-            "count": dossier.human_judgment.falsification_metrics.len(),
-            "falsification_metrics": dossier.human_judgment.falsification_metrics,
+            "count": dossier.human_judgment().falsification_metrics.len(),
+            "falsification_metrics": dossier.human_judgment().falsification_metrics,
         }
     }))
 }
@@ -765,7 +780,7 @@ pub(crate) fn execute_feynman_round(
             if metrics.is_empty()
                 && let Some(dos) = &dossier
             {
-                metrics = dos.human_judgment.falsification_metrics.clone();
+                metrics = dos.human_judgment().falsification_metrics.clone();
             }
             let prompt = feynman::compose_company_feynman_critique_prompt(
                 ticker,

@@ -217,23 +217,23 @@ pub fn apply_starter_pack(paths: &WorkspacePaths) -> Result<StarterPackReport> {
             fs::symlink_metadata(&dossier_path),
             Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
         ) {
-            let skeleton = Dossier {
-                schema_version: 1,
-                ticker: entry.ticker.clone(),
-                name: entry.name.clone(),
-                updated_at: today.clone(),
-                draft_source: "agent_draft".to_owned(),
-                three_sentence_business: "待运行 Alan 审讯工作流生成三句话商业逻辑。".to_owned(),
-                latticework: Latticework {
+            let skeleton = Dossier::from_draft_and_preserved_judgment(
+                1,
+                entry.ticker.clone(),
+                entry.name.clone(),
+                today.clone(),
+                "agent_draft".to_owned(),
+                "待运行 Alan 审讯工作流生成三句话商业逻辑。".to_owned(),
+                Latticework {
                     microeconomics: "待补充".to_owned(),
                     ecology: "待补充".to_owned(),
                     psychology_incentives: "待补充".to_owned(),
                     capital_allocation: "待补充".to_owned(),
                 },
-                premortem: Vec::new(),
-                open_questions: Vec::new(),
-                human_judgment: HumanJudgment::pending(),
-            };
+                Vec::new(),
+                Vec::new(),
+                HumanJudgment::pending(),
+            );
             store::write_json_atomic(&dossier_path, &skeleton)?;
         }
     }

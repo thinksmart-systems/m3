@@ -585,23 +585,23 @@ impl DossierDraftUpdate {
 
         let preserved_human_judgment = existing
             .as_ref()
-            .map(|d| d.human_judgment.clone())
+            .map(|d| d.human_judgment().clone())
             .unwrap_or_else(HumanJudgment::pending);
 
         let schema_version = existing.as_ref().map(|d| d.schema_version).unwrap_or(1);
 
-        Dossier {
+        Dossier::from_draft_and_preserved_judgment(
             schema_version,
-            ticker: self.ticker.as_str().to_owned(),
+            self.ticker.as_str().to_owned(),
             name,
             updated_at,
-            draft_source: self.draft_source.clone(),
-            three_sentence_business: self.three_sentence_business.clone(),
-            latticework: self.latticework.clone(),
-            premortem: self.premortem.clone(),
-            open_questions: self.open_questions.clone(),
-            human_judgment: preserved_human_judgment,
-        }
+            self.draft_source.clone(),
+            self.three_sentence_business.clone(),
+            self.latticework.clone(),
+            self.premortem.clone(),
+            self.open_questions.clone(),
+            preserved_human_judgment,
+        )
     }
 }
 
@@ -668,6 +668,47 @@ impl HumanJudgmentConfirmation {
         Self::confirm_by_human(judgment, checked_at)
     }
 
+    /// Constructs a human-confirmed replacement of `falsification_metrics` while preserving all
+    /// other fields of `existing`.
+    pub fn with_falsification_metrics(
+        existing: &HumanJudgment,
+        falsification_metrics: Vec<String>,
+        confirmed_at: impl Into<String>,
+    ) -> std::result::Result<Self, DomainTypeError> {
+        let mut judgment = existing.clone();
+        judgment.falsification_metrics = falsification_metrics;
+        Self::confirm_by_human(judgment, confirmed_at)
+    }
+
+    /// Constructs a human-confirmed addition of a single falsification metric while preserving all
+    /// other fields of `existing`. Blank/duplicate metrics are normalized away.
+    pub fn add_falsification_metric(
+        existing: &HumanJudgment,
+        metric: &str,
+        confirmed_at: impl Into<String>,
+    ) -> std::result::Result<Self, DomainTypeError> {
+        let mut metrics = existing.falsification_metrics.clone();
+        let trimmed = metric.trim();
+        if !trimmed.is_empty() {
+            metrics.push(trimmed.to_owned());
+        }
+        Self::with_falsification_metrics(existing, metrics, confirmed_at)
+    }
+
+    /// Constructs a human-confirmed removal of a falsification metric at `index` while preserving
+    /// all other fields of `existing`. Out-of-bounds indices are a safe no-op.
+    pub fn remove_falsification_metric(
+        existing: &HumanJudgment,
+        index: usize,
+        confirmed_at: impl Into<String>,
+    ) -> std::result::Result<Self, DomainTypeError> {
+        let mut metrics = existing.falsification_metrics.clone();
+        if index < metrics.len() {
+            metrics.remove(index);
+        }
+        Self::with_falsification_metrics(existing, metrics, confirmed_at)
+    }
+
     /// Returns the human confirmation timestamp.
     pub fn confirmed_at(&self) -> &str {
         &self.confirmed_at
@@ -718,14 +759,13 @@ pub fn save_human_judgment(
     confirmation: &HumanJudgmentConfirmation,
 ) -> Result<Dossier> {
     let mut dossier = store::load_or_init_dossier(paths, ticker.as_str())?;
-    let mut judgment = confirmation.judgment().clone();
-    if judgment.evidence_snapshot_id.is_none()
-        && let Some(snap) =
-            crate::evidence_snapshot::capture_evidence_snapshot_for_ticker(paths, ticker.as_str())?
-    {
-        judgment.evidence_snapshot_id = Some(snap.snapshot_id);
-    }
-    dossier.human_judgment = judgment;
+    let snapshot_id = if confirmation.judgment().evidence_snapshot_id.is_none() {
+        crate::evidence_snapshot::capture_evidence_snapshot_for_ticker(paths, ticker.as_str())?
+            .map(|snap| snap.snapshot_id)
+    } else {
+        None
+    };
+    dossier.apply_confirmed_judgment_with_snapshot(confirmation, snapshot_id);
     dossier.updated_at = store::civil_today_iso();
     store::save_dossier(paths, &dossier)?;
     Ok(dossier)
@@ -752,6 +792,51 @@ pub fn load_cached_price_by_ticker(
 /// Recomputes a deterministic [`MungerReport`] for a validated [`Ticker`].
 pub fn recompute_by_ticker(paths: &WorkspacePaths, ticker: &Ticker) -> Result<MungerReport> {
     store::recompute_ticker(paths, ticker.as_str())
+}
+
+/// Deterministic `Decimal` signal score for strike-zone inbox items, rounded to 2 decimal places.
+pub(crate) fn strike_signal_score_f64(dist: Decimal, quality_score: Decimal) -> f64 {
+    let d_zero = Decimal::ZERO;
+    let d_100 = Decimal::from(100);
+    let score_dec = if dist <= d_zero {
+        (Decimal::from(86)
+            + (-dist).clamp(d_zero, Decimal::from(10))
+            + (quality_score / d_100) * Decimal::from(4))
+        .clamp(Decimal::from(60), Decimal::new(995, 1))
+    } else {
+        (Decimal::from(74)
+            + (Decimal::from(5) - dist).clamp(d_zero, Decimal::from(5)) * Decimal::from(2)
+            + (quality_score / d_100) * Decimal::from(3))
+        .clamp(Decimal::from(55), Decimal::from(88))
+    };
+    score_dec
+        .round_dp(2)
+        .to_string()
+        .parse::<f64>()
+        .unwrap_or(0.0)
+}
+
+/// Deterministic `Decimal` signal score for discovery inbox items, rounded to 2 decimal places.
+pub(crate) fn discovery_signal_score_f64(
+    quality_score: Decimal,
+    roic_5y_avg_pct: Option<Decimal>,
+    strict_fcf_yield_pct: Option<Decimal>,
+) -> f64 {
+    let d_zero = Decimal::ZERO;
+    let roic = roic_5y_avg_pct.unwrap_or(d_zero);
+    let fcf = strict_fcf_yield_pct.unwrap_or(d_zero);
+    let score_dec = (Decimal::from(55)
+        + (quality_score.clamp(d_zero, Decimal::from(100)) / Decimal::from(100))
+            * Decimal::from(25)
+        + (roic.clamp(Decimal::from(15), Decimal::from(60)) - Decimal::from(15))
+            * Decimal::new(25, 2)
+        + fcf.clamp(d_zero, Decimal::from(12)) * Decimal::new(5, 1))
+    .clamp(Decimal::from(55), Decimal::from(96));
+    score_dec
+        .round_dp(2)
+        .to_string()
+        .parse::<f64>()
+        .unwrap_or(0.0)
 }
 
 #[cfg(test)]
@@ -899,9 +984,9 @@ mod tests {
         // 1. Initial AI draft creates dossier with pending_human_review = true.
         let draft_v1 = sample_draft("aapl", "alan_interrogator_v1", "First AI summary");
         let saved_v1 = save_ai_draft(&paths, &draft_v1).expect("save draft v1");
-        assert!(saved_v1.human_judgment.pending_human_review);
-        assert_eq!(saved_v1.human_judgment.my_stance, None);
-        assert_eq!(saved_v1.human_judgment.feynman_checked_at, None);
+        assert!(saved_v1.human_judgment().pending_human_review);
+        assert_eq!(saved_v1.human_judgment().my_stance, None);
+        assert_eq!(saved_v1.human_judgment().feynman_checked_at, None);
 
         // 2. Human explicitly signs off via HumanJudgmentConfirmation.
         let confirmation = HumanJudgmentConfirmation::feynman_sign_off(
@@ -930,7 +1015,7 @@ mod tests {
             feynman_checked_at: Some("2026-12-11".to_owned()),
             evidence_snapshot_id: None,
         };
-        assert_eq!(after_human.human_judgment, expected_judgment);
+        assert_eq!(after_human.human_judgment(), &expected_judgment);
         assert_eq!(after_human.three_sentence_business, "First AI summary");
 
         // 3. Subsequent AI draft re-writes AI fields, but human_judgment stays 100% intact.
@@ -946,7 +1031,8 @@ mod tests {
         );
         assert_eq!(after_ai_v2.draft_source, "alan_interrogator_v2");
         assert_eq!(
-            after_ai_v2.human_judgment, expected_judgment,
+            after_ai_v2.human_judgment(),
+            &expected_judgment,
             "AI draft must never mutate human_judgment"
         );
 
@@ -954,7 +1040,7 @@ mod tests {
         let reloaded = store::load_dossier(&paths, "AAPL")
             .expect("load dossier")
             .expect("dossier exists");
-        assert_eq!(reloaded.human_judgment, expected_judgment);
+        assert_eq!(reloaded.human_judgment(), &expected_judgment);
         assert_eq!(
             reloaded.three_sentence_business,
             "Updated AI summary after Q4 10-K"
@@ -1030,7 +1116,8 @@ mod tests {
         assert_eq!(merged.ticker, "AAPL");
         assert_eq!(merged.three_sentence_business, "Deserialized AI summary");
         assert_eq!(
-            merged.human_judgment, saved_human.human_judgment,
+            merged.human_judgment(),
+            saved_human.human_judgment(),
             "lowercase JSON draft must never erase existing uppercase dossier human_judgment"
         );
 

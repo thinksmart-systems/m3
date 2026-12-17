@@ -155,8 +155,8 @@ pub fn needs_feynman_graduation_gate(dossier: Option<&Dossier>) -> bool {
     match dossier {
         None => true,
         Some(d) => {
-            d.human_judgment.pending_human_review
-                || d.human_judgment
+            d.human_judgment().pending_human_review
+                || d.human_judgment()
                     .feynman_checked_at
                     .as_deref()
                     .map(str::trim)
@@ -1035,22 +1035,22 @@ mod tests {
     }
 
     fn sample_dossier(pending: bool, checked_at: Option<&str>) -> Dossier {
-        Dossier {
-            schema_version: 1,
-            ticker: "HRMY".into(),
-            name: "Harmony Biosciences".into(),
-            updated_at: "2026-11-26".into(),
-            draft_source: "test".into(),
-            three_sentence_business: "Narcolepsy specialty pharma.".into(),
-            latticework: Latticework {
+        Dossier::from_draft_and_preserved_judgment(
+            1,
+            "HRMY".into(),
+            "Harmony Biosciences".into(),
+            "2026-11-26".into(),
+            "test".into(),
+            "Narcolepsy specialty pharma.".into(),
+            Latticework {
                 microeconomics: "Orphan drug exclusivity".into(),
                 ecology: "Narrow rare-disease niche".into(),
                 psychology_incentives: "Focused commercial team".into(),
                 capital_allocation: "Debt paydown and pipeline".into(),
             },
-            premortem: vec!["LOE cliff in 2030".into()],
-            open_questions: vec!["Next-gen pitolisant uptake?".into()],
-            human_judgment: HumanJudgment {
+            vec!["LOE cliff in 2030".into()],
+            vec!["Next-gen pitolisant uptake?".into()],
+            HumanJudgment {
                 pending_human_review: pending,
                 my_stance: None,
                 weight_rationale: None,
@@ -1058,7 +1058,7 @@ mod tests {
                 feynman_checked_at: checked_at.map(str::to_owned),
                 evidence_snapshot_id: None,
             },
-        }
+        )
     }
 
     #[test]

@@ -6,10 +6,10 @@ on:
   workflow_dispatch:
     inputs:
       mutate_file:
-        description: "Optional path to a specific Rust file to mutate (defaults to crates/m3-core/src/calculator.rs)"
+        description: "Optional path to a specific Rust file to mutate (leave blank to run full weekly suite)"
         required: false
         type: string
-        default: "crates/m3-core/src/calculator.rs"
+        default: ""
 
 permissions:
   contents: read
@@ -25,12 +25,26 @@ env:
 
 jobs:
   mutants:
-    name: Mutation Testing (m3-core, shard ${{ matrix.shard }})
+    name: Mutation Testing (${{ matrix.target.name }}, shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    if: inputs.mutate_file == '' || matrix.target.name == 'calculator'
     strategy:
       fail-fast: false
       matrix:
+        target:
+          - name: calculator
+            file: crates/m3-core/src/calculator.rs
+            test_filter: calculator::
+            timeout: 30
+          - name: atomic_io
+            file: crates/m3-core/src/atomic_io.rs
+            test_filter: atomic_io::
+            timeout: 30
+          - name: domain_types
+            file: crates/m3-core/src/domain_types.rs
+            test_filter: domain_types::
+            timeout: 30
         shard: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@v7
@@ -54,20 +68,25 @@ jobs:
 
       - name: Run cargo mutants on target file
         env:
-          MUTATE_FILE: ${{ inputs.mutate_file || 'crates/m3-core/src/calculator.rs' }}
+          CUSTOM_MUTATE_FILE: ${{ inputs.mutate_file }}
+          DEFAULT_MUTATE_FILE: ${{ matrix.target.file }}
+          DEFAULT_TEST_FILTER: ${{ matrix.target.test_filter }}
+          DEFAULT_TIMEOUT: ${{ matrix.target.timeout }}
           MUTATION_SHARD: ${{ matrix.shard }}/4
         run: |
-          echo "Running cargo-mutants on ${MUTATE_FILE} (shard ${MUTATION_SHARD})"
-          if [ "${MUTATE_FILE}" = "crates/m3-core/src/calculator.rs" ]; then
-            test_args=(--lib calculator:: --locked)
-            timeout=30
-          else
+          if [ -n "${CUSTOM_MUTATE_FILE}" ]; then
+            mutate_file="${CUSTOM_MUTATE_FILE}"
             test_args=(--lib --locked)
             timeout=60
+          else
+            mutate_file="${DEFAULT_MUTATE_FILE}"
+            test_args=(--lib "${DEFAULT_TEST_FILTER}" --locked)
+            timeout="${DEFAULT_TIMEOUT}"
           fi
+          echo "Running cargo-mutants on ${mutate_file} (shard ${MUTATION_SHARD})"
           cargo mutants \
             --package m3-core \
-            --file "${MUTATE_FILE}" \
+            --file "${mutate_file}" \
             --timeout "$timeout" \
             --shard "$MUTATION_SHARD" \
             --sharding round-robin \
@@ -78,7 +97,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: mutants-out-shard-${{ matrix.shard }}
+          name: mutants-out-${{ matrix.target.name }}-shard-${{ matrix.shard }}
           path: mutants.out
           retention-days: 14
           if-no-files-found: warn
@@ -90,14 +109,19 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: mutants-out-shard-*
+          pattern: mutants-out-*-shard-*
           path: reports
 
       - name: Reject incomplete or empty mutation runs
         run: |
+          shopt -s nullglob
           caught_total=0
-          for shard in 0 1 2 3; do
-            report="reports/mutants-out-shard-$shard"
+          report_dirs=(reports/mutants-out-*-shard-*)
+          if [ "${#report_dirs[@]}" -eq 0 ]; then
+            echo "::error::No mutation report artifacts found"
+            exit 1
+          fi
+          for report in "${report_dirs[@]}"; do
             expected=$(jq -er 'if type == "array" then length else error("invalid mutant list") end' "$report/mutants.json")
             # Round-robin shards may be empty when a focused run has fewer than four candidates.
             if [ "$expected" -eq 0 ]; then
@@ -109,12 +133,12 @@ jobs:
                 and (.caught + .unviable) == $expected)
               | .caught
             ' "$report/outcomes.json"); then
-              echo "::error::Incomplete mutation results in shard $shard"
+              echo "::error::Incomplete mutation results in $report"
               exit 1
             fi
             caught_total=$((caught_total + caught))
           done
           if [ "$caught_total" -eq 0 ]; then
-            echo "::error::No mutants were caught across the four shards"
+            echo "::error::No mutants were caught across all shards"
             exit 1
           fi

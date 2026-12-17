@@ -378,8 +378,18 @@ pub(super) fn sync_universe_with_sec_urls<F: FnMut(&str)>(
     sync_universe_with_sec_urls_structured(paths, opts, sec_urls, |prog| on_progress(&prog.message))
 }
 
+#[allow(clippy::float_arithmetic)]
 pub(super) fn format_mb(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+#[allow(clippy::float_arithmetic)]
+fn progress_fraction(base: f32, span: f32, done: u64, total: Option<u64>, fallback: f32) -> f32 {
+    let ratio = total
+        .filter(|&t| t > 0)
+        .map(|t| (done as f32 / t as f32).clamp(0.0, 1.0))
+        .unwrap_or(fallback);
+    base + span * ratio
 }
 
 pub(super) fn parse_progress_ratio(msg: &str) -> Option<(usize, usize)> {
@@ -497,10 +507,6 @@ pub(super) fn sync_universe_with_sec_urls_structured<F: FnMut(UniverseSyncProgre
         tickers_downloaded,
         now,
         &mut |dl, total| {
-            let ratio = total
-                .filter(|&t| t > 0)
-                .map(|t| (dl as f32 / t as f32).clamp(0.0, 1.0))
-                .unwrap_or(0.5);
             let msg = match total.filter(|&t| t > 0) {
                 Some(t) => format!(
                     "下载 SEC SIC 索引（{} / {}）...",
@@ -509,8 +515,11 @@ pub(super) fn sync_universe_with_sec_urls_structured<F: FnMut(UniverseSyncProgre
                 ),
                 None => format!("下载 SEC SIC 索引（{}）...", format_mb(dl)),
             };
-            let mut prog =
-                UniverseSyncProgress::new(UniverseSyncStage::Index, 0.04 + 0.08 * ratio, msg);
+            let mut prog = UniverseSyncProgress::new(
+                UniverseSyncStage::Index,
+                progress_fraction(0.04, 0.08, dl, total, 0.5),
+                msg,
+            );
             prog.downloaded_bytes = Some(dl);
             prog.total_bytes = total;
             on_progress(prog);
@@ -548,10 +557,6 @@ pub(super) fn sync_universe_with_sec_urls_structured<F: FnMut(UniverseSyncProgre
         },
         |tmp_path| validate_companyfacts_zip_tmp(tmp_path, &listed_ciks, &expected_parsed_active),
         &mut |dl, total| {
-            let ratio = total
-                .filter(|&t| t > 0)
-                .map(|t| (dl as f32 / t as f32).clamp(0.0, 1.0))
-                .unwrap_or(0.5);
             let msg = match total.filter(|&t| t > 0) {
                 Some(t) => format!(
                     "下载 SEC companyfacts.zip（{} / {}）...",
@@ -560,8 +565,11 @@ pub(super) fn sync_universe_with_sec_urls_structured<F: FnMut(UniverseSyncProgre
                 ),
                 None => format!("下载 SEC companyfacts.zip（{}）...", format_mb(dl)),
             };
-            let mut prog =
-                UniverseSyncProgress::new(UniverseSyncStage::DownloadSec, 0.12 + 0.36 * ratio, msg);
+            let mut prog = UniverseSyncProgress::new(
+                UniverseSyncStage::DownloadSec,
+                progress_fraction(0.12, 0.36, dl, total, 0.5),
+                msg,
+            );
             prog.downloaded_bytes = Some(dl);
             prog.total_bytes = total;
             on_progress(prog);
@@ -623,7 +631,8 @@ pub(super) fn sync_universe_with_sec_urls_structured<F: FnMut(UniverseSyncProgre
         let active_facts_path = staged_facts.active_path(&active_paths.facts_zip_path);
         let mut parse_progress_adapter = |msg: &str| {
             let mut prog = if let Some((done, total)) = parse_progress_ratio(msg) {
-                let frac = 0.48 + 0.20 * (done as f32 / total.max(1) as f32);
+                let frac =
+                    progress_fraction(0.48, 0.20, done as u64, Some(total.max(1) as u64), 0.0);
                 let mut p = UniverseSyncProgress::new(UniverseSyncStage::ParseAndCommit, frac, msg);
                 p.parsed_companies = Some(done);
                 p
@@ -1090,10 +1099,9 @@ pub(super) fn sync_universe_with_sec_urls_structured<F: FnMut(UniverseSyncProgre
             now,
             &mut report,
             &mut |done, total| {
-                let ratio = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
                 let mut q_prog = UniverseSyncProgress::new(
                     UniverseSyncStage::Quotes,
-                    0.72 + 0.23 * ratio,
+                    progress_fraction(0.72, 0.23, done as u64, Some(total.max(1) as u64), 0.0),
                     format!("补充候选池与观察池报价 ({done}/{total})…"),
                 );
                 q_prog.lake_ready = true;

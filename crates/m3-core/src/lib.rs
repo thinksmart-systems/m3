@@ -1,4 +1,5 @@
 #![deny(unsafe_code)]
+#![deny(clippy::float_arithmetic)]
 
 //! Core domain library for Project M3 (Munger Workbench).
 //!

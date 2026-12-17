@@ -6074,7 +6074,7 @@ impl AppStore {
         }
         let paths = self.paths.get_untracked();
         let l = self.lang.get_untracked();
-        match store::add_falsification_metric(&paths, &norm_ticker, trimmed) {
+        match super::add_confirmed_falsification_metric(&paths, &norm_ticker, trimmed) {
             Ok(dossier) => {
                 if self
                     .selected_ticker
@@ -6105,7 +6105,7 @@ impl AppStore {
         }
         let paths = self.paths.get_untracked();
         let l = self.lang.get_untracked();
-        match store::remove_falsification_metric(&paths, &norm_ticker, index) {
+        match super::remove_confirmed_falsification_metric(&paths, &norm_ticker, index) {
             Ok(dossier) => {
                 if self
                     .selected_ticker
@@ -6169,13 +6169,13 @@ impl AppStore {
         self.feynman_draft_stance.set(
             dossier
                 .as_ref()
-                .and_then(|d| d.human_judgment.my_stance.clone())
+                .and_then(|d| d.human_judgment().my_stance.clone())
                 .unwrap_or_default(),
         );
         self.feynman_draft_metrics.set(
             dossier
                 .as_ref()
-                .map(|d| d.human_judgment.falsification_metrics.clone())
+                .map(|d| d.human_judgment().falsification_metrics.clone())
                 .unwrap_or_default(),
         );
         self.feynman_busy.set(false);

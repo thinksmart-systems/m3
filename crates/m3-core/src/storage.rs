@@ -525,6 +525,7 @@ pub fn clean_storage_category(
 }
 
 /// Formats byte counts cleanly for macOS-style storage summaries (`0 B`, `KB`, `MB`, `GB`).
+#[allow(clippy::float_arithmetic)]
 pub fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;

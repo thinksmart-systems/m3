@@ -1,4 +1,6 @@
-//! NSH 0.7.0 cross-platform UI crate for Project M3.
+#![deny(unsafe_code)]
+
+//! NSH 0.10.0 cross-platform UI crate for Project M3.
 
 pub mod agent_bridge;
 pub mod app;
@@ -7,6 +9,7 @@ pub mod control_ipc;
 pub mod format;
 pub mod icons;
 pub mod palette;
+#[allow(unsafe_code)]
 pub mod platform_desktop;
 pub mod stores;
 pub mod theme;

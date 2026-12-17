@@ -57,22 +57,22 @@ fn temp_workspace(label: &str) -> (PathBuf, WorkspacePaths) {
     )
     .unwrap();
 
-    let dossier = Dossier {
-        schema_version: 1,
-        ticker: "AAPL".to_string(),
-        name: "Apple Inc.".to_string(),
-        updated_at: "2026-12-01".to_string(),
-        draft_source: "initial".to_string(),
-        three_sentence_business: "Initial business summary.".to_string(),
-        latticework: Latticework {
+    let dossier = Dossier::from_draft_and_preserved_judgment(
+        1,
+        "AAPL".to_string(),
+        "Apple Inc.".to_string(),
+        "2026-12-01".to_string(),
+        "initial".to_string(),
+        "Initial business summary.".to_string(),
+        Latticework {
             microeconomics: "Ecosystem lock-in".to_string(),
             ecology: "High switching cost".to_string(),
             psychology_incentives: "Brand trust".to_string(),
             capital_allocation: "Buybacks".to_string(),
         },
-        premortem: vec!["Platform regulation".to_string()],
-        open_questions: vec!["Services margin durability".to_string()],
-        human_judgment: HumanJudgment {
+        vec!["Platform regulation".to_string()],
+        vec!["Services margin durability".to_string()],
+        HumanJudgment {
             pending_human_review: false,
             my_stance: Some("Core compounder at <= 20x strict OE".to_string()),
             weight_rationale: Some("10% max sleeve".to_string()),
@@ -80,7 +80,7 @@ fn temp_workspace(label: &str) -> (PathBuf, WorkspacePaths) {
             feynman_checked_at: Some("2026-12-01".to_string()),
             evidence_snapshot_id: None,
         },
-    };
+    );
     store::write_json_atomic(&paths.dossier_path("AAPL"), &dossier).unwrap();
 
     (dir, paths)
@@ -215,14 +215,14 @@ async fn controlled_draft_writes_are_atomic_and_preserve_human_judgment() {
     let on_disk = store::load_dossier(&paths, "AAPL").unwrap().unwrap();
     assert_eq!(on_disk.three_sentence_business, "Post-write RMW roundtrip.");
     assert_eq!(
-        on_disk.human_judgment.my_stance.as_deref(),
+        on_disk.human_judgment().my_stance.as_deref(),
         Some("Core compounder at <= 20x strict OE")
     );
     assert_eq!(
-        on_disk.human_judgment.falsification_metrics,
+        on_disk.human_judgment().falsification_metrics,
         vec!["Services GM < 65%"]
     );
-    assert!(!on_disk.human_judgment.pending_human_review);
+    assert!(!on_disk.human_judgment().pending_human_review);
 
     // 3. Smuggling human_judgment in patch.json MUST return NoAccess and leave disk untouched.
     let fid_evil = Fid(402);
@@ -264,7 +264,7 @@ async fn controlled_draft_writes_are_atomic_and_preserve_human_judgment() {
         "Post-write RMW roundtrip."
     );
     assert_eq!(
-        on_disk_after.human_judgment.my_stance.as_deref(),
+        on_disk_after.human_judgment().my_stance.as_deref(),
         Some("Core compounder at <= 20x strict OE")
     );
 

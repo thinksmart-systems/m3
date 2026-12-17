@@ -1449,23 +1449,22 @@ mod tests {
         };
         store::write_json_atomic(&paths.price_path("AAPL"), &price).unwrap();
 
-        let dossier = Dossier {
-            schema_version: 1,
-            ticker: "AAPL".into(),
-            name: "Apple Inc.".into(),
-            updated_at: "2026-11-18".into(),
-            draft_source: "manual_seed".into(),
-            three_sentence_business: "端到端软硬件生态锁定高留存用户并用回购放大每股股东盈余。"
-                .into(),
-            latticework: Latticework {
+        let dossier = Dossier::from_draft_and_preserved_judgment(
+            1,
+            "AAPL".into(),
+            "Apple Inc.".into(),
+            "2026-11-18".into(),
+            "manual_seed".into(),
+            "端到端软硬件生态锁定高留存用户并用回购放大每股股东盈余。".into(),
+            Latticework {
                 microeconomics: "生态转换成本高".into(),
                 ecology: "端侧 AI 与服务黏性".into(),
                 psychology_incentives: "以每股自由现金流为核心配资".into(),
                 capital_allocation: "持续净回购压缩股本".into(),
             },
-            premortem: vec!["硬件换机周期拉长叠加强监管拆分 App Store".into()],
-            open_questions: vec!["服务业务毛利率能否维持 70% 以上？".into()],
-            human_judgment: HumanJudgment {
+            vec!["硬件换机周期拉长叠加强监管拆分 App Store".into()],
+            vec!["服务业务毛利率能否维持 70% 以上？".into()],
+            HumanJudgment {
                 pending_human_review: true,
                 my_stance: Some("WAITING_FOR_STRIKE_150".into()),
                 weight_rationale: Some("核心能力圈保留".into()),
@@ -1473,7 +1472,7 @@ mod tests {
                 feynman_checked_at: Some("2026-11-18".into()),
                 evidence_snapshot_id: None,
             },
-        };
+        );
         store::write_json_atomic(&paths.dossier_path("AAPL"), &dossier).unwrap();
         // Seed LakeDb with L0 universe_snapshot + L1 filings/events/doc_chunks for citations & peers.
         let db = LakeDb::open(&paths).unwrap();
@@ -1875,12 +1874,12 @@ mod tests {
         );
         let dossier_after = store::load_dossier(&paths, "AAPL").unwrap().unwrap();
         assert_eq!(
-            dossier_after.human_judgment.my_stance,
-            dossier_before.human_judgment.my_stance
+            dossier_after.human_judgment().my_stance,
+            dossier_before.human_judgment().my_stance
         );
         assert_eq!(
-            dossier_after.human_judgment.pending_human_review,
-            dossier_before.human_judgment.pending_human_review
+            dossier_after.human_judgment().pending_human_review,
+            dossier_before.human_judgment().pending_human_review
         );
 
         let _ = fs::remove_dir_all(&dir);
