@@ -124,7 +124,7 @@ Current storage locations
 
 ## Development
 
-Requires macOS on Apple Silicon (`aarch64-apple-darwin`), Rust `1.98.1` (`rustfmt`, `clippy`), and Node.js + `pnpm` (for `website/` only):
+Requires macOS on Apple Silicon (`aarch64-apple-darwin`), Rust `1.99.1` (`rustfmt`, `clippy`), and Node.js + `pnpm` (for `website/` only):
 
 ```bash
 # Formatting & strict lint gate (zero warnings; zero production .unwrap()/.expect())
