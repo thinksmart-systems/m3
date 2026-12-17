@@ -1211,4 +1211,94 @@ mod tests {
             70.44
         );
     }
+
+    #[test]
+    fn human_judgment_confirmation_metric_editing_preserves_other_fields() {
+        let base = HumanJudgment {
+            pending_human_review: false,
+            my_stance: Some("Long-term compounder".to_owned()),
+            weight_rationale: Some("Core 10%".to_owned()),
+            falsification_metrics: vec!["Gross margin < 40%".to_owned()],
+            feynman_checked_at: Some("2026-12-01".to_owned()),
+            evidence_snapshot_id: Some("snap-1".to_owned()),
+        };
+
+        // with_falsification_metrics normalizes, trims, deduplicates, and preserves other fields.
+        let replaced = HumanJudgmentConfirmation::with_falsification_metrics(
+            &base,
+            vec![
+                "  ROIC < 15%  ".to_owned(),
+                " ".to_owned(),
+                "ROIC < 15%".to_owned(),
+                "SBC / OCF > 20%".to_owned(),
+            ],
+            "2026-12-12",
+        )
+        .expect("replace metrics");
+        assert_eq!(
+            replaced.judgment().falsification_metrics,
+            vec!["ROIC < 15%", "SBC / OCF > 20%"]
+        );
+        assert_eq!(replaced.judgment().my_stance, base.my_stance);
+        assert_eq!(replaced.judgment().weight_rationale, base.weight_rationale);
+        assert_eq!(
+            replaced.judgment().feynman_checked_at,
+            base.feynman_checked_at
+        );
+        assert_eq!(
+            replaced.judgment().evidence_snapshot_id,
+            base.evidence_snapshot_id
+        );
+        assert!(!replaced.judgment().pending_human_review);
+
+        // add_falsification_metric appends non-blank unique entries and ignores blanks/duplicates.
+        let added = HumanJudgmentConfirmation::add_falsification_metric(
+            replaced.judgment(),
+            "  Net debt / OE > 2x ",
+            "2026-12-13",
+        )
+        .expect("add metric");
+        assert_eq!(
+            added.judgment().falsification_metrics,
+            vec!["ROIC < 15%", "SBC / OCF > 20%", "Net debt / OE > 2x"]
+        );
+        let blank_noop = HumanJudgmentConfirmation::add_falsification_metric(
+            added.judgment(),
+            "   ",
+            "2026-12-13",
+        )
+        .expect("blank noop");
+        assert_eq!(
+            blank_noop.judgment().falsification_metrics,
+            added.judgment().falsification_metrics
+        );
+
+        // remove_falsification_metric removes in-bounds index and no-ops out-of-bounds.
+        let removed = HumanJudgmentConfirmation::remove_falsification_metric(
+            added.judgment(),
+            1,
+            "2026-12-14",
+        )
+        .expect("remove metric");
+        assert_eq!(
+            removed.judgment().falsification_metrics,
+            vec!["ROIC < 15%", "Net debt / OE > 2x"]
+        );
+        let oob = HumanJudgmentConfirmation::remove_falsification_metric(
+            removed.judgment(),
+            99,
+            "2026-12-14",
+        )
+        .expect("oob noop");
+        assert_eq!(
+            oob.judgment().falsification_metrics,
+            removed.judgment().falsification_metrics
+        );
+
+        // Empty confirmation timestamp is always rejected.
+        assert!(matches!(
+            HumanJudgmentConfirmation::with_falsification_metrics(&base, vec![], "  "),
+            Err(DomainTypeError::MissingConfirmationTimestamp)
+        ));
+    }
 }
