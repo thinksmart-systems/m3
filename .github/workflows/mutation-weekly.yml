@@ -28,7 +28,6 @@ jobs:
     name: Mutation Testing (${{ matrix.target.name }}, shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    if: inputs.mutate_file == '' || matrix.target.name == 'calculator'
     strategy:
       fail-fast: false
       matrix:
@@ -67,6 +66,7 @@ jobs:
           tool: cargo-mutants@27.1.0
 
       - name: Run cargo mutants on target file
+        if: inputs.mutate_file == '' || matrix.target.name == 'calculator'
         env:
           CUSTOM_MUTATE_FILE: ${{ inputs.mutate_file }}
           DEFAULT_MUTATE_FILE: ${{ matrix.target.file }}
@@ -94,7 +94,7 @@ jobs:
             -- "${test_args[@]}"
 
       - name: Upload mutants.out report
-        if: always()
+        if: always() && (inputs.mutate_file == '' || matrix.target.name == 'calculator')
         uses: actions/upload-artifact@v7
         with:
           name: mutants-out-${{ matrix.target.name }}-shard-${{ matrix.shard }}

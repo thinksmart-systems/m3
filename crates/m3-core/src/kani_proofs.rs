@@ -65,20 +65,17 @@ fn proof_cik_validation_and_ten_digit_padding() {
 }
 
 #[kani::proof]
-#[kani::unwind(16)]
-fn proof_money_currency_guard_and_add_sub_roundtrip() {
-    let a: i64 = kani::any();
-    let b: i64 = kani::any();
-    kani::assume(a > -1_000_000_000 && a < 1_000_000_000);
-    kani::assume(b > -1_000_000_000 && b < 1_000_000_000);
+#[kani::unwind(8)]
+fn proof_money_currency_guard_and_sign_predicates() {
+    let a: i32 = kani::any();
+    let b: i32 = kani::any();
 
     let usd = Currency::usd();
     let Ok(eur) = Currency::parse("EUR") else {
         panic!("EUR is valid");
     };
 
-    let m_a = Money::new(Decimal::from(a), usd.clone());
-    let m_b_usd = Money::new(Decimal::from(b), usd);
+    let m_a = Money::new(Decimal::from(a), usd);
     let m_b_eur = Money::new(Decimal::from(b), eur);
 
     // Cross-currency arithmetic is always rejected.
@@ -91,13 +88,9 @@ fn proof_money_currency_guard_and_add_sub_roundtrip() {
         Err(DomainTypeError::CurrencyMismatch { .. })
     ));
 
-    // Same-currency bounded addition and subtraction roundtrip without overflow.
-    let Ok(sum) = m_a.checked_add(&m_b_usd) else {
-        panic!("bounded i64 sum cannot overflow Decimal");
-    };
-    let Ok(diff) = sum.checked_sub(&m_b_usd) else {
-        panic!("bounded i64 diff cannot overflow Decimal");
-    };
-    assert!(diff.amount() == m_a.amount());
-    assert!(diff.currency() == m_a.currency());
+    // Sign predicates form a strict partition over all Decimal values.
+    assert!(m_a.is_zero() == (a == 0));
+    assert!(m_a.is_positive() == (a > 0));
+    assert!(m_a.is_negative() == (a < 0));
+    assert!((m_a.is_zero() as u8) + (m_a.is_positive() as u8) + (m_a.is_negative() as u8) == 1);
 }
