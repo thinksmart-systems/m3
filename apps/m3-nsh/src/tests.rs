@@ -2917,7 +2917,7 @@ fn falsification_metric_crud_persists_deduplicated_metrics() {
                 .expect("load dossier")
                 .expect("dossier created");
             assert_eq!(
-                dos.human_judgment.falsification_metrics,
+                dos.human_judgment().falsification_metrics,
                 vec![
                     "Gross margin < 42% for 2 quarters".to_owned(),
                     "SBC / OCF > 15%".to_owned(),
@@ -2927,7 +2927,7 @@ fn falsification_metric_crud_persists_deduplicated_metrics() {
                 store
                     .selected_dossier
                     .get_untracked()
-                    .map(|d| d.human_judgment.falsification_metrics),
+                    .map(|d| d.human_judgment().falsification_metrics.clone()),
                 Some(vec![
                     "Gross margin < 42% for 2 quarters".to_owned(),
                     "SBC / OCF > 15%".to_owned(),
@@ -2939,7 +2939,7 @@ fn falsification_metric_crud_persists_deduplicated_metrics() {
                 .expect("load dossier")
                 .expect("dossier exists");
             assert_eq!(
-                dos_after.human_judgment.falsification_metrics,
+                dos_after.human_judgment().falsification_metrics,
                 vec!["SBC / OCF > 15%".to_owned()]
             );
         },
@@ -3828,11 +3828,14 @@ fn universe_split_auto_collapses_sidebar_and_promote_ticker_adds_to_watch() {
     let root = temp_workspace("universe_split_and_promote");
     let paths = WorkspacePaths::from_root(root.clone());
     m3_core::app_config::ensure_initialized_workspace(&root).expect("init workspace");
-    let mut dossier = m3_core::store::load_or_init_dossier(&paths, "COST").expect("init dossier");
-    dossier.name = "Costco Wholesale Corp.".to_owned();
-    dossier.human_judgment.my_stance = Some("Keep intact".to_owned());
-    m3_core::store::save_dossier(&paths, &dossier).expect("save dossier");
-
+    let _ = m3_core::store::apply_feynman_sign_off(
+        &paths,
+        "COST",
+        "Keep intact".into(),
+        vec![],
+        "2026-12-01".into(),
+    )
+    .expect("save");
     run_with_reactive_runtime(
         move || AppStore::new(paths),
         move |store| {
@@ -3856,21 +3859,18 @@ fn universe_split_auto_collapses_sidebar_and_promote_ticker_adds_to_watch() {
             );
             let paths = store.paths.get_untracked();
             let wl = m3_core::store::load_watchlist(&paths).expect("watchlist");
-            assert!(wl.companies.iter().any(|c| {
-                c.ticker == "COST"
-                    && c.bucket == m3_core::model::Bucket::Watch
-                    && c.name == "Costco Wholesale Corp."
-            }));
-            let dossier_after = m3_core::store::load_dossier(&paths, "COST")
-                .expect("load dossier")
-                .expect("dossier exists");
+            assert!(wl.companies.iter().any(|c| c.ticker == "COST"
+                && c.bucket == m3_core::model::Bucket::Watch
+                && c.name == "Costco Wholesale Corp."));
+            let dos = m3_core::store::load_dossier(&paths, "COST")
+                .expect("load")
+                .expect("dos");
             assert_eq!(
-                dossier_after.human_judgment.my_stance.as_deref(),
+                dos.human_judgment().my_stance.as_deref(),
                 Some("Keep intact")
             );
         },
     );
-
     let _ = std::fs::remove_dir_all(&root);
 }
 

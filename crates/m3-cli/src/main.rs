@@ -1,4 +1,5 @@
 #![deny(unsafe_code)]
+#![deny(clippy::float_arithmetic)]
 
 use anyhow::Result;
 

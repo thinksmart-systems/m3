@@ -229,7 +229,12 @@ impl Cik {
         {
             return Err(DomainTypeError::InvalidCik(raw.to_owned()));
         }
-        Ok(Self(format!("{trimmed:0>10}")))
+        let mut padded = String::with_capacity(10);
+        for _ in 0..(10 - trimmed.len()) {
+            padded.push('0');
+        }
+        padded.push_str(trimmed);
+        Ok(Self(padded))
     }
 
     /// Returns the 10-digit zero-padded CIK string.
@@ -585,23 +590,23 @@ impl DossierDraftUpdate {
 
         let preserved_human_judgment = existing
             .as_ref()
-            .map(|d| d.human_judgment.clone())
+            .map(|d| d.human_judgment().clone())
             .unwrap_or_else(HumanJudgment::pending);
 
         let schema_version = existing.as_ref().map(|d| d.schema_version).unwrap_or(1);
 
-        Dossier {
+        Dossier::from_draft_and_preserved_judgment(
             schema_version,
-            ticker: self.ticker.as_str().to_owned(),
+            self.ticker.as_str().to_owned(),
             name,
             updated_at,
-            draft_source: self.draft_source.clone(),
-            three_sentence_business: self.three_sentence_business.clone(),
-            latticework: self.latticework.clone(),
-            premortem: self.premortem.clone(),
-            open_questions: self.open_questions.clone(),
-            human_judgment: preserved_human_judgment,
-        }
+            self.draft_source.clone(),
+            self.three_sentence_business.clone(),
+            self.latticework.clone(),
+            self.premortem.clone(),
+            self.open_questions.clone(),
+            preserved_human_judgment,
+        )
     }
 }
 
@@ -668,6 +673,47 @@ impl HumanJudgmentConfirmation {
         Self::confirm_by_human(judgment, checked_at)
     }
 
+    /// Constructs a human-confirmed replacement of `falsification_metrics` while preserving all
+    /// other fields of `existing`.
+    pub fn with_falsification_metrics(
+        existing: &HumanJudgment,
+        falsification_metrics: Vec<String>,
+        confirmed_at: impl Into<String>,
+    ) -> std::result::Result<Self, DomainTypeError> {
+        let mut judgment = existing.clone();
+        judgment.falsification_metrics = falsification_metrics;
+        Self::confirm_by_human(judgment, confirmed_at)
+    }
+
+    /// Constructs a human-confirmed addition of a single falsification metric while preserving all
+    /// other fields of `existing`. Blank/duplicate metrics are normalized away.
+    pub fn add_falsification_metric(
+        existing: &HumanJudgment,
+        metric: &str,
+        confirmed_at: impl Into<String>,
+    ) -> std::result::Result<Self, DomainTypeError> {
+        let mut metrics = existing.falsification_metrics.clone();
+        let trimmed = metric.trim();
+        if !trimmed.is_empty() {
+            metrics.push(trimmed.to_owned());
+        }
+        Self::with_falsification_metrics(existing, metrics, confirmed_at)
+    }
+
+    /// Constructs a human-confirmed removal of a falsification metric at `index` while preserving
+    /// all other fields of `existing`. Out-of-bounds indices are a safe no-op.
+    pub fn remove_falsification_metric(
+        existing: &HumanJudgment,
+        index: usize,
+        confirmed_at: impl Into<String>,
+    ) -> std::result::Result<Self, DomainTypeError> {
+        let mut metrics = existing.falsification_metrics.clone();
+        if index < metrics.len() {
+            metrics.remove(index);
+        }
+        Self::with_falsification_metrics(existing, metrics, confirmed_at)
+    }
+
     /// Returns the human confirmation timestamp.
     pub fn confirmed_at(&self) -> &str {
         &self.confirmed_at
@@ -718,14 +764,13 @@ pub fn save_human_judgment(
     confirmation: &HumanJudgmentConfirmation,
 ) -> Result<Dossier> {
     let mut dossier = store::load_or_init_dossier(paths, ticker.as_str())?;
-    let mut judgment = confirmation.judgment().clone();
-    if judgment.evidence_snapshot_id.is_none()
-        && let Some(snap) =
-            crate::evidence_snapshot::capture_evidence_snapshot_for_ticker(paths, ticker.as_str())?
-    {
-        judgment.evidence_snapshot_id = Some(snap.snapshot_id);
-    }
-    dossier.human_judgment = judgment;
+    let snapshot_id = if confirmation.judgment().evidence_snapshot_id.is_none() {
+        crate::evidence_snapshot::capture_evidence_snapshot_for_ticker(paths, ticker.as_str())?
+            .map(|snap| snap.snapshot_id)
+    } else {
+        None
+    };
+    dossier.apply_confirmed_judgment_with_snapshot(confirmation, snapshot_id);
     dossier.updated_at = store::civil_today_iso();
     store::save_dossier(paths, &dossier)?;
     Ok(dossier)
@@ -752,6 +797,51 @@ pub fn load_cached_price_by_ticker(
 /// Recomputes a deterministic [`MungerReport`] for a validated [`Ticker`].
 pub fn recompute_by_ticker(paths: &WorkspacePaths, ticker: &Ticker) -> Result<MungerReport> {
     store::recompute_ticker(paths, ticker.as_str())
+}
+
+/// Deterministic `Decimal` signal score for strike-zone inbox items, rounded to 2 decimal places.
+pub(crate) fn strike_signal_score_f64(dist: Decimal, quality_score: Decimal) -> f64 {
+    let d_zero = Decimal::ZERO;
+    let d_100 = Decimal::from(100);
+    let score_dec = if dist <= d_zero {
+        (Decimal::from(86)
+            + (-dist).clamp(d_zero, Decimal::from(10))
+            + (quality_score / d_100) * Decimal::from(4))
+        .clamp(Decimal::from(60), Decimal::new(995, 1))
+    } else {
+        (Decimal::from(74)
+            + (Decimal::from(5) - dist).clamp(d_zero, Decimal::from(5)) * Decimal::from(2)
+            + (quality_score / d_100) * Decimal::from(3))
+        .clamp(Decimal::from(55), Decimal::from(88))
+    };
+    score_dec
+        .round_dp(2)
+        .to_string()
+        .parse::<f64>()
+        .unwrap_or(0.0)
+}
+
+/// Deterministic `Decimal` signal score for discovery inbox items, rounded to 2 decimal places.
+pub(crate) fn discovery_signal_score_f64(
+    quality_score: Decimal,
+    roic_5y_avg_pct: Option<Decimal>,
+    strict_fcf_yield_pct: Option<Decimal>,
+) -> f64 {
+    let d_zero = Decimal::ZERO;
+    let roic = roic_5y_avg_pct.unwrap_or(d_zero);
+    let fcf = strict_fcf_yield_pct.unwrap_or(d_zero);
+    let score_dec = (Decimal::from(55)
+        + (quality_score.clamp(d_zero, Decimal::from(100)) / Decimal::from(100))
+            * Decimal::from(25)
+        + (roic.clamp(Decimal::from(15), Decimal::from(60)) - Decimal::from(15))
+            * Decimal::new(25, 2)
+        + fcf.clamp(d_zero, Decimal::from(12)) * Decimal::new(5, 1))
+    .clamp(Decimal::from(55), Decimal::from(96));
+    score_dec
+        .round_dp(2)
+        .to_string()
+        .parse::<f64>()
+        .unwrap_or(0.0)
 }
 
 #[cfg(test)]
@@ -899,9 +989,9 @@ mod tests {
         // 1. Initial AI draft creates dossier with pending_human_review = true.
         let draft_v1 = sample_draft("aapl", "alan_interrogator_v1", "First AI summary");
         let saved_v1 = save_ai_draft(&paths, &draft_v1).expect("save draft v1");
-        assert!(saved_v1.human_judgment.pending_human_review);
-        assert_eq!(saved_v1.human_judgment.my_stance, None);
-        assert_eq!(saved_v1.human_judgment.feynman_checked_at, None);
+        assert!(saved_v1.human_judgment().pending_human_review);
+        assert_eq!(saved_v1.human_judgment().my_stance, None);
+        assert_eq!(saved_v1.human_judgment().feynman_checked_at, None);
 
         // 2. Human explicitly signs off via HumanJudgmentConfirmation.
         let confirmation = HumanJudgmentConfirmation::feynman_sign_off(
@@ -930,7 +1020,7 @@ mod tests {
             feynman_checked_at: Some("2026-12-11".to_owned()),
             evidence_snapshot_id: None,
         };
-        assert_eq!(after_human.human_judgment, expected_judgment);
+        assert_eq!(after_human.human_judgment(), &expected_judgment);
         assert_eq!(after_human.three_sentence_business, "First AI summary");
 
         // 3. Subsequent AI draft re-writes AI fields, but human_judgment stays 100% intact.
@@ -946,7 +1036,8 @@ mod tests {
         );
         assert_eq!(after_ai_v2.draft_source, "alan_interrogator_v2");
         assert_eq!(
-            after_ai_v2.human_judgment, expected_judgment,
+            after_ai_v2.human_judgment(),
+            &expected_judgment,
             "AI draft must never mutate human_judgment"
         );
 
@@ -954,7 +1045,7 @@ mod tests {
         let reloaded = store::load_dossier(&paths, "AAPL")
             .expect("load dossier")
             .expect("dossier exists");
-        assert_eq!(reloaded.human_judgment, expected_judgment);
+        assert_eq!(reloaded.human_judgment(), &expected_judgment);
         assert_eq!(
             reloaded.three_sentence_business,
             "Updated AI summary after Q4 10-K"
@@ -1030,10 +1121,184 @@ mod tests {
         assert_eq!(merged.ticker, "AAPL");
         assert_eq!(merged.three_sentence_business, "Deserialized AI summary");
         assert_eq!(
-            merged.human_judgment, saved_human.human_judgment,
+            merged.human_judgment(),
+            saved_human.human_judgment(),
             "lowercase JSON draft must never erase existing uppercase dossier human_judgment"
         );
 
         let _ = std::fs::remove_dir_all(&paths.repo_root);
+    }
+
+    #[test]
+    fn strike_and_discovery_signal_scores_cover_branches_clamps_and_rounding() {
+        // Strike branch 1: dist <= 0 (in strike zone)
+        // dist = -4, quality = 75 -> 86 + 4 + 0.75*4 = 93.0
+        assert_eq!(
+            strike_signal_score_f64(Decimal::from(-4), Decimal::from(75)),
+            93.0
+        );
+        // Boundary dist == 0 takes the <= 0 branch: 86 + 0 + 0.5*4 = 88.0
+        assert_eq!(
+            strike_signal_score_f64(Decimal::ZERO, Decimal::from(50)),
+            88.0
+        );
+        // Clamp (-dist) at 10 and ceiling at 99.5: 86 + 10 + 1.0*4 = 100 -> 99.5
+        assert_eq!(
+            strike_signal_score_f64(Decimal::from(-25), Decimal::from(100)),
+            99.5
+        );
+        // Floor clamp at 60.0 when quality is deeply negative
+        assert_eq!(
+            strike_signal_score_f64(Decimal::ZERO, Decimal::from(-1000)),
+            60.0
+        );
+        // Rounding to 2 decimal places: 86 + 1.234 + (33.333/100)*4 = 88.56732 -> 88.57
+        assert_eq!(
+            strike_signal_score_f64(Decimal::new(-1234, 3), Decimal::new(33333, 3)),
+            88.57
+        );
+
+        // Strike branch 2: dist > 0 (approaching strike zone)
+        // dist = 2, quality = 80 -> 74 + (5-2)*2 + 0.8*3 = 82.4
+        assert_eq!(
+            strike_signal_score_f64(Decimal::from(2), Decimal::from(80)),
+            82.4
+        );
+        // dist > 5 clamps (5 - dist) to 0: 74 + 0 + 0.5*3 = 75.5
+        assert_eq!(
+            strike_signal_score_f64(Decimal::from(8), Decimal::from(50)),
+            75.5
+        );
+        // Ceiling clamp at 88.0: 74 + 10 + 6 = 90 -> 88.0
+        assert_eq!(
+            strike_signal_score_f64(Decimal::new(1, 2), Decimal::from(200)),
+            88.0
+        );
+        // Floor clamp at 55.0
+        assert_eq!(
+            strike_signal_score_f64(Decimal::from(10), Decimal::from(-1000)),
+            55.0
+        );
+
+        // Discovery scoring: 55 + (q_clamped/100)*25 + (roic_clamped-15)*0.25 + fcf_clamped*0.5
+        // Mid-range: q=80 (+20), roic=35 (+5), fcf=6 (+3) -> 83.0
+        assert_eq!(
+            discovery_signal_score_f64(
+                Decimal::from(80),
+                Some(Decimal::from(35)),
+                Some(Decimal::from(6)),
+            ),
+            83.0
+        );
+        // None roic/fcf default to 0 (clamped to 15 and 0): 55 + 0 + 0 + 0 = 55.0
+        assert_eq!(discovery_signal_score_f64(Decimal::ZERO, None, None), 55.0);
+        // Ceiling clamp at 96.0: q=150->100 (+25), roic=90->60 (+11.25), fcf=20->12 (+6) -> 97.25 -> 96.0
+        assert_eq!(
+            discovery_signal_score_f64(
+                Decimal::from(150),
+                Some(Decimal::from(90)),
+                Some(Decimal::from(20)),
+            ),
+            96.0
+        );
+        // Rounding to 2 decimal places: q=50 (+12.5), roic=20.111 (+1.27775), fcf=3.333 (+1.6665) -> 70.44425 -> 70.44
+        assert_eq!(
+            discovery_signal_score_f64(
+                Decimal::from(50),
+                Some(Decimal::new(20111, 3)),
+                Some(Decimal::new(3333, 3)),
+            ),
+            70.44
+        );
+    }
+
+    #[test]
+    fn human_judgment_confirmation_metric_editing_preserves_other_fields() {
+        let base = HumanJudgment {
+            pending_human_review: false,
+            my_stance: Some("Long-term compounder".to_owned()),
+            weight_rationale: Some("Core 10%".to_owned()),
+            falsification_metrics: vec!["Gross margin < 40%".to_owned()],
+            feynman_checked_at: Some("2026-12-01".to_owned()),
+            evidence_snapshot_id: Some("snap-1".to_owned()),
+        };
+
+        // with_falsification_metrics normalizes, trims, deduplicates, and preserves other fields.
+        let replaced = HumanJudgmentConfirmation::with_falsification_metrics(
+            &base,
+            vec![
+                "  ROIC < 15%  ".to_owned(),
+                " ".to_owned(),
+                "ROIC < 15%".to_owned(),
+                "SBC / OCF > 20%".to_owned(),
+            ],
+            "2026-12-12",
+        )
+        .expect("replace metrics");
+        assert_eq!(
+            replaced.judgment().falsification_metrics,
+            vec!["ROIC < 15%", "SBC / OCF > 20%"]
+        );
+        assert_eq!(replaced.judgment().my_stance, base.my_stance);
+        assert_eq!(replaced.judgment().weight_rationale, base.weight_rationale);
+        assert_eq!(
+            replaced.judgment().feynman_checked_at,
+            base.feynman_checked_at
+        );
+        assert_eq!(
+            replaced.judgment().evidence_snapshot_id,
+            base.evidence_snapshot_id
+        );
+        assert!(!replaced.judgment().pending_human_review);
+
+        // add_falsification_metric appends non-blank unique entries and ignores blanks/duplicates.
+        let added = HumanJudgmentConfirmation::add_falsification_metric(
+            replaced.judgment(),
+            "  Net debt / OE > 2x ",
+            "2026-12-13",
+        )
+        .expect("add metric");
+        assert_eq!(
+            added.judgment().falsification_metrics,
+            vec!["ROIC < 15%", "SBC / OCF > 20%", "Net debt / OE > 2x"]
+        );
+        let blank_noop = HumanJudgmentConfirmation::add_falsification_metric(
+            added.judgment(),
+            "   ",
+            "2026-12-13",
+        )
+        .expect("blank noop");
+        assert_eq!(
+            blank_noop.judgment().falsification_metrics,
+            added.judgment().falsification_metrics
+        );
+
+        // remove_falsification_metric removes in-bounds index and no-ops out-of-bounds.
+        let removed = HumanJudgmentConfirmation::remove_falsification_metric(
+            added.judgment(),
+            1,
+            "2026-12-14",
+        )
+        .expect("remove metric");
+        assert_eq!(
+            removed.judgment().falsification_metrics,
+            vec!["ROIC < 15%", "Net debt / OE > 2x"]
+        );
+        let oob = HumanJudgmentConfirmation::remove_falsification_metric(
+            removed.judgment(),
+            99,
+            "2026-12-14",
+        )
+        .expect("oob noop");
+        assert_eq!(
+            oob.judgment().falsification_metrics,
+            removed.judgment().falsification_metrics
+        );
+
+        // Empty confirmation timestamp is always rejected.
+        assert!(matches!(
+            HumanJudgmentConfirmation::with_falsification_metrics(&base, vec![], "  "),
+            Err(DomainTypeError::MissingConfirmationTimestamp)
+        ));
     }
 }

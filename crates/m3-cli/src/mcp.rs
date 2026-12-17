@@ -2366,8 +2366,8 @@ mod tests {
             sha256_hex,
         },
         model::{
-            Bucket, CompanyEntry, DataSource, DecisionJournal, Dossier, HumanJudgment, Latticework,
-            ValuationAssumptions, WarningFlag, WarningSeverity, WatchlistFile,
+            Bucket, CompanyEntry, DataSource, DecisionJournal, Latticework, ValuationAssumptions,
+            WarningFlag, WarningSeverity, WatchlistFile,
         },
         proactive::{
             BriefingPeriod, CircleBriefing, SignalTriageRecord, TriageQuote, TriageVerdict,
@@ -2434,11 +2434,10 @@ mod tests {
         )
         .unwrap();
 
-        let dossier = Dossier {
-            schema_version: 1,
-            ticker: "MCO".into(),
-            name: "Moody's Corporation".into(),
-            updated_at: "2026-11-25T00:00:00Z".into(),
+        let draft = m3_core::DossierDraftUpdate {
+            ticker: m3_core::Ticker::parse("MCO").unwrap(),
+            name: Some("Moody's Corporation".into()),
+            updated_at: Some("2026-11-25T00:00:00Z".into()),
             draft_source: "agent_draft".into(),
             three_sentence_business: "Sells bond ratings and credit analytics.".into(),
             latticework: Latticework {
@@ -2449,16 +2448,16 @@ mod tests {
             },
             premortem: vec!["Regulatory unbundling of rating mandates".into()],
             open_questions: vec!["Private credit rating share shift?".into()],
-            human_judgment: HumanJudgment {
-                pending_human_review: false,
-                my_stance: Some("Keep human stance untouched".into()),
-                weight_rationale: Some("Toll bridge remains intact".into()),
-                falsification_metrics: vec!["Operating margin < 35%".into()],
-                feynman_checked_at: Some("2026-11-01".into()),
-                evidence_snapshot_id: None,
-            },
         };
-        store::write_json_atomic(&paths.dossier_path("MCO"), &dossier).unwrap();
+        m3_core::save_ai_draft(&paths, &draft).unwrap();
+        let _ = m3_core::store::apply_feynman_sign_off(
+            &paths,
+            "MCO",
+            "Keep human stance untouched".into(),
+            vec!["Operating margin < 35%".into()],
+            "2026-11-01".into(),
+        )
+        .unwrap();
         save_budget_config(&paths, &BudgetConfig::default()).unwrap();
         save_themes(
             &paths,
@@ -3478,13 +3477,13 @@ mod tests {
         let reloaded_dossier = store::load_dossier(&paths, "MCO").unwrap().unwrap();
         assert_eq!(
             reloaded_dossier
-                .human_judgment
+                .human_judgment()
                 .feynman_checked_at
                 .as_deref(),
             Some("2026-11-01")
         );
         assert_eq!(
-            reloaded_dossier.human_judgment.my_stance.as_deref(),
+            reloaded_dossier.human_judgment().my_stance.as_deref(),
             Some("Keep human stance untouched")
         );
 

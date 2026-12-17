@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 //! Dual-mode entrypoint for `m3-nsh`: CLI subcommands run synchronously via `m3-cli`,
 //! otherwise launches the NSH 0.10.0 Obsidian workbench.
 

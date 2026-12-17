@@ -932,7 +932,7 @@ mod tests {
         )?;
         let dossier = save_human_judgment(&paths, &Ticker::parse("COST")?, &confirmation)?;
         assert_eq!(
-            dossier.human_judgment.evidence_snapshot_id.as_deref(),
+            dossier.human_judgment().evidence_snapshot_id.as_deref(),
             Some(snap_id_v1.as_str())
         );
 

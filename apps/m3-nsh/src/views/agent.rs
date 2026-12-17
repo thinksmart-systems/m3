@@ -3083,7 +3083,7 @@ fn dossier_staff_draft_section(store: AppStore) -> View {
         );
 
         if let Some(dossier) = dossier_opt {
-            let pending = dossier.human_judgment.pending_human_review;
+            let pending = dossier.human_judgment().pending_human_review;
             let quad = |title: &str, body: &str| {
                 view()
                     .flex_1()

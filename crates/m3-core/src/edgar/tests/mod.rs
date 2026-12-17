@@ -1,5 +1,6 @@
 mod cash_edge_cases;
 mod debt_and_period_tests;
+mod http_cache_protection;
 mod st_investment_tests;
 
 use super::*;

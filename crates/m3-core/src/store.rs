@@ -388,19 +388,7 @@ fn normalize_dossier_ticker(raw: &str) -> Result<String> {
         .map_err(|_| anyhow::anyhow!("公司代码不能为空或包含非法路径字符"))
 }
 
-fn normalize_falsification_metrics(metrics: Vec<String>) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for item in metrics {
-        let trimmed = item.trim();
-        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
-            out.push(trimmed.to_owned());
-        }
-    }
-    out
-}
-
-pub fn save_dossier(paths: &WorkspacePaths, dossier: &Dossier) -> Result<()> {
+pub(crate) fn save_dossier(paths: &WorkspacePaths, dossier: &Dossier) -> Result<()> {
     let upper = normalize_dossier_ticker(&dossier.ticker)?;
     let mut normalized = dossier.clone();
     normalized.ticker = upper.clone();
@@ -433,67 +421,23 @@ pub fn load_or_init_dossier(paths: &WorkspacePaths, ticker: &str) -> Result<Doss
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| upper.clone());
 
-    Ok(Dossier {
-        schema_version: 1,
-        ticker: upper,
-        name: resolved_name,
-        updated_at: civil_today_iso(),
-        draft_source: "human_init".to_owned(),
-        three_sentence_business: String::new(),
-        latticework: Latticework {
+    Ok(Dossier::from_draft_and_preserved_judgment(
+        1,
+        upper,
+        resolved_name,
+        civil_today_iso(),
+        "human_init".to_owned(),
+        String::new(),
+        Latticework {
             microeconomics: String::new(),
             ecology: String::new(),
             psychology_incentives: String::new(),
             capital_allocation: String::new(),
         },
-        premortem: Vec::new(),
-        open_questions: Vec::new(),
-        human_judgment: HumanJudgment::pending(),
-    })
-}
-
-pub fn update_falsification_metrics(
-    paths: &WorkspacePaths,
-    ticker: &str,
-    metrics: Vec<String>,
-) -> Result<Dossier> {
-    let mut dossier = load_or_init_dossier(paths, ticker)?;
-    dossier.human_judgment.falsification_metrics = normalize_falsification_metrics(metrics);
-    dossier.updated_at = civil_today_iso();
-    save_dossier(paths, &dossier)?;
-    Ok(dossier)
-}
-
-pub fn add_falsification_metric(
-    paths: &WorkspacePaths,
-    ticker: &str,
-    metric: &str,
-) -> Result<Dossier> {
-    let trimmed = metric.trim();
-    let mut dossier = load_or_init_dossier(paths, ticker)?;
-    if trimmed.is_empty() {
-        return Ok(dossier);
-    }
-    let mut metrics = dossier.human_judgment.falsification_metrics.clone();
-    metrics.push(trimmed.to_owned());
-    dossier.human_judgment.falsification_metrics = normalize_falsification_metrics(metrics);
-    dossier.updated_at = civil_today_iso();
-    save_dossier(paths, &dossier)?;
-    Ok(dossier)
-}
-
-pub fn remove_falsification_metric(
-    paths: &WorkspacePaths,
-    ticker: &str,
-    index: usize,
-) -> Result<Dossier> {
-    let mut dossier = load_or_init_dossier(paths, ticker)?;
-    if index < dossier.human_judgment.falsification_metrics.len() {
-        dossier.human_judgment.falsification_metrics.remove(index);
-        dossier.updated_at = civil_today_iso();
-        save_dossier(paths, &dossier)?;
-    }
-    Ok(dossier)
+        Vec::new(),
+        Vec::new(),
+        HumanJudgment::pending(),
+    ))
 }
 
 pub fn apply_feynman_sign_off(
@@ -513,7 +457,7 @@ pub fn apply_feynman_sign_off(
     };
     let confirmation = HumanJudgmentConfirmation::feynman_sign_off(
         Some(my_stance),
-        existing.human_judgment.weight_rationale,
+        existing.human_judgment().weight_rationale.clone(),
         falsification_metrics,
         checked,
     )?;
@@ -1821,23 +1765,23 @@ pub fn add_or_update_company_with_cik(
     save_watchlist(paths, &wl)?;
 
     if !paths.dossier_path(&upper).exists() {
-        let skeleton = Dossier {
-            schema_version: 1,
-            ticker: upper.clone(),
-            name: entry.name.clone(),
-            updated_at: civil_today_iso(),
-            draft_source: "agent_draft".to_owned(),
-            three_sentence_business: "待运行 Alan 审讯工作流生成三句话商业逻辑。".to_owned(),
-            latticework: Latticework {
+        let skeleton = Dossier::from_draft_and_preserved_judgment(
+            1,
+            upper.clone(),
+            entry.name.clone(),
+            civil_today_iso(),
+            "agent_draft".to_owned(),
+            "待运行 Alan 审讯工作流生成三句话商业逻辑。".to_owned(),
+            Latticework {
                 microeconomics: "待补充".to_owned(),
                 ecology: "待补充".to_owned(),
                 psychology_incentives: "待补充".to_owned(),
                 capital_allocation: "待补充".to_owned(),
             },
-            premortem: Vec::new(),
-            open_questions: Vec::new(),
-            human_judgment: HumanJudgment::pending(),
-        };
+            Vec::new(),
+            Vec::new(),
+            HumanJudgment::pending(),
+        );
         write_json_atomic(&paths.dossier_path(&upper), &skeleton)?;
     }
 
@@ -4141,46 +4085,78 @@ mod tests {
 
         let init = load_or_init_dossier(&paths, " hrmy ").unwrap();
         assert_eq!(init.ticker, "HRMY");
-        assert!(init.human_judgment.pending_human_review);
-        assert!(init.human_judgment.falsification_metrics.is_empty());
-        assert_eq!(init.human_judgment.feynman_checked_at, None);
+        assert!(init.human_judgment().pending_human_review);
+        assert!(init.human_judgment().falsification_metrics.is_empty());
+        assert_eq!(init.human_judgment().feynman_checked_at, None);
 
-        let updated = update_falsification_metrics(
-            &paths,
-            "hrmy",
+        let hrmy = Ticker::parse("hrmy").unwrap();
+        let conf_updated = HumanJudgmentConfirmation::with_falsification_metrics(
+            init.human_judgment(),
             vec![
                 "  Gross margin < 75% ".into(),
                 "".into(),
                 "Gross margin < 75%".into(),
                 "ROIC < 15%".into(),
             ],
+            "2026-11-26T04:00:00Z",
         )
         .unwrap();
+        let updated = save_human_judgment(&paths, &hrmy, &conf_updated).unwrap();
         assert_eq!(
-            updated.human_judgment.falsification_metrics,
+            updated.human_judgment().falsification_metrics,
             vec!["Gross margin < 75%", "ROIC < 15%"]
         );
         assert!(paths.dossiers_dir().join("HRMY.json").exists());
 
-        let added = add_falsification_metric(&paths, "HRMY", "  Net debt / OE > 2x  ").unwrap();
+        let conf_added = HumanJudgmentConfirmation::add_falsification_metric(
+            updated.human_judgment(),
+            "  Net debt / OE > 2x  ",
+            "2026-11-26T04:05:00Z",
+        )
+        .unwrap();
+        let added = save_human_judgment(&paths, &hrmy, &conf_added).unwrap();
         assert_eq!(
-            added.human_judgment.falsification_metrics,
+            added.human_judgment().falsification_metrics,
             vec!["Gross margin < 75%", "ROIC < 15%", "Net debt / OE > 2x"]
         );
         // Adding duplicate or blank preserves order and does not duplicate.
-        let deduped = add_falsification_metric(&paths, "HRMY", "ROIC < 15%").unwrap();
-        assert_eq!(deduped.human_judgment.falsification_metrics.len(), 3);
-        let blank_noop = add_falsification_metric(&paths, "HRMY", "   ").unwrap();
-        assert_eq!(blank_noop.human_judgment.falsification_metrics.len(), 3);
+        let conf_dedup = HumanJudgmentConfirmation::add_falsification_metric(
+            added.human_judgment(),
+            "ROIC < 15%",
+            "2026-11-26T04:06:00Z",
+        )
+        .unwrap();
+        let deduped = save_human_judgment(&paths, &hrmy, &conf_dedup).unwrap();
+        assert_eq!(deduped.human_judgment().falsification_metrics.len(), 3);
+        let conf_blank = HumanJudgmentConfirmation::add_falsification_metric(
+            deduped.human_judgment(),
+            "   ",
+            "2026-11-26T04:07:00Z",
+        )
+        .unwrap();
+        let blank_noop = save_human_judgment(&paths, &hrmy, &conf_blank).unwrap();
+        assert_eq!(blank_noop.human_judgment().falsification_metrics.len(), 3);
 
-        let removed = remove_falsification_metric(&paths, "HRMY", 1).unwrap();
+        let conf_removed = HumanJudgmentConfirmation::remove_falsification_metric(
+            blank_noop.human_judgment(),
+            1,
+            "2026-11-26T04:08:00Z",
+        )
+        .unwrap();
+        let removed = save_human_judgment(&paths, &hrmy, &conf_removed).unwrap();
         assert_eq!(
-            removed.human_judgment.falsification_metrics,
+            removed.human_judgment().falsification_metrics,
             vec!["Gross margin < 75%", "Net debt / OE > 2x"]
         );
         // Out-of-bounds index is a safe no-op.
-        let oob = remove_falsification_metric(&paths, "HRMY", 99).unwrap();
-        assert_eq!(oob.human_judgment.falsification_metrics.len(), 2);
+        let conf_oob = HumanJudgmentConfirmation::remove_falsification_metric(
+            removed.human_judgment(),
+            99,
+            "2026-11-26T04:09:00Z",
+        )
+        .unwrap();
+        let oob = save_human_judgment(&paths, &hrmy, &conf_oob).unwrap();
+        assert_eq!(oob.human_judgment().falsification_metrics.len(), 2);
 
         let signed = apply_feynman_sign_off(
             &paths,
@@ -4195,24 +4171,24 @@ mod tests {
             "2026-11-26T04:30:00Z".into(),
         )
         .unwrap();
-        assert!(!signed.human_judgment.pending_human_review);
+        assert!(!signed.human_judgment().pending_human_review);
         assert_eq!(
-            signed.human_judgment.my_stance.as_deref(),
+            signed.human_judgment().my_stance.as_deref(),
             Some("Core compounder at <= 15x owner earnings")
         );
         assert_eq!(
-            signed.human_judgment.falsification_metrics,
+            signed.human_judgment().falsification_metrics,
             vec!["WAKIX Rx < 5%", "Gross margin < 75%"]
         );
         assert_eq!(
-            signed.human_judgment.feynman_checked_at.as_deref(),
+            signed.human_judgment().feynman_checked_at.as_deref(),
             Some("2026-11-26T04:30:00Z")
         );
 
         let reloaded = load_or_init_dossier(&paths, "HRMY").unwrap();
-        assert!(!reloaded.human_judgment.pending_human_review);
+        assert!(!reloaded.human_judgment().pending_human_review);
         assert_eq!(
-            reloaded.human_judgment.feynman_checked_at.as_deref(),
+            reloaded.human_judgment().feynman_checked_at.as_deref(),
             Some("2026-11-26T04:30:00Z")
         );
 

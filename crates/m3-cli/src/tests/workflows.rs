@@ -468,11 +468,11 @@ fn cli_falsification_crud_preserves_human_sovereignty() {
     fs::create_dir_all(dir.join("workbench/dossiers")).unwrap();
     let paths = WorkspacePaths::from_root(dir.clone());
 
-    let initial_dossier = m3_core::model::Dossier {
-        schema_version: 1,
-        ticker: "MCO".into(),
-        name: "Moody's Corporation".into(),
-        updated_at: "2026-11-25".into(),
+    let mco = m3_core::Ticker::parse("MCO").unwrap();
+    let draft = m3_core::DossierDraftUpdate {
+        ticker: mco.clone(),
+        name: Some("Moody's Corporation".into()),
+        updated_at: Some("2026-11-25".into()),
         draft_source: "human_verified".into(),
         three_sentence_business: "Credit ratings toll bridge.".into(),
         latticework: m3_core::model::Latticework {
@@ -483,16 +483,16 @@ fn cli_falsification_crud_preserves_human_sovereignty() {
         },
         premortem: vec!["Private credit bypasses public ratings".into()],
         open_questions: vec![],
-        human_judgment: m3_core::model::HumanJudgment {
-            pending_human_review: false,
-            my_stance: Some("Long-term compounder".into()),
-            weight_rationale: Some("Toll bridge".into()),
-            falsification_metrics: vec!["Operating margin < 35%".into()],
-            feynman_checked_at: Some("2026-11-20".into()),
-            evidence_snapshot_id: None,
-        },
     };
-    store::save_dossier(&paths, &initial_dossier).unwrap();
+    m3_core::save_ai_draft(&paths, &draft).unwrap();
+    let conf = m3_core::HumanJudgmentConfirmation::feynman_sign_off(
+        Some("Long-term compounder".into()),
+        Some("Toll bridge".into()),
+        vec!["Operating margin < 35%".into()],
+        "2026-11-20",
+    )
+    .unwrap();
+    m3_core::save_human_judgment(&paths, &mco, &conf).unwrap();
     let listed = run(&paths, &["falsification".into(), "mco".into()]).unwrap();
     assert_eq!(listed["ok"], true);
     assert_eq!(listed["data"]["ticker"], "MCO");
@@ -545,15 +545,15 @@ fn cli_falsification_crud_preserves_human_sovereignty() {
 
     let reloaded = store::load_dossier(&paths, "MCO").unwrap().unwrap();
     assert_eq!(
-        reloaded.human_judgment.my_stance.as_deref(),
+        reloaded.human_judgment().my_stance.as_deref(),
         Some("Long-term compounder")
     );
     assert_eq!(
-        reloaded.human_judgment.feynman_checked_at.as_deref(),
+        reloaded.human_judgment().feynman_checked_at.as_deref(),
         Some("2026-11-20")
     );
     assert_eq!(
-        reloaded.human_judgment.falsification_metrics,
+        reloaded.human_judgment().falsification_metrics,
         vec!["MIS revenue share < 45%".to_string()]
     );
 

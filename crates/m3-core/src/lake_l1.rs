@@ -1149,6 +1149,7 @@ impl LakeDb {
             .context("failed to inspect doc_chunks embedding_model")
     }
 
+    #[allow(clippy::float_arithmetic)]
     fn build_ticker_query_profile(&self, target: &UniverseRow) -> Result<(String, Vec<f32>)> {
         let mut stmt = self.conn.prepare(
             "SELECT section, content, embedding_model, embedding_json
@@ -1179,7 +1180,6 @@ impl LakeDb {
         let mut text_len = 0usize;
         let mut centroid: Vec<f32> = Vec::new();
         let mut target_model: Option<String> = None;
-
         for row in rows {
             let (section, content, model, emb_json) = row?;
             if target_model.is_none() {
@@ -1203,7 +1203,6 @@ impl LakeDb {
                 text_parts.push(content);
             }
         }
-
         if !centroid.is_empty() && !text_parts.is_empty() {
             l2_normalize(&mut centroid);
             return Ok((text_parts.join("\n\n"), centroid));
@@ -1221,6 +1220,7 @@ impl LakeDb {
         Ok((synth, vec))
     }
 
+    #[allow(clippy::float_arithmetic)]
     fn score_candidate_companies_hybrid(
         &self,
         exclude_cik: Option<&str>,

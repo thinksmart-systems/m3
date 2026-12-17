@@ -712,7 +712,7 @@ pub fn compose_l15_triage_prompt(
     let ticker = signal.primary_ticker.trim().to_ascii_uppercase();
     let human_metrics: Vec<String> = dossier
         .map(|d| {
-            d.human_judgment
+            d.human_judgment()
                 .falsification_metrics
                 .iter()
                 .map(|s| s.trim())
@@ -1921,33 +1921,33 @@ mod tests {
         assert!(!is_proactive_triage_eligible(None));
 
         let sig = sample_signal("sig-q3", "VRSN", SignalKind::RedFlag);
-        let mut dossier = Dossier {
-            schema_version: 1,
-            ticker: "VRSN".to_owned(),
-            name: "VeriSign".to_owned(),
-            updated_at: "2026-11-20".to_owned(),
-            draft_source: "manual".to_owned(),
-            three_sentence_business: "Registry".to_owned(),
-            latticework: Latticework {
+        let mut dossier = Dossier::from_draft_and_preserved_judgment(
+            1,
+            "VRSN".to_owned(),
+            "VeriSign".to_owned(),
+            "2026-11-20".to_owned(),
+            "manual".to_owned(),
+            "Registry".to_owned(),
+            Latticework {
                 microeconomics: "Monopoly".to_owned(),
                 ecology: "ICANN".to_owned(),
                 psychology_incentives: "Buybacks".to_owned(),
                 capital_allocation: "Clean".to_owned(),
             },
-            premortem: vec!["ICANN removes .com price cap renewal".to_owned()],
-            open_questions: vec![],
-            human_judgment: HumanJudgment::pending(),
-        };
-
+            vec!["ICANN removes .com price cap renewal".to_owned()],
+            vec![],
+            HumanJudgment::pending(),
+        );
         let (prompt_fb, warn_fb) = compose_l15_triage_prompt(&sig, Some(&dossier), None);
-        assert!(warn_fb);
-        assert!(prompt_fb.contains("ICANN removes .com price cap renewal"));
-
-        dossier.human_judgment.falsification_metrics =
-            vec![".com domain base shrinks > 2% YoY".to_owned()];
+        assert!(warn_fb && prompt_fb.contains("ICANN removes .com price cap renewal"));
+        let c = crate::domain_types::HumanJudgmentConfirmation::with_falsification_metrics(
+            dossier.human_judgment(),
+            vec![".com domain base shrinks > 2% YoY".to_owned()],
+            "2026-11-20",
+        );
+        dossier.apply_human_judgment(&c.unwrap());
         let (prompt_ok, warn_ok) = compose_l15_triage_prompt(&sig, Some(&dossier), None);
-        assert!(!warn_ok);
-        assert!(prompt_ok.contains(".com domain base shrinks > 2% YoY"));
+        assert!(!warn_ok && prompt_ok.contains(".com domain base shrinks > 2% YoY"));
     }
 
     #[test]

@@ -1,3 +1,4 @@
+#![allow(clippy::float_arithmetic)] // Non-financial vector embedding and BM25 similarity math.
 use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
@@ -6,7 +7,6 @@ use std::{
     collections::{HashMap, HashSet},
     time::Duration,
 };
-
 pub const LOCAL_EMBEDDING_MODEL: &str = "local-hashed-tfidf-v1";
 pub const LOCAL_EMBEDDING_DIM: usize = 256;
 pub const DEFAULT_CHUNK_CHARS: usize = 1_400;

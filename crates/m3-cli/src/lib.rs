@@ -1,4 +1,5 @@
 #![deny(unsafe_code)]
+#![deny(clippy::float_arithmetic)]
 mod alan_cmd;
 mod backup_cmd;
 mod companion_cmd;
@@ -601,8 +602,8 @@ fn cmd_falsification(paths: &WorkspacePaths, args: &[String]) -> Result<serde_js
                 "data": {
                     "ticker": dossier.ticker,
                     "name": dossier.name,
-                    "count": dossier.human_judgment.falsification_metrics.len(),
-                    "falsification_metrics": dossier.human_judgment.falsification_metrics,
+                    "count": dossier.human_judgment().falsification_metrics.len(),
+                    "falsification_metrics": dossier.human_judgment().falsification_metrics,
                 }
             }))
         }
@@ -799,6 +800,7 @@ fn update_stage_label(stage: UpdateStage) -> &'static str {
     }
 }
 
+#[allow(clippy::float_arithmetic)]
 fn render_update_progress(progress: &UpdateProgress) -> String {
     const BAR_WIDTH: usize = 20;
     let clamped = progress.fraction.clamp(0.0, 1.0);

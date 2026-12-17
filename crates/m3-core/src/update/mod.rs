@@ -35,6 +35,7 @@ pub struct UpdateProgress {
 
 impl UpdateProgress {
     /// Builds a normalized [`UpdateProgress`] snapshot with monotonic overall progress.
+    #[allow(clippy::float_arithmetic)]
     pub fn for_stage(stage: UpdateStage, downloaded_bytes: u64, total_bytes: Option<u64>) -> Self {
         let fraction = match stage {
             UpdateStage::Resolving => 0.05,

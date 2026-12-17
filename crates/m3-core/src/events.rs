@@ -2037,13 +2037,7 @@ fn generate_signals_and_ripples(
     for item in strike_candidates.into_iter().take(MAX_STRIKE_SIGNALS) {
         let row = item.row;
         let dist = item.eff_dist;
-        let dist_f = decimal_to_f64(dist);
-        let q_f = decimal_to_f64(row.quality_score);
-        let score = if dist <= Decimal::ZERO {
-            (86.0 + (-dist_f).clamp(0.0, 10.0) + (q_f / 100.0) * 4.0).clamp(60.0, 99.5)
-        } else {
-            (74.0 + (5.0 - dist_f).clamp(0.0, 5.0) * 2.0 + (q_f / 100.0) * 3.0).clamp(55.0, 88.0)
-        };
+        let score = crate::domain_types::strike_signal_score_f64(dist, row.quality_score);
         let evidence = best_evidence_for_ticker(db, row);
         let zone_label = if dist <= Decimal::ZERO {
             "进入击球区"
@@ -2066,7 +2060,7 @@ fn generate_signals_and_ripples(
         signals.push(SignalInboxRow {
             signal_id,
             kind: SignalKind::Strike,
-            score: round_score(score),
+            score,
             primary_ticker: row.ticker.clone(),
             tickers: vec![row.ticker.clone()],
             title: format!(
@@ -2118,21 +2112,18 @@ fn generate_signals_and_ripples(
     });
     let mut active_discovery_ids: HashSet<String> = HashSet::new();
     for row in discovery_rows.into_iter().take(MAX_DISCOVERY_SIGNALS) {
-        let q_f = decimal_to_f64(row.quality_score);
-        let roic_f = decimal_to_f64(row.roic_5y_avg_pct.unwrap_or(Decimal::ZERO));
-        let fcf_f = decimal_to_f64(row.strict_fcf_yield_pct.unwrap_or(Decimal::ZERO));
-        let score = (55.0
-            + (q_f.clamp(0.0, 100.0) / 100.0) * 25.0
-            + (roic_f.clamp(15.0, 60.0) - 15.0) * 0.25
-            + fcf_f.clamp(0.0, 12.0) * 0.5)
-            .clamp(55.0, 96.0);
+        let score = crate::domain_types::discovery_signal_score_f64(
+            row.quality_score,
+            row.roic_5y_avg_pct,
+            row.strict_fcf_yield_pct,
+        );
         let evidence = best_evidence_for_ticker(db, row);
         let signal_id = format!("discovery:{}", row.ticker);
         active_discovery_ids.insert(signal_id.clone());
         signals.push(SignalInboxRow {
             signal_id,
             kind: SignalKind::Discovery,
-            score: round_score(score),
+            score,
             primary_ticker: row.ticker.clone(),
             tickers: vec![row.ticker.clone()],
             title: format!(
@@ -2398,19 +2389,18 @@ fn generate_signals_and_ripples(
                             combined_evidence.push(source_citation.clone());
                             combined_evidence.extend(hit.evidence.clone());
 
-                            let score = (55.0 + f64::from(hit.score) * 45.0).clamp(50.0, 99.0);
+                            #[allow(clippy::float_arithmetic)]
+                            let (score, pct) = (
+                                (55.0 + f64::from(hit.score) * 45.0).clamp(50.0, 99.0),
+                                hit.score * 100.0,
+                            );
                             signals.push(SignalInboxRow {
                                 signal_id: format!("ripple:{}:{}", ev.event_id, hit.company.ticker),
                                 kind: SignalKind::Ripple,
                                 score: round_score(score),
                                 primary_ticker: hit.company.ticker.clone(),
                                 tickers: vec![ticker_upper.clone(), hit.company.ticker.clone()],
-                                title: format!(
-                                    "{} → {} 隐空间传导 ({:.0}%)",
-                                    ticker_upper,
-                                    hit.company.ticker,
-                                    hit.score * 100.0
-                                ),
+                                title: format!("{} → {} 隐空间传导 ({:.0}%)", ticker_upper, hit.company.ticker, pct),
                                 summary: format!(
                                     "源事件「{}」在隐空间与 {} ({}) 共振，语义 {:.2} / 词法 {:.2}。",
                                     ev.title,
@@ -2493,10 +2483,7 @@ fn has_red_warning(row: &UniverseRow) -> bool {
         .any(|w| w.severity == WarningSeverity::Red)
 }
 
-fn decimal_to_f64(d: Decimal) -> f64 {
-    d.to_string().parse::<f64>().unwrap_or(0.0)
-}
-
+#[allow(clippy::float_arithmetic)]
 fn round_score(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }

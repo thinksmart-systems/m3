@@ -776,13 +776,65 @@ pub struct Dossier {
     pub latticework: Latticework,
     pub premortem: Vec<String>,
     pub open_questions: Vec<String>,
-    pub human_judgment: HumanJudgment,
+    human_judgment: HumanJudgment,
 }
 
 impl Dossier {
     /// Parses the dossier's ticker into a validated [`Ticker`] newtype.
     pub fn typed_ticker(&self) -> Result<Ticker, DomainTypeError> {
         Ticker::parse(&self.ticker)
+    }
+
+    /// Returns a read-only reference to the owner-confirmed [`HumanJudgment`].
+    pub fn human_judgment(&self) -> &HumanJudgment {
+        &self.human_judgment
+    }
+
+    /// Replaces `human_judgment` using an explicitly constructed [`HumanJudgmentConfirmation`].
+    pub fn apply_human_judgment(
+        &mut self,
+        confirmation: &crate::domain_types::HumanJudgmentConfirmation,
+    ) {
+        self.human_judgment = confirmation.judgment().clone();
+    }
+
+    pub(crate) fn apply_confirmed_judgment_with_snapshot(
+        &mut self,
+        confirmation: &crate::domain_types::HumanJudgmentConfirmation,
+        evidence_snapshot_id: Option<String>,
+    ) {
+        let mut judgment = confirmation.judgment().clone();
+        if judgment.evidence_snapshot_id.is_none() {
+            judgment.evidence_snapshot_id = evidence_snapshot_id;
+        }
+        self.human_judgment = judgment;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_draft_and_preserved_judgment(
+        schema_version: u32,
+        ticker: String,
+        name: String,
+        updated_at: String,
+        draft_source: String,
+        three_sentence_business: String,
+        latticework: Latticework,
+        premortem: Vec<String>,
+        open_questions: Vec<String>,
+        human_judgment: HumanJudgment,
+    ) -> Self {
+        Self {
+            schema_version,
+            ticker,
+            name,
+            updated_at,
+            draft_source,
+            three_sentence_business,
+            latticework,
+            premortem,
+            open_questions,
+            human_judgment,
+        }
     }
 }
 
