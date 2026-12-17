@@ -1,25 +1,18 @@
 //! Dual-mode entrypoint for `m3-nsh`: CLI subcommands run synchronously via `m3-cli`,
-//! otherwise launches the NSH 0.7.0 Obsidian workbench.
+//! otherwise launches the NSH 0.10.0 Obsidian workbench.
 
 use anyhow::Result;
+use tracing_subscriber::EnvFilter;
 
 #[cfg(target_os = "macos")]
 use nsh_platform_macos as platform;
 
-struct DiagnosticLog;
-
-impl log::Log for DiagnosticLog {
-    fn enabled(&self, metadata: &log::Metadata) -> bool {
-        metadata.level() <= log::Level::Warn
-    }
-
-    fn log(&self, record: &log::Record) {
-        if self.enabled(record.metadata()) {
-            eprintln!("{}: {}", record.level(), record.args());
-        }
-    }
-
-    fn flush(&self) {}
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
 }
 
 fn is_platform_launch_flag(arg: &str) -> bool {
@@ -27,9 +20,7 @@ fn is_platform_launch_flag(arg: &str) -> bool {
 }
 
 fn main() -> Result<()> {
-    static LOGGER: DiagnosticLog = DiagnosticLog;
-    let _ = log::set_logger(&LOGGER);
-    log::set_max_level(log::LevelFilter::Warn);
+    init_tracing();
 
     let cli_args: Vec<String> = std::env::args()
         .skip(1)

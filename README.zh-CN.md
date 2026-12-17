@@ -124,7 +124,7 @@ Codex（`~/.codex/config.toml`）、Cursor 与 Antigravity 的配置方式详见
 
 ## 本地开发
 
-需要 macOS Apple Silicon（`aarch64-apple-darwin`）、Rust `1.98.1`（含 `rustfmt`、`clippy`）以及 `Node.js` + `pnpm`（仅 `website/` 需要）：
+需要 macOS Apple Silicon（`aarch64-apple-darwin`）、Rust `1.99.1`（含 `rustfmt`、`clippy`）以及 `Node.js` + `pnpm`（仅 `website/` 需要）：
 
 ```bash
 # 格式与零警告静态检查（CI 强制要求生产代码零 .unwrap()/.expect()）

@@ -15,7 +15,7 @@ Thank you for your interest in contributing to **M3**.
 ## Prerequisites
 
 - **macOS** on Apple Silicon (`aarch64-apple-darwin`) for desktop builds and release checks
-- **Rust `1.98.1`** with `rustfmt` and `clippy` components
+- **Rust `1.99.1`** with `rustfmt` and `clippy` components
 - **Node.js + `pnpm`** if modifying `website/`
 
 ## Architectural & Code Standards

@@ -71,9 +71,7 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     runs-on: macos-latest
     timeout-minutes: 45
-    # Match the other native NSH checks without changing the release toolchain.
     env:
-      RUSTUP_TOOLCHAIN: "1.99.1"
       MACOSX_DEPLOYMENT_TARGET: "14.0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -173,7 +171,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.98.1"
+          toolchain: "1.99.1"
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
