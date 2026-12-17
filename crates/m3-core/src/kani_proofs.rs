@@ -22,7 +22,7 @@ fn proof_three_ascii_byte_currency_acceptance_and_normalization() {
 }
 
 #[kani::proof]
-#[kani::unwind(16)]
+#[kani::unwind(5)]
 fn proof_ticker_rejects_path_traversal_and_normalizes_ascii() {
     let bytes = kani::any::<[u8; 3]>().map(|byte| byte & 0x7f);
     let Ok(raw) = std::str::from_utf8(&bytes) else {
