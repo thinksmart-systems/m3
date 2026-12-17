@@ -20,10 +20,22 @@ impl super::AppStore {
         let mut seq = self.agent_seq.get();
         let paths = self.paths.get_untracked();
         let reports = self.reports.get_untracked();
-        let focus_ticker = self.selected_ticker.get_untracked();
+        let selected_ticker = self.selected_ticker.get_untracked();
+        let focus_ticker = self
+            .agent_session_ticker
+            .get_untracked()
+            .or_else(|| match self.alan_scope.get_untracked().normalized() {
+                crate::stores::types::AlanScope::Company(t) => Some(t),
+                _ => None,
+            })
+            .unwrap_or_else(|| selected_ticker.clone());
         let mut dossiers = HashMap::new();
         if !focus_ticker.is_empty() {
-            dossiers.insert(focus_ticker.clone(), self.selected_dossier.get_untracked());
+            if focus_ticker == selected_ticker {
+                dossiers.insert(focus_ticker.clone(), self.selected_dossier.get_untracked());
+            } else if let Ok(d) = store::load_dossier(&paths, &focus_ticker) {
+                dossiers.insert(focus_ticker.clone(), d);
+            }
         }
         self.agent_messages.update(|msgs| {
             let start = msgs.len();
