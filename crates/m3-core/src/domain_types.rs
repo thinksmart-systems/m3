@@ -1128,4 +1128,87 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&paths.repo_root);
     }
+
+    #[test]
+    fn strike_and_discovery_signal_scores_cover_branches_clamps_and_rounding() {
+        // Strike branch 1: dist <= 0 (in strike zone)
+        // dist = -4, quality = 75 -> 86 + 4 + 0.75*4 = 93.0
+        assert_eq!(
+            strike_signal_score_f64(Decimal::from(-4), Decimal::from(75)),
+            93.0
+        );
+        // Boundary dist == 0 takes the <= 0 branch: 86 + 0 + 0.5*4 = 88.0
+        assert_eq!(
+            strike_signal_score_f64(Decimal::ZERO, Decimal::from(50)),
+            88.0
+        );
+        // Clamp (-dist) at 10 and ceiling at 99.5: 86 + 10 + 1.0*4 = 100 -> 99.5
+        assert_eq!(
+            strike_signal_score_f64(Decimal::from(-25), Decimal::from(100)),
+            99.5
+        );
+        // Floor clamp at 60.0 when quality is deeply negative
+        assert_eq!(
+            strike_signal_score_f64(Decimal::ZERO, Decimal::from(-1000)),
+            60.0
+        );
+        // Rounding to 2 decimal places: 86 + 1.234 + (33.333/100)*4 = 88.56732 -> 88.57
+        assert_eq!(
+            strike_signal_score_f64(Decimal::new(-1234, 3), Decimal::new(33333, 3)),
+            88.57
+        );
+
+        // Strike branch 2: dist > 0 (approaching strike zone)
+        // dist = 2, quality = 80 -> 74 + (5-2)*2 + 0.8*3 = 82.4
+        assert_eq!(
+            strike_signal_score_f64(Decimal::from(2), Decimal::from(80)),
+            82.4
+        );
+        // dist > 5 clamps (5 - dist) to 0: 74 + 0 + 0.5*3 = 75.5
+        assert_eq!(
+            strike_signal_score_f64(Decimal::from(8), Decimal::from(50)),
+            75.5
+        );
+        // Ceiling clamp at 88.0: 74 + 10 + 6 = 90 -> 88.0
+        assert_eq!(
+            strike_signal_score_f64(Decimal::new(1, 2), Decimal::from(200)),
+            88.0
+        );
+        // Floor clamp at 55.0
+        assert_eq!(
+            strike_signal_score_f64(Decimal::from(10), Decimal::from(-1000)),
+            55.0
+        );
+
+        // Discovery scoring: 55 + (q_clamped/100)*25 + (roic_clamped-15)*0.25 + fcf_clamped*0.5
+        // Mid-range: q=80 (+20), roic=35 (+5), fcf=6 (+3) -> 83.0
+        assert_eq!(
+            discovery_signal_score_f64(
+                Decimal::from(80),
+                Some(Decimal::from(35)),
+                Some(Decimal::from(6)),
+            ),
+            83.0
+        );
+        // None roic/fcf default to 0 (clamped to 15 and 0): 55 + 0 + 0 + 0 = 55.0
+        assert_eq!(discovery_signal_score_f64(Decimal::ZERO, None, None), 55.0);
+        // Ceiling clamp at 96.0: q=150->100 (+25), roic=90->60 (+11.25), fcf=20->12 (+6) -> 97.25 -> 96.0
+        assert_eq!(
+            discovery_signal_score_f64(
+                Decimal::from(150),
+                Some(Decimal::from(90)),
+                Some(Decimal::from(20)),
+            ),
+            96.0
+        );
+        // Rounding to 2 decimal places: q=50 (+12.5), roic=20.111 (+1.27775), fcf=3.333 (+1.6665) -> 70.44425 -> 70.44
+        assert_eq!(
+            discovery_signal_score_f64(
+                Decimal::from(50),
+                Some(Decimal::new(20111, 3)),
+                Some(Decimal::new(3333, 3)),
+            ),
+            70.44
+        );
+    }
 }
