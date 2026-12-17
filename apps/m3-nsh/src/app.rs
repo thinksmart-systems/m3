@@ -267,7 +267,7 @@ pub fn render_app_root() -> impl IntoElement {
         animate_shell_spring();
         store.close_palette();
     });
-    let agent_registry = crate::agent_bridge::install_agent_bridge(store);
+    let (agent_registry, _live_bridge) = crate::agent_bridge::install_live_agent_bridge(store);
     bind_live_application_menu(store);
     register_keyboard_shortcuts(store);
     crate::control_ipc::start_control_server_with_agent(store, Some(agent_registry));
