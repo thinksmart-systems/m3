@@ -186,6 +186,11 @@ jobs:
       - name: Check m3-core and m3-cli without macOS/UI dependencies
         run: cargo check -p m3-core -p m3-cli --locked
 
+      - name: Run ast-grep Rust AST checks
+        run: |
+          npx -y --package @ast-grep/cli ast-grep test -c ast-grep/sgconfig.yml
+          npx -y --package @ast-grep/cli ast-grep scan -c ast-grep/sgconfig.yml crates apps
+
       - name: Check standalone fuzz targets compile
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target

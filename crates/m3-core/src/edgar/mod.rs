@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use rust_decimal::Decimal;
 use serde_json::Value;
-use std::{fs, path::Path, thread, time::Duration};
+use std::{fs, path::Path, time::Duration};
 
 pub const SEC_FACTS_SCHEMA_VERSION: u32 = 1;
 pub const SEC_EXTRACTOR_VERSION: u32 = 14;
@@ -19,6 +19,7 @@ pub(crate) const MAX_ANNUAL_YEARS: usize = 8;
 mod cash;
 mod debt;
 mod extract;
+pub(crate) mod rate_limit;
 mod tags;
 mod ttm;
 
@@ -126,16 +127,7 @@ pub(crate) fn ensure_v1_tickers_cache_with_url(
     if cache_path.exists() && !refresh {
         return fs::read(cache_path).with_context(|| format!("read {}", cache_path.display()));
     }
-    thread::sleep(Duration::from_millis(160));
-    let resp = client
-        .get(url)
-        .send()
-        .context("request SEC company_tickers.json")?;
-    ensure!(
-        resp.status().is_success(),
-        "SEC company_tickers.json returned HTTP {}",
-        resp.status()
-    );
+    let resp = rate_limit::send_sec_get(client, url, "SEC company_tickers.json")?;
     let raw = resp
         .bytes()
         .context("read SEC company_tickers body")?
@@ -273,16 +265,31 @@ pub(crate) fn fetch_and_extract_from_url(
     raw_cache_path: &Path,
     fetched_at_ms: u64,
 ) -> Result<RawCompanyFactsSummary> {
-    thread::sleep(Duration::from_millis(160));
-    let resp = client
-        .get(url)
-        .send()
-        .with_context(|| format!("fetch SEC XBRL for {ticker} ({norm_cik})"))?;
-    ensure!(
-        resp.status().is_success(),
-        "SEC XBRL returned HTTP {} for {ticker} ({url})",
-        resp.status()
-    );
+    fetch_and_extract_from_url_with_policy(
+        client,
+        ticker,
+        norm_cik,
+        url,
+        raw_cache_path,
+        fetched_at_ms,
+        rate_limit::shared_sec_limiter(),
+        &rate_limit::RetryPolicy::DEFAULT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fetch_and_extract_from_url_with_policy(
+    client: &Client,
+    ticker: &str,
+    norm_cik: &str,
+    url: &str,
+    raw_cache_path: &Path,
+    fetched_at_ms: u64,
+    limiter: &rate_limit::SecRateLimiter,
+    policy: &rate_limit::RetryPolicy,
+) -> Result<RawCompanyFactsSummary> {
+    let context_label = format!("SEC XBRL for {ticker} ({norm_cik}) ({url})");
+    let resp = rate_limit::send_sec_get_with_policy(client, url, &context_label, limiter, policy)?;
     let raw_bytes = resp
         .bytes()
         .with_context(|| format!("read SEC XBRL bytes for {ticker}"))?

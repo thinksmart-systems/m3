@@ -1,5 +1,6 @@
 target
-corpus
+corpus/*
+!corpus/decimal_parser/
 artifacts
 coverage
 Cargo.lock
