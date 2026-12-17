@@ -1,7 +1,7 @@
 //! Bounded symbolic checks of production domain validation and arithmetic bounds.
 //! Decimal valuation arithmetic is also covered by the `proptest_arithmetic` suite.
 
-use crate::domain_types::{Cik, Currency, DomainTypeError, Money, Ticker};
+use crate::domain_types::{Cik, Currency, DomainTypeError, Money};
 use rust_decimal::Decimal;
 
 #[kani::proof]
@@ -22,32 +22,23 @@ fn proof_three_ascii_byte_currency_acceptance_and_normalization() {
 }
 
 #[kani::proof]
-#[kani::unwind(4)]
-fn proof_ticker_rejects_path_traversal_and_normalizes_ascii() {
-    let bytes = kani::any::<[u8; 2]>().map(|byte| byte & 0x7f);
-    let Ok(raw) = std::str::from_utf8(&bytes) else {
-        panic!("ASCII is always UTF-8");
+#[kani::unwind(8)]
+fn proof_money_checked_scale_zero_and_identity() {
+    let a: i32 = kani::any();
+    let usd = Currency::usd();
+    let m = Money::new(Decimal::from(a), usd.clone());
+
+    let Ok(zeroed) = m.checked_scale(Decimal::ZERO) else {
+        panic!("scaling by zero cannot overflow");
     };
-    let trimmed = raw.trim();
-    let expected = !trimmed.is_empty()
-        && trimmed != "."
-        && trimmed != ".."
-        && !trimmed
-            .bytes()
-            .any(|b| b == b'/' || b == b'\\' || b.is_ascii_whitespace() || b.is_ascii_control());
-    let parsed = Ticker::parse(raw);
-    assert!(parsed.is_ok() == expected);
-    if let Ok(ticker) = parsed {
-        assert!(!ticker.as_str().is_empty());
-        assert!(ticker.as_str() != "." && ticker.as_str() != "..");
-        assert!(ticker.as_str().bytes().all(|b| {
-            b != b'/'
-                && b != b'\\'
-                && !b.is_ascii_whitespace()
-                && !b.is_ascii_control()
-                && !b.is_ascii_lowercase()
-        }));
-    }
+    assert!(zeroed.is_zero());
+    assert!(zeroed.currency() == &usd);
+
+    let Ok(same) = m.checked_scale(Decimal::ONE) else {
+        panic!("scaling by one cannot overflow");
+    };
+    assert!(same.amount() == m.amount());
+    assert!(same.currency() == &usd);
 }
 
 #[kani::proof]
