@@ -18,10 +18,15 @@ impl super::AppStore {
             return;
         }
         let mut seq = self.agent_seq.get();
+        let paths = self.paths.get_untracked();
         let reports = self.reports.get_untracked();
         let focus_ticker = self.selected_ticker.get_untracked();
-        let dossiers = HashMap::new();
+        let mut dossiers = HashMap::new();
+        if !focus_ticker.is_empty() {
+            dossiers.insert(focus_ticker.clone(), self.selected_dossier.get_untracked());
+        }
         self.agent_messages.update(|msgs| {
+            let start = msgs.len();
             flush_streaming_buffer(
                 &mut pending,
                 msgs,
@@ -29,6 +34,13 @@ impl super::AppStore {
                 &focus_ticker,
                 &reports,
                 &dossiers,
+            );
+            enrich_cross_ticker_tokens(
+                &mut msgs[start..],
+                &focus_ticker,
+                &paths,
+                &reports,
+                &mut dossiers,
             );
         });
         self.agent_seq.replace(seq);
@@ -57,7 +69,7 @@ pub(crate) fn append_text_deltas(buf: &mut String, events: &[InterrogatorEvent])
     }
 }
 
-/// Re-parses the latest assistant message when cross-ticker evidence tokens are referenced.
+/// Re-parses finalized assistant messages when cross-ticker evidence tokens are referenced.
 pub(crate) fn enrich_cross_ticker_tokens(
     messages: &mut [AgentUiMessage],
     focus_ticker: &str,
@@ -65,13 +77,18 @@ pub(crate) fn enrich_cross_ticker_tokens(
     reports: &[MungerReport],
     dossier_map: &mut HashMap<String, Option<Dossier>>,
 ) {
-    if let Some(last) = messages
+    for msg in messages
         .iter_mut()
-        .rev()
-        .find(|m| m.role == AgentMessageRole::Assistant)
-        && last.tokens.iter().any(|t| t.ticker != focus_ticker)
+        .filter(|m| m.role == AgentMessageRole::Assistant && !m.streaming)
     {
-        for tok in &last.tokens {
+        if !msg
+            .tokens
+            .iter()
+            .any(|t| !dossier_map.contains_key(&t.ticker))
+        {
+            continue;
+        }
+        for tok in &msg.tokens {
             if !dossier_map.contains_key(&tok.ticker)
                 && let Ok(d) = store::load_dossier(paths, &tok.ticker)
             {
@@ -79,9 +96,9 @@ pub(crate) fn enrich_cross_ticker_tokens(
             }
         }
         let (cleaned, tokens) =
-            parse_acme_evidence_tokens(&last.raw_text, focus_ticker, reports, dossier_map);
-        last.text = cleaned;
-        last.tokens = tokens;
+            parse_acme_evidence_tokens(&msg.raw_text, focus_ticker, reports, dossier_map);
+        msg.text = cleaned;
+        msg.tokens = tokens;
     }
 }
 
