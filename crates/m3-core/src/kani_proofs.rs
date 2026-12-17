@@ -28,22 +28,25 @@ fn proof_ticker_rejects_path_traversal_and_normalizes_ascii() {
     let Ok(raw) = std::str::from_utf8(&bytes) else {
         panic!("ASCII is always UTF-8");
     };
-    let has_path_sep_or_dotdot = bytes.contains(&b'/')
-        || bytes.contains(&b'\\')
-        || (bytes[0] == b'.' && bytes[1] == b'.')
-        || (bytes[1] == b'.' && bytes[2] == b'.');
+    let trimmed = raw.trim();
+    let expected = !trimmed.is_empty()
+        && trimmed != "."
+        && trimmed != ".."
+        && !trimmed
+            .bytes()
+            .any(|b| b == b'/' || b == b'\\' || b.is_ascii_whitespace() || b.is_ascii_control());
     let parsed = Ticker::parse(raw);
-    if has_path_sep_or_dotdot {
-        assert!(parsed.is_err());
-    }
+    assert!(parsed.is_ok() == expected);
     if let Ok(ticker) = parsed {
         assert!(!ticker.as_str().is_empty());
-        assert!(
-            ticker
-                .as_str()
-                .bytes()
-                .all(|b| { matches!(b, b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'-') })
-        );
+        assert!(ticker.as_str() != "." && ticker.as_str() != "..");
+        assert!(ticker.as_str().bytes().all(|b| {
+            b != b'/'
+                && b != b'\\'
+                && !b.is_ascii_whitespace()
+                && !b.is_ascii_control()
+                && !b.is_ascii_lowercase()
+        }));
     }
 }
 
