@@ -11,6 +11,9 @@ use std::collections::HashMap;
 impl super::AppStore {
     pub(super) fn flush_pending_agent_stream(self) {
         let mut pending = self.agent_streaming_text.get_untracked();
+        if !pending.is_empty() {
+            self.agent_streaming_text.set(String::new());
+        }
         if pending.trim().is_empty() {
             return;
         }

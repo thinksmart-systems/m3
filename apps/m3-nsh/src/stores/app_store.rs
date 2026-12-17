@@ -4757,7 +4757,6 @@ impl AppStore {
             self.alan_anchor_label.set(None);
             self.agent_tape.set(Vec::new());
             self.agent_streaming.set(false);
-            self.agent_streaming_text.set(String::new());
             self.agent_status_hint.set(None);
             self.agent_session_ticker.set(match &norm {
                 AlanScope::Company(t) => Some(t.clone()),
@@ -5053,8 +5052,8 @@ impl AppStore {
             AlanScope::Company(t) => Some(t.clone()),
             _ => None,
         });
+        self.flush_pending_agent_stream();
         self.agent_streaming.set(true);
-        self.agent_streaming_text.set(String::new());
         self.agent_status_hint.set(Some(
             l.t("正在连接 Alan…", "Connecting to Alan…").to_owned(),
         ));
@@ -5102,13 +5101,13 @@ impl AppStore {
         }
         let l = self.lang.get_untracked();
         let short_q: String = question.chars().take(72).collect();
-        let user_seq = self.next_agent_seq();
         batch(|| {
+            self.flush_pending_agent_stream();
+            let user_seq = self.next_agent_seq();
             self.agent_input_draft.set(String::new());
             self.alan_reply_target.set(AlanReplyTarget::Company);
             self.agent_session_ticker.set(Some(ticker.to_owned()));
             self.agent_streaming.set(true);
-            self.agent_streaming_text.set(String::new());
             self.agent_status_hint.set(Some(
                 l.t("正在连接 Alan…", "Connecting to Alan…").to_owned(),
             ));
@@ -5238,7 +5237,6 @@ impl AppStore {
             self.flush_pending_agent_stream();
             self.agent_streaming.set(false);
             self.industry_alan_streaming.set(false);
-            self.agent_streaming_text.set(String::new());
             self.industry_streaming_text.set(String::new());
             self.agent_status_hint.set(Some(
                 l.t("已中断当前审讯", "Interrogation interrupted")
