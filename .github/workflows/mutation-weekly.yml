@@ -34,15 +34,15 @@ jobs:
         target:
           - name: calculator
             file: crates/m3-core/src/calculator.rs
-            test_filter: calculator::
+            test_filter: "calculator::"
             timeout: 30
           - name: atomic_io
             file: crates/m3-core/src/atomic_io.rs
-            test_filter: atomic_io::
+            test_filter: "atomic_io::"
             timeout: 30
           - name: domain_types
             file: crates/m3-core/src/domain_types.rs
-            test_filter: domain_types::
+            test_filter: "domain_types::"
             timeout: 30
         shard: [0, 1, 2, 3]
     steps:

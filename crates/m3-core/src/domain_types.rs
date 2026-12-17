@@ -229,7 +229,12 @@ impl Cik {
         {
             return Err(DomainTypeError::InvalidCik(raw.to_owned()));
         }
-        Ok(Self(format!("{trimmed:0>10}")))
+        let mut padded = String::with_capacity(10);
+        for _ in 0..(10 - trimmed.len()) {
+            padded.push('0');
+        }
+        padded.push_str(trimmed);
+        Ok(Self(padded))
     }
 
     /// Returns the 10-digit zero-padded CIK string.
