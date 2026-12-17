@@ -72,7 +72,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
+mod alan_events;
 mod secondary_startup;
+#[cfg(test)]
+pub(crate) use alan_events::apply_interrogator_event;
+use alan_events::{
+    append_text_deltas, apply_interrogator_event_buffered, enrich_cross_ticker_tokens,
+    flush_streaming_buffer, is_pure_streaming_delta_batch, refresh_evidence_cards_map,
+};
 use secondary_startup::{SecondaryStartupSnapshot, load_secondary_startup_snapshot};
 const AUTO_CATCHUP_INTERVAL: Duration = Duration::from_secs(20 * 60);
 enum CatchupMsg {
@@ -160,6 +167,7 @@ pub struct AppStore {
     pub agent_session_ticker: Signal<Option<String>>,
     pub agent_input_draft: Signal<String>,
     pub agent_streaming: Signal<bool>,
+    pub agent_streaming_text: Signal<String>,
     pub agent_status_hint: Signal<Option<String>>,
     pub agent_messages: Signal<Vec<AgentUiMessage>>,
     pub agent_tape: Signal<Vec<TuringTapeEntry>>,
@@ -248,6 +256,7 @@ pub struct AppStore {
     pub industry_batch_10k_running: Signal<bool>,
     pub industry_alan_messages: Signal<Vec<AgentUiMessage>>,
     pub industry_alan_streaming: Signal<bool>,
+    pub industry_streaming_text: Signal<String>,
     pub industry_alan_status_hint: Signal<Option<String>>,
     pub industry_delete_confirm_slug: Signal<Option<String>>,
 
@@ -623,6 +632,7 @@ impl AppStore {
             agent_session_ticker: signal(None),
             agent_input_draft: signal(String::new()),
             agent_streaming: signal(false),
+            agent_streaming_text: signal(String::new()),
             agent_status_hint: signal(None),
             agent_messages: signal(Vec::new()),
             agent_tape: signal_with(Vec::new(), SignalEquals::Never),
@@ -707,6 +717,7 @@ impl AppStore {
             industry_batch_10k_running: signal(false),
             industry_alan_messages: signal(Vec::new()),
             industry_alan_streaming: signal(false),
+            industry_streaming_text: signal(String::new()),
             industry_alan_status_hint: signal(None),
             industry_delete_confirm_slug: signal(None),
 
@@ -774,162 +785,159 @@ impl AppStore {
         if self.paths.get_untracked().repo_root != snap.repo_root {
             return;
         }
-        if let Some(sym) = snap.benchmark_symbol {
-            self.benchmark_symbol.set(sym);
-        }
-        match snap.reports_res {
-            Ok(list) => {
-                let cur = self.selected_ticker.get_untracked();
-                let next_sel = if self.company_open.get_untracked() && !cur.trim().is_empty() {
-                    cur
-                } else if list.is_empty() {
-                    String::new()
-                } else if list.iter().any(|r| r.ticker.eq_ignore_ascii_case(&cur)) {
-                    cur
-                } else {
-                    snap.selected_ticker.clone()
-                };
-                if let Some(rep) = list.iter().find(|r| r.ticker == next_sel) {
-                    self.sandbox_multiple.set(rep.assumptions.multiple_low);
-                    self.sandbox_target_return
-                        .set(rep.assumptions.target_return_pct);
-                    self.sandbox_expected_growth
-                        .set(rep.assumptions.expected_growth_pct);
+        let mut refresh_conn = false;
+        batch(|| {
+            if let Some(sym) = snap.benchmark_symbol {
+                self.benchmark_symbol.set(sym);
+            }
+            match snap.reports_res {
+                Ok(list) => {
+                    let cur = self.selected_ticker.get_untracked();
+                    let next_sel = if self.company_open.get_untracked() && !cur.trim().is_empty() {
+                        cur
+                    } else if list.is_empty() {
+                        String::new()
+                    } else if list.iter().any(|r| r.ticker.eq_ignore_ascii_case(&cur)) {
+                        cur
+                    } else {
+                        snap.selected_ticker.clone()
+                    };
+                    if let Some(rep) = list.iter().find(|r| r.ticker == next_sel) {
+                        self.sandbox_multiple.set(rep.assumptions.multiple_low);
+                        self.sandbox_target_return
+                            .set(rep.assumptions.target_return_pct);
+                        self.sandbox_expected_growth
+                            .set(rep.assumptions.expected_growth_pct);
+                    }
+                    self.reports.set(list);
+                    self.selected_ticker.set(next_sel);
                 }
-                self.reports.set(list);
-                self.selected_ticker.set(next_sel);
+                Err(err) => self.set_error_notice(err),
             }
-            Err(err) => {
-                self.set_error_notice(err);
+            self.settings_monthly_budget_draft
+                .set(snap.budget_config.monthly_budget_usd.to_string());
+            self.settings_monthly_tokens_draft
+                .set(snap.budget_config.monthly_token_limit.to_string());
+            self.budget_config.set(snap.budget_config);
+            if let Some((j, quotes)) = snap.journal {
+                self.journal_quotes.set(quotes);
+                self.journal.set(j);
             }
-        }
-        self.settings_monthly_budget_draft
-            .set(snap.budget_config.monthly_budget_usd.to_string());
-        self.settings_monthly_tokens_draft
-            .set(snap.budget_config.monthly_token_limit.to_string());
-        self.budget_config.set(snap.budget_config);
-        if let Some((j, quotes)) = snap.journal {
-            self.journal_quotes.set(quotes);
-            self.journal.set(j);
-        }
-        self.benchmark.set(snap.benchmark);
-        self.sync_status.set(snap.sync_status);
-
-        if !snap.selected_ticker.is_empty()
-            && self.selected_ticker.get_untracked() == snap.selected_ticker
-        {
-            self.selected_dossier.set(snap.selected_dossier);
-            self.selected_history_wk.set(snap.selected_history_wk);
-            self.selected_history_1d.set(snap.selected_history_1d);
-            self.selected_memo_raw.set(snap.selected_memo_raw);
-            self.selected_memo_parsed.set(snap.selected_memo_parsed);
-        }
-
-        if can_open_duckdb_read_only(
-            self.universe_syncing.get_untracked(),
-            self.inbox_catching_up.get_untracked(),
-        ) {
-            self.universe_lake_present.set(snap.lake_present);
-            self.budget_report.set(snap.budget_report);
-            self.inbox_summary.set(snap.inbox_summary);
-            self.inbox_signals.set(snap.inbox_signals);
-            self.inbox_error.set(snap.inbox_error);
-            let cur_filter = self.inbox_state.get_untracked().filter;
-            if cur_filter == InboxFilter::Unread {
-                let cursor_index = snap.inbox_cursor_index;
-                let selected_signal_id = snap.inbox_selected_id;
-                self.inbox_state.update(move |st| {
-                    st.cursor_index = cursor_index;
-                    st.selected_signal_id = selected_signal_id;
-                });
-                self.inbox_selected_details.set(snap.inbox_selected_details);
-                self.inbox_selected_business_chunks
-                    .set(snap.inbox_selected_business_chunks);
-            } else {
-                self.sync_inbox_selection();
+            self.benchmark.set(snap.benchmark);
+            self.sync_status.set(snap.sync_status);
+            if !snap.selected_ticker.is_empty()
+                && self.selected_ticker.get_untracked() == snap.selected_ticker
+            {
+                self.selected_dossier.set(snap.selected_dossier);
+                self.selected_history_wk.set(snap.selected_history_wk);
+                self.selected_history_1d.set(snap.selected_history_1d);
+                self.selected_memo_raw.set(snap.selected_memo_raw);
+                self.selected_memo_parsed.set(snap.selected_memo_parsed);
             }
-            self.apply_proactive_snapshot(snap.briefings, snap.signal_triages);
-        }
-
-        let watchlist_empty = self.reports.with_untracked(|r| r.is_empty());
-        if should_auto_open_landing_onboarding(
-            self.onboarding_completed.get_untracked(),
-            watchlist_empty,
-            snap.lake_present,
-        ) {
-            self.landing_onboarding_step
-                .set(OnboardingStep::WelcomeConcepts);
-            self.landing_onboarding_open.set(true);
+            if can_open_duckdb_read_only(
+                self.universe_syncing.get_untracked(),
+                self.inbox_catching_up.get_untracked(),
+            ) {
+                self.universe_lake_present.set(snap.lake_present);
+                self.budget_report.set(snap.budget_report);
+                self.inbox_summary.set(snap.inbox_summary);
+                self.inbox_signals.set(snap.inbox_signals);
+                self.inbox_error.set(snap.inbox_error);
+                if self.inbox_state.get_untracked().filter == InboxFilter::Unread {
+                    let (cursor_index, selected_signal_id) =
+                        (snap.inbox_cursor_index, snap.inbox_selected_id);
+                    self.inbox_state.update(move |st| {
+                        st.cursor_index = cursor_index;
+                        st.selected_signal_id = selected_signal_id;
+                    });
+                    self.inbox_selected_details.set(snap.inbox_selected_details);
+                    self.inbox_selected_business_chunks
+                        .set(snap.inbox_selected_business_chunks);
+                } else {
+                    self.sync_inbox_selection();
+                }
+                self.apply_proactive_snapshot(snap.briefings, snap.signal_triages);
+            }
+            let watchlist_empty = self.reports.with_untracked(|r| r.is_empty());
+            if should_auto_open_landing_onboarding(
+                self.onboarding_completed.get_untracked(),
+                watchlist_empty,
+                snap.lake_present,
+            ) {
+                self.landing_onboarding_step
+                    .set(OnboardingStep::WelcomeConcepts);
+                self.landing_onboarding_open.set(true);
+                refresh_conn = true;
+            }
+            self.startup_hydrated.set(true);
+        });
+        if refresh_conn {
             self.refresh_alan_connection_status();
         }
-
-        self.startup_hydrated.set(true);
     }
 
     fn apply_secondary_startup_snapshot(self, snap: SecondaryStartupSnapshot) {
         if self.paths.get_untracked().repo_root != snap.repo_root {
             return;
         }
-        match snap.themes_res {
-            Ok(themes) => {
-                self.themes_file.set(themes);
-                self.themes_error.set(None);
-            }
-            Err(err) => {
-                self.themes_error.set(Some(err));
-            }
-        }
-        if let Some(first_ind) = snap.industries.first() {
-            self.industry_human_note_draft
-                .set(first_ind.human_notes.clone());
-            self.industry_anchor_low_draft.set(
-                first_ind
-                    .multiple_low
-                    .map(|d| d.round_dp(1).normalize().to_string())
-                    .unwrap_or_default(),
-            );
-            self.industry_anchor_high_draft.set(
-                first_ind
-                    .multiple_high
-                    .map(|d| d.round_dp(1).normalize().to_string())
-                    .unwrap_or_default(),
-            );
-        }
-        self.industries.set(snap.industries);
-        self.selected_industry_slug.set(snap.selected_industry_slug);
-        self.industry_primer_md.set(snap.industry_primer_md);
-
-        if can_open_duckdb_read_only(
-            self.universe_syncing.get_untracked(),
-            self.inbox_catching_up.get_untracked(),
-        ) {
-            self.universe_lake_present.set(snap.lake_present);
-            self.universe_summary.set(snap.universe_summary);
-            self.universe_strike_zone_ciks
-                .set(snap.universe_strike_zone_ciks);
-            self.universe_error.set(snap.universe_error);
-            if let Some(first_row) = snap.universe_rows.first().cloned() {
-                let first_cik = first_row.cik.clone();
-                self.universe_rows.set(snap.universe_rows);
-                self.universe_state.update(|s| s.cursor_index = 0);
-                self.universe_selected_cik.set(Some(first_cik.clone()));
-                if let Some(details) = snap.universe_selected_details
-                    && details.row.cik == first_cik
-                {
-                    self.apply_universe_drawer_details(details);
-                } else {
-                    self.universe_selected_row.set(Some(first_row));
+        batch(|| {
+            match snap.themes_res {
+                Ok(themes) => {
+                    self.themes_file.set(themes);
+                    self.themes_error.set(None);
                 }
-            } else {
-                self.universe_rows.set(Vec::new());
+                Err(err) => self.themes_error.set(Some(err)),
             }
-            self.industry_peer_rows.set(snap.industry_peer_rows);
-            self.apply_proactive_snapshot(snap.briefings, snap.signal_triages);
-        }
-
-        if let Some(status) = snap.alan_conn_status {
-            self.apply_alan_connection_status(status);
-        }
+            if let Some(first_ind) = snap.industries.first() {
+                self.industry_human_note_draft
+                    .set(first_ind.human_notes.clone());
+                self.industry_anchor_low_draft.set(
+                    first_ind
+                        .multiple_low
+                        .map(|d| d.round_dp(1).normalize().to_string())
+                        .unwrap_or_default(),
+                );
+                self.industry_anchor_high_draft.set(
+                    first_ind
+                        .multiple_high
+                        .map(|d| d.round_dp(1).normalize().to_string())
+                        .unwrap_or_default(),
+                );
+            }
+            self.industries.set(snap.industries);
+            self.selected_industry_slug.set(snap.selected_industry_slug);
+            self.industry_primer_md.set(snap.industry_primer_md);
+            if can_open_duckdb_read_only(
+                self.universe_syncing.get_untracked(),
+                self.inbox_catching_up.get_untracked(),
+            ) {
+                self.universe_lake_present.set(snap.lake_present);
+                self.universe_summary.set(snap.universe_summary);
+                self.universe_strike_zone_ciks
+                    .set(snap.universe_strike_zone_ciks);
+                self.universe_error.set(snap.universe_error);
+                if let Some(first_row) = snap.universe_rows.first().cloned() {
+                    let first_cik = first_row.cik.clone();
+                    self.universe_rows.set(snap.universe_rows);
+                    self.universe_state.update(|s| s.cursor_index = 0);
+                    self.universe_selected_cik.set(Some(first_cik.clone()));
+                    if let Some(details) = snap.universe_selected_details
+                        && details.row.cik == first_cik
+                    {
+                        self.apply_universe_drawer_details(details);
+                    } else {
+                        self.universe_selected_row.set(Some(first_row));
+                    }
+                } else {
+                    self.universe_rows.set(Vec::new());
+                }
+                self.industry_peer_rows.set(snap.industry_peer_rows);
+                self.apply_proactive_snapshot(snap.briefings, snap.signal_triages);
+            }
+            if let Some(status) = snap.alan_conn_status {
+                self.apply_alan_connection_status(status);
+            }
+        });
         self.bootstrap_background();
     }
 
@@ -1048,21 +1056,22 @@ impl AppStore {
 
     pub fn load_selection(self, ticker: &str) {
         let trimmed = ticker.trim();
-        self.agent_expanded_evidence.set(None);
         if trimmed.is_empty() {
-            self.company_context_seq.with(|seq| {
-                *seq = seq.wrapping_add(1);
+            batch(|| {
+                self.agent_expanded_evidence.set(None);
+                self.company_context_seq
+                    .with(|seq| *seq = seq.wrapping_add(1));
+                self.selected_ticker.set(String::new());
+                self.selected_dossier.set(None);
+                self.selected_history_wk.set(None);
+                self.selected_history_1d.set(None);
+                self.selected_memo_raw.set(None);
+                self.selected_memo_parsed.set(None);
+                self.selected_research_runs.set(Vec::new());
+                self.selected_peers.set(None);
+                self.selected_similar_hits.set(Vec::new());
+                self.m2.clear_company_m2_state();
             });
-            self.selected_ticker.set(String::new());
-            self.selected_dossier.set(None);
-            self.selected_history_wk.set(None);
-            self.selected_history_1d.set(None);
-            self.selected_memo_raw.set(None);
-            self.selected_memo_parsed.set(None);
-            self.selected_research_runs.set(Vec::new());
-            self.selected_peers.set(None);
-            self.selected_similar_hits.set(Vec::new());
-            self.m2.clear_company_m2_state();
             return;
         }
         let switched = !self
@@ -1070,42 +1079,45 @@ impl AppStore {
             .get_untracked()
             .eq_ignore_ascii_case(trimmed);
         let paths = self.paths.get_untracked();
-        self.m2.load_company_m2_state(paths.clone(), trimmed);
-        self.selected_ticker.set(trimmed.to_owned());
+        let dossier = store::load_dossier(&paths, trimmed).ok().flatten();
+        let hist_wk = store::load_cached_price_history(&paths, trimmed, "1wk");
+        let hist_1d = store::load_cached_price_history(&paths, trimmed, "1d");
+        batch(|| {
+            self.agent_expanded_evidence.set(None);
+            self.m2.load_company_m2_state(paths.clone(), trimmed);
+            self.selected_ticker.set(trimmed.to_owned());
+            self.selected_dossier.set(dossier);
+            self.selected_history_wk.set(hist_wk);
+            self.selected_history_1d.set(hist_1d);
+            self.reports.with_untracked(|reps| {
+                if let Some(rep) = reps.iter().find(|r| r.ticker == trimmed) {
+                    self.sandbox_multiple.set(rep.assumptions.multiple_low);
+                    self.sandbox_target_return
+                        .set(rep.assumptions.target_return_pct);
+                    self.sandbox_expected_growth
+                        .set(rep.assumptions.expected_growth_pct);
+                }
+            });
+            if switched {
+                self.selected_research_runs.set(Vec::new());
+                self.selected_peers.set(None);
+                self.selected_similar_hits.set(Vec::new());
+                if self.feynman_mode_active.get_untracked()
+                    && matches!(
+                        self.feynman_scope.get_untracked(),
+                        Some(FeynmanScope::Company { ticker: ref t }) if !t.eq_ignore_ascii_case(trimmed)
+                    )
+                {
+                    self.feynman_mode_active.set(false);
+                    self.feynman_busy.set(false);
+                }
+            }
+        });
         self.alan_handle.with(|opt| {
             if let Some(handle) = opt {
                 handle.refresh_fs();
             }
         });
-        self.selected_dossier
-            .set(store::load_dossier(&paths, trimmed).ok().flatten());
-        self.selected_history_wk
-            .set(store::load_cached_price_history(&paths, trimmed, "1wk"));
-        self.selected_history_1d
-            .set(store::load_cached_price_history(&paths, trimmed, "1d"));
-        self.reports.with_untracked(|reps| {
-            if let Some(rep) = reps.iter().find(|r| r.ticker == trimmed) {
-                self.sandbox_multiple.set(rep.assumptions.multiple_low);
-                self.sandbox_target_return
-                    .set(rep.assumptions.target_return_pct);
-                self.sandbox_expected_growth
-                    .set(rep.assumptions.expected_growth_pct);
-            }
-        });
-        if switched {
-            self.selected_research_runs.set(Vec::new());
-            self.selected_peers.set(None);
-            self.selected_similar_hits.set(Vec::new());
-            if self.feynman_mode_active.get_untracked()
-                && matches!(
-                    self.feynman_scope.get_untracked(),
-                    Some(FeynmanScope::Company { ticker: ref t }) if !t.eq_ignore_ascii_case(trimmed)
-                )
-            {
-                self.feynman_mode_active.set(false);
-                self.feynman_busy.set(false);
-            }
-        }
         if self.company_open.get_untracked() {
             self.reload_research_desk_context(trimmed);
             self.sync_alan_scope_to_context();
@@ -4743,6 +4755,7 @@ impl AppStore {
         self.alan_anchor_label.set(None);
         self.agent_tape.set(Vec::new());
         self.agent_streaming.set(false);
+        self.agent_streaming_text.set(String::new());
         self.agent_status_hint.set(None);
         self.agent_session_ticker.set(match &norm {
             AlanScope::Company(t) => Some(t.clone()),
@@ -5038,6 +5051,7 @@ impl AppStore {
             _ => None,
         });
         self.agent_streaming.set(true);
+        self.agent_streaming_text.set(String::new());
         self.agent_status_hint.set(Some(
             l.t("正在连接 Alan…", "Connecting to Alan…").to_owned(),
         ));
@@ -5056,7 +5070,6 @@ impl AppStore {
         );
 
         let user_seq = self.next_agent_seq();
-        let asst_seq = self.next_agent_seq();
         self.agent_messages.update(|msgs| {
             msgs.push(AgentUiMessage {
                 id: format!("user-{user_seq}"),
@@ -5065,14 +5078,6 @@ impl AppStore {
                 text: display_q.clone(),
                 tokens: Vec::new(),
                 streaming: false,
-            });
-            msgs.push(AgentUiMessage {
-                id: format!("assistant-{asst_seq}"),
-                role: AgentMessageRole::Assistant,
-                raw_text: String::new(),
-                text: String::new(),
-                tokens: Vec::new(),
-                streaming: true,
             });
         });
 
@@ -5093,41 +5098,33 @@ impl AppStore {
             return;
         }
         let l = self.lang.get_untracked();
-        self.agent_input_draft.set(String::new());
-        self.alan_reply_target.set(AlanReplyTarget::Company);
-        self.agent_session_ticker.set(Some(ticker.to_owned()));
-        self.agent_streaming.set(true);
-        self.agent_status_hint.set(Some(
-            l.t("正在连接 Alan…", "Connecting to Alan…").to_owned(),
-        ));
-
         let short_q: String = question.chars().take(72).collect();
-        self.append_tape(
-            None,
-            TuringTapeKind::Input,
-            format!("{ticker} · {short_q}"),
-            Some(question.clone()),
-            "sent".to_owned(),
-        );
-
         let user_seq = self.next_agent_seq();
-        let asst_seq = self.next_agent_seq();
-        self.agent_messages.update(|msgs| {
-            msgs.push(AgentUiMessage {
-                id: format!("user-{user_seq}"),
-                role: AgentMessageRole::User,
-                raw_text: question.clone(),
-                text: question.clone(),
-                tokens: Vec::new(),
-                streaming: false,
-            });
-            msgs.push(AgentUiMessage {
-                id: format!("assistant-{asst_seq}"),
-                role: AgentMessageRole::Assistant,
-                raw_text: String::new(),
-                text: String::new(),
-                tokens: Vec::new(),
-                streaming: true,
+        batch(|| {
+            self.agent_input_draft.set(String::new());
+            self.alan_reply_target.set(AlanReplyTarget::Company);
+            self.agent_session_ticker.set(Some(ticker.to_owned()));
+            self.agent_streaming.set(true);
+            self.agent_streaming_text.set(String::new());
+            self.agent_status_hint.set(Some(
+                l.t("正在连接 Alan…", "Connecting to Alan…").to_owned(),
+            ));
+            self.append_tape(
+                None,
+                TuringTapeKind::Input,
+                format!("{ticker} · {short_q}"),
+                Some(question.clone()),
+                "sent".to_owned(),
+            );
+            self.agent_messages.update(|msgs| {
+                msgs.push(AgentUiMessage {
+                    id: format!("user-{user_seq}"),
+                    role: AgentMessageRole::User,
+                    raw_text: question.clone(),
+                    text: question.clone(),
+                    tokens: Vec::new(),
+                    streaming: false,
+                });
             });
         });
 
@@ -5165,13 +5162,13 @@ impl AppStore {
         self.alan_reply_target
             .set(AlanReplyTarget::Industry(profile.slug.clone()));
         self.industry_alan_streaming.set(true);
+        self.industry_streaming_text.set(String::new());
         self.industry_alan_status_hint.set(Some(
             l.t("Alan 行业导师思考中…", "Alan industry tutor thinking…")
                 .to_owned(),
         ));
 
         let user_seq = self.next_agent_seq();
-        let asst_seq = self.next_agent_seq();
         self.industry_alan_messages.update(|msgs| {
             msgs.push(AgentUiMessage {
                 id: format!("ind-u-{user_seq}"),
@@ -5180,14 +5177,6 @@ impl AppStore {
                 text: question.clone(),
                 tokens: Vec::new(),
                 streaming: false,
-            });
-            msgs.push(AgentUiMessage {
-                id: format!("ind-a-{asst_seq}"),
-                role: AgentMessageRole::Assistant,
-                raw_text: String::new(),
-                text: String::new(),
-                tokens: Vec::new(),
-                streaming: true,
             });
         });
 
@@ -5213,13 +5202,13 @@ impl AppStore {
         self.alan_reply_target
             .set(AlanReplyTarget::Industry(profile.slug.clone()));
         self.industry_alan_streaming.set(true);
+        self.industry_streaming_text.set(String::new());
         self.industry_alan_status_hint.set(Some(
             l.t("正在生成费曼通关考题…", "Generating Feynman quiz…")
                 .to_owned(),
         ));
 
         let user_seq = self.next_agent_seq();
-        let asst_seq = self.next_agent_seq();
         self.industry_alan_messages.update(|msgs| {
             msgs.push(AgentUiMessage {
                 id: format!("ind-fq-u-{user_seq}"),
@@ -5228,14 +5217,6 @@ impl AppStore {
                 text: display.clone(),
                 tokens: Vec::new(),
                 streaming: false,
-            });
-            msgs.push(AgentUiMessage {
-                id: format!("ind-fq-a-{asst_seq}"),
-                role: AgentMessageRole::Assistant,
-                raw_text: String::new(),
-                text: String::new(),
-                tokens: Vec::new(),
-                streaming: true,
             });
         });
 
@@ -5250,21 +5231,34 @@ impl AppStore {
             }
         });
         let l = self.lang.get_untracked();
-        self.agent_streaming.set(false);
-        self.industry_alan_streaming.set(false);
-        self.agent_status_hint.set(Some(
-            l.t("已中断当前审讯", "Interrogation interrupted")
-                .to_owned(),
-        ));
-        self.agent_messages.update(|msgs| {
-            if let Some(last) = msgs
-                .iter_mut()
-                .rev()
-                .find(|m| m.role == AgentMessageRole::Assistant)
-            {
-                last.streaming = false;
+        let mut pending = self.agent_streaming_text.get_untracked();
+        let mut seq = self.agent_seq.get();
+        batch(|| {
+            self.agent_streaming.set(false);
+            self.industry_alan_streaming.set(false);
+            self.agent_streaming_text.set(String::new());
+            self.industry_streaming_text.set(String::new());
+            self.agent_status_hint.set(Some(
+                l.t("已中断当前审讯", "Interrogation interrupted")
+                    .to_owned(),
+            ));
+            if !pending.trim().is_empty() {
+                let reports = self.reports.get_untracked();
+                let focus_ticker = self.selected_ticker.get_untracked();
+                let dossiers = HashMap::new();
+                self.agent_messages.update(|msgs| {
+                    flush_streaming_buffer(
+                        &mut pending,
+                        msgs,
+                        &mut seq,
+                        &focus_ticker,
+                        &reports,
+                        &dossiers,
+                    );
+                });
             }
         });
+        self.agent_seq.replace(seq);
     }
 
     pub fn reset_alan_session(self) {
@@ -5276,17 +5270,21 @@ impl AppStore {
                 h.reset();
             }
         });
-        self.agent_messages.set(Vec::new());
-        self.alan_evidence_cards.set(HashMap::new());
-        self.alan_anchor_label.set(None);
-        self.industry_alan_messages.set(Vec::new());
-        self.agent_tape.set(Vec::new());
-        self.agent_expanded_evidence.set(None);
-        self.agent_expanded_tape.set(None);
-        self.agent_streaming.set(false);
-        self.industry_alan_streaming.set(false);
-        self.agent_status_hint.set(None);
-        self.industry_alan_status_hint.set(None);
+        batch(|| {
+            self.agent_messages.set(Vec::new());
+            self.alan_evidence_cards.set(HashMap::new());
+            self.alan_anchor_label.set(None);
+            self.industry_alan_messages.set(Vec::new());
+            self.agent_tape.set(Vec::new());
+            self.agent_expanded_evidence.set(None);
+            self.agent_expanded_tape.set(None);
+            self.agent_streaming.set(false);
+            self.agent_streaming_text.set(String::new());
+            self.industry_alan_streaming.set(false);
+            self.industry_streaming_text.set(String::new());
+            self.agent_status_hint.set(None);
+            self.industry_alan_status_hint.set(None);
+        });
     }
 
     fn drain_alan_events(self) {
@@ -5294,6 +5292,24 @@ impl AppStore {
             .alan_handle
             .with(|opt| opt.as_ref().map(|h| h.drain_events()).unwrap_or_default());
         if events.is_empty() {
+            return;
+        }
+        let target = self.alan_reply_target.get_untracked();
+        // O(1) fast path: pure streaming TextDelta batch updates only the streaming text leaf
+        // signal without cloning agent_messages, reports, or rebuilding the chat DOM.
+        if is_pure_streaming_delta_batch(&events) {
+            let (hint_sig, buf_sig) = match target {
+                AlanReplyTarget::Company => (self.agent_status_hint, self.agent_streaming_text),
+                AlanReplyTarget::Industry(_) => {
+                    (self.industry_alan_status_hint, self.industry_streaming_text)
+                }
+            };
+            batch(|| {
+                if hint_sig.with_untracked(|h| h.is_some()) {
+                    hint_sig.set(None);
+                }
+                buf_sig.update(|buf| append_text_deltas(buf, &events));
+            });
             return;
         }
         let paths = self.paths.get_untracked();
@@ -5307,53 +5323,53 @@ impl AppStore {
                 });
         let reports = self.reports.get_untracked();
         let mut dossier_map = HashMap::new();
-        for rep in &reports {
-            if rep.ticker == focus_ticker {
-                dossier_map.insert(rep.ticker.clone(), self.selected_dossier.get_untracked());
-            } else if let Ok(d) = store::load_dossier(&paths, &rep.ticker) {
-                dossier_map.insert(rep.ticker.clone(), d);
-            }
+        if !focus_ticker.is_empty() {
+            dossier_map.insert(focus_ticker.clone(), self.selected_dossier.get_untracked());
         }
-
-        let target = self.alan_reply_target.get_untracked();
         let l = self.lang.get_untracked();
-        let (mut streaming, mut status_hint, mut messages) = match target {
+        let (mut streaming, mut status_hint, mut streaming_buf, mut messages) = match target {
             AlanReplyTarget::Company => (
                 self.agent_streaming.get_untracked(),
                 self.agent_status_hint.get_untracked(),
+                self.agent_streaming_text.get_untracked(),
                 self.agent_messages.get_untracked(),
             ),
             AlanReplyTarget::Industry(_) => (
                 self.industry_alan_streaming.get_untracked(),
                 self.industry_alan_status_hint.get_untracked(),
+                self.industry_streaming_text.get_untracked(),
                 self.industry_alan_messages.get_untracked(),
             ),
         };
-        let mut tape = self.agent_tape.get_untracked();
+        let (prev_streaming, prev_status_hint, prev_streaming_buf_len) =
+            (streaming, status_hint.clone(), streaming_buf.len());
+        let prev_tape = self.agent_tape.get_untracked();
+        let mut tape = prev_tape.clone();
+        let prev_msg_len = messages.len();
+        let prev_last_text_len = messages.last().map(|m| m.raw_text.len()).unwrap_or(0);
+        let prev_last_tokens = messages.last().map(|m| m.tokens.clone());
         let mut seq = self.agent_seq.get();
-        let mut reload_disk = false;
-        let mut turn_finished = false;
+        let (mut reload_disk, mut turn_finished) = (false, false);
 
         for ev in &events {
-            if matches!(ev, InterrogatorEvent::ResetDone) {
-                let ignored = self.alan_ignore_reset_done.with(|cnt| {
-                    if *cnt > 0 {
+            if matches!(ev, InterrogatorEvent::ResetDone)
+                && self.alan_ignore_reset_done.with(|cnt| {
+                    let skip = *cnt > 0;
+                    if skip {
                         *cnt -= 1;
-                        true
-                    } else {
-                        false
                     }
-                });
-                if ignored {
-                    continue;
-                }
+                    skip
+                })
+            {
+                continue;
             }
             if matches!(ev, InterrogatorEvent::TurnDone { .. }) {
                 turn_finished = true;
             }
-            if apply_interrogator_event(
+            if apply_interrogator_event_buffered(
                 &mut streaming,
                 &mut status_hint,
+                &mut streaming_buf,
                 &mut messages,
                 &mut tape,
                 &mut seq,
@@ -5366,37 +5382,78 @@ impl AppStore {
                 reload_disk = true;
             }
         }
+        if turn_finished {
+            enrich_cross_ticker_tokens(
+                &mut messages,
+                &focus_ticker,
+                &paths,
+                &reports,
+                &mut dossier_map,
+            );
+        }
 
+        let tape_changed = tape != prev_tape;
+        let streaming_buf_changed = streaming_buf.len() != prev_streaming_buf_len
+            || (prev_streaming_buf_len > 0 && streaming_buf.is_empty());
+        let last_tokens_changed = messages.last().map(|m| &m.tokens) != prev_last_tokens.as_ref();
+        let msgs_changed = messages.len() != prev_msg_len
+            || messages.last().map(|m| m.raw_text.len()).unwrap_or(0) != prev_last_text_len
+            || last_tokens_changed
+            || events.iter().any(|e| {
+                matches!(
+                    e,
+                    InterrogatorEvent::ResetDone | InterrogatorEvent::Error { .. }
+                )
+            });
         self.agent_seq.replace(seq);
-        self.agent_tape.set(tape);
-        match target {
-            AlanReplyTarget::Company => {
-                let mut cards_map = self.alan_evidence_cards.get_untracked();
-                let mut cards_changed = false;
-                for msg in &messages {
-                    if msg.role == AgentMessageRole::Assistant && !msg.tokens.is_empty() {
-                        let resolved = resolve_inline_evidence_cards(&paths, &msg.tokens);
-                        if cards_map.get(&msg.id) != Some(&resolved) {
-                            cards_map.insert(msg.id.clone(), resolved);
-                            cards_changed = true;
+        batch(|| {
+            if tape_changed {
+                self.agent_tape.set(tape);
+            }
+            match target {
+                AlanReplyTarget::Company => {
+                    if last_tokens_changed || turn_finished {
+                        let mut cards_map = self.alan_evidence_cards.get_untracked();
+                        if refresh_evidence_cards_map(
+                            &mut cards_map,
+                            &messages,
+                            &paths,
+                            turn_finished,
+                        ) {
+                            self.alan_evidence_cards.set(cards_map);
                         }
                     }
+                    if streaming != prev_streaming {
+                        self.agent_streaming.set(streaming);
+                    }
+                    if streaming_buf_changed {
+                        self.agent_streaming_text.set(streaming_buf);
+                    }
+                    if status_hint != prev_status_hint {
+                        self.agent_status_hint.set(status_hint);
+                    }
+                    if msgs_changed {
+                        self.agent_messages.set(messages);
+                    }
                 }
-                if cards_changed {
-                    self.alan_evidence_cards.set(cards_map);
-                }
-                self.agent_streaming.set(streaming);
-                self.agent_status_hint.set(status_hint);
-                self.agent_messages.set(messages);
-                if turn_finished {
-                    self.save_alan_session();
+                AlanReplyTarget::Industry(_) => {
+                    if streaming != prev_streaming {
+                        self.industry_alan_streaming.set(streaming);
+                    }
+                    if streaming_buf_changed {
+                        self.industry_streaming_text.set(streaming_buf);
+                    }
+                    if status_hint != prev_status_hint {
+                        self.industry_alan_status_hint.set(status_hint);
+                    }
+                    if msgs_changed {
+                        self.industry_alan_messages.set(messages);
+                    }
                 }
             }
-            AlanReplyTarget::Industry(_) => {
-                self.industry_alan_streaming.set(streaming);
-                self.industry_alan_status_hint.set(status_hint);
-                self.industry_alan_messages.set(messages);
-            }
+        });
+        if matches!(target, AlanReplyTarget::Company) && turn_finished {
+            self.save_alan_session();
         }
         if reload_disk {
             self.reload_from_disk();
@@ -6498,246 +6555,6 @@ fn build_company_feynman_summary(
         }
     }
     lines.join("\n")
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_interrogator_event(
-    streaming: &mut bool,
-    status_hint: &mut Option<String>,
-    messages: &mut Vec<AgentUiMessage>,
-    tape: &mut Vec<TuringTapeEntry>,
-    seq_counter: &mut usize,
-    ev: &InterrogatorEvent,
-    focus_ticker: &str,
-    reports: &[MungerReport],
-    dossiers: &HashMap<String, Option<Dossier>>,
-    lang: UiLang,
-) -> bool {
-    match ev {
-        InterrogatorEvent::Ready | InterrogatorEvent::UserSubmitted { .. } => {
-            if status_hint
-                .as_deref()
-                .is_some_and(|h| h.contains("正在连接") || h.contains("Connecting"))
-            {
-                *status_hint = None;
-            }
-            false
-        }
-        InterrogatorEvent::ToolStarted {
-            call_id,
-            name,
-            title,
-        } => {
-            *status_hint = Some(match lang {
-                UiLang::Zh => format!("正在执行 {name}…"),
-                UiLang::En => format!("Running {name}…"),
-            });
-            let seq = tape.len() + 1;
-            tape.push(TuringTapeEntry {
-                seq,
-                call_id: Some(call_id.clone()),
-                kind: TuringTapeKind::Tool,
-                summary: if title.is_empty() || title == name {
-                    format!("{name} {focus_ticker}")
-                } else {
-                    format!("{name} · {title}")
-                },
-                detail: None,
-                status: "running".to_owned(),
-            });
-            false
-        }
-        InterrogatorEvent::ToolProgress { call_id, preview } => {
-            if let Some(row) = tape
-                .iter_mut()
-                .rev()
-                .find(|r| r.call_id.as_deref() == Some(call_id.as_str()))
-            {
-                row.detail = Some(preview.clone());
-            }
-            false
-        }
-        InterrogatorEvent::ToolFinished {
-            call_id,
-            name,
-            status,
-            preview,
-        } => {
-            let blocked_by_redline =
-                preview.contains("红线拦截") || preview.to_ascii_lowercase().contains("redline");
-            if let Some(row) = tape
-                .iter_mut()
-                .rev()
-                .find(|r| r.call_id.as_deref() == Some(call_id.as_str()))
-            {
-                row.status = if blocked_by_redline {
-                    "denied".to_owned()
-                } else {
-                    status.clone()
-                };
-                if blocked_by_redline {
-                    row.kind = TuringTapeKind::Policy;
-                }
-                if !preview.is_empty() {
-                    row.detail = Some(preview.clone());
-                }
-            } else {
-                let seq = tape.len() + 1;
-                tape.push(TuringTapeEntry {
-                    seq,
-                    call_id: Some(call_id.clone()),
-                    kind: if blocked_by_redline {
-                        TuringTapeKind::Policy
-                    } else {
-                        TuringTapeKind::Tool
-                    },
-                    summary: format!("{name} {focus_ticker}"),
-                    detail: (!preview.is_empty()).then(|| preview.clone()),
-                    status: if blocked_by_redline {
-                        "denied".to_owned()
-                    } else {
-                        status.clone()
-                    },
-                });
-            }
-            name == "m3_update_draft" && status == "completed" && !blocked_by_redline
-        }
-        InterrogatorEvent::TextDelta {
-            chunk, is_final, ..
-        } => {
-            *status_hint = None;
-            if let Some(last) = messages
-                .iter_mut()
-                .rev()
-                .find(|m| m.role == AgentMessageRole::Assistant && m.streaming)
-            {
-                last.raw_text.push_str(chunk);
-                let (cleaned, tokens) =
-                    parse_acme_evidence_tokens(&last.raw_text, focus_ticker, reports, dossiers);
-                last.text = cleaned;
-                last.tokens = tokens;
-                if *is_final {
-                    last.streaming = false;
-                }
-            } else {
-                let id = *seq_counter;
-                *seq_counter += 1;
-                let (cleaned, tokens) =
-                    parse_acme_evidence_tokens(chunk, focus_ticker, reports, dossiers);
-                messages.push(AgentUiMessage {
-                    id: format!("assistant-{id}"),
-                    role: AgentMessageRole::Assistant,
-                    raw_text: chunk.clone(),
-                    text: cleaned,
-                    tokens,
-                    streaming: !is_final,
-                });
-            }
-            false
-        }
-        InterrogatorEvent::TurnDone { error, .. } => {
-            *streaming = false;
-            *status_hint = None;
-            let mut token_count = 0usize;
-            if let Some(last) = messages
-                .iter_mut()
-                .rev()
-                .find(|m| m.role == AgentMessageRole::Assistant)
-            {
-                last.streaming = false;
-                token_count = last.tokens.len();
-            }
-            if let Some(err) = error {
-                if messages
-                    .last()
-                    .is_some_and(|m| m.role == AgentMessageRole::Assistant && m.text.is_empty())
-                {
-                    messages.pop();
-                }
-                let seq = tape.len() + 1;
-                tape.push(TuringTapeEntry {
-                    seq,
-                    call_id: None,
-                    kind: TuringTapeKind::Error,
-                    summary: lang
-                        .t("审讯未能完成", "Interrogation did not complete")
-                        .to_owned(),
-                    detail: Some(err.clone()),
-                    status: "error".to_owned(),
-                });
-                let id = *seq_counter;
-                *seq_counter += 1;
-                messages.push(AgentUiMessage {
-                    id: format!("note-{id}"),
-                    role: AgentMessageRole::SystemNote,
-                    raw_text: err.clone(),
-                    text: err.clone(),
-                    tokens: Vec::new(),
-                    streaming: false,
-                });
-                false
-            } else {
-                if messages
-                    .last()
-                    .is_some_and(|m| m.role == AgentMessageRole::Assistant && m.text.is_empty())
-                {
-                    messages.pop();
-                }
-                let seq = tape.len() + 1;
-                tape.push(TuringTapeEntry {
-                    seq,
-                    call_id: None,
-                    kind: TuringTapeKind::Out,
-                    summary: match lang {
-                        UiLang::Zh => format!("回答完成 · 引用 Acme 证据 {token_count} 项"),
-                        UiLang::En => {
-                            format!("Answer complete · {token_count} Acme evidence citations")
-                        }
-                    },
-                    detail: None,
-                    status: "done".to_owned(),
-                });
-                true
-            }
-        }
-        InterrogatorEvent::ResetDone => {
-            *streaming = false;
-            *status_hint = None;
-            messages.clear();
-            tape.clear();
-            false
-        }
-        InterrogatorEvent::Error { message } => {
-            *streaming = false;
-            *status_hint = None;
-            if messages
-                .last()
-                .is_some_and(|m| m.role == AgentMessageRole::Assistant && m.text.is_empty())
-            {
-                messages.pop();
-            }
-            let seq = tape.len() + 1;
-            tape.push(TuringTapeEntry {
-                seq,
-                call_id: None,
-                kind: TuringTapeKind::Error,
-                summary: lang.t("Alan 状态提示", "Alan status notice").to_owned(),
-                detail: Some(message.clone()),
-                status: "error".to_owned(),
-            });
-            let id = *seq_counter;
-            *seq_counter += 1;
-            messages.push(AgentUiMessage {
-                id: format!("err-{id}"),
-                role: AgentMessageRole::SystemNote,
-                raw_text: message.clone(),
-                text: message.clone(),
-                tokens: Vec::new(),
-                streaming: false,
-            });
-            false
-        }
-    }
 }
 
 /// Fetches the `AppStore` from the current NSH component context.

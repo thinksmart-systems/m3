@@ -18,7 +18,7 @@ use crate::stores::{
     PerspectiveUiStatus, default_deep_research_perspectives,
 };
 use crate::theme::*;
-use m3_core::alan_interrogator::{AcmeEvidenceKind, TuringTapeKind};
+use m3_core::alan_interrogator::{AcmeEvidenceKind, AcmeEvidenceToken, TuringTapeKind};
 use m3_core::feynman;
 use m3_core::i18n::UiLang;
 use m3_core::lake_l2::ResearchRunStatus;
@@ -419,11 +419,14 @@ fn render_alan_interrogate_pane(store: AppStore, tape_expanded: Signal<bool>) ->
         .child(render_turing_tape_capsule(store, tape_expanded))
         // Scrollable conversation stream + deterministic InlineEvidenceCards
         .child(
-            scroll()
-                .flex_1()
-                .min_h(px(0.0))
-                .w_full()
-                .child(dynamic(move || render_alan_message_stream(store))),
+            scroll().flex_1().min_h(px(0.0)).w_full().child(
+                view()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(dynamic(move || render_alan_message_stream(store)))
+                    .child(render_alan_streaming_tail(store, 14.0, 21.0, true)),
+            ),
         )
         // Native IME-safe Composer mounted ONCE outside dynamic()
         .child(render_alan_composer_footer(store))
@@ -894,6 +897,198 @@ fn evidence_kv(label: &str, val: String, val_col: u32) -> View {
         )
 }
 
+/// Fine-grained O(1) streaming assistant tail mounted outside the history `dynamic(...)`.
+/// Updates ONLY the leaf `text(...)` node on each streamed token without rebuilding chat DOM.
+fn render_alan_streaming_tail(
+    store: AppStore,
+    pad_x: f32,
+    line_h: f32,
+    selectable: bool,
+) -> impl IntoElement {
+    when(
+        move || store.agent_streaming.get(),
+        move || {
+            let is_empty = computed(move || store.agent_streaming_text.with(|s| s.is_empty()));
+            let txt = text(move || {
+                let buf = store.agent_streaming_text.get();
+                if buf.is_empty() {
+                    store
+                        .lang
+                        .get()
+                        .t(
+                            "Alan 正在读取 /mnt/m3 与确定性报告…",
+                            "Alan is reading /mnt/m3 and deterministic reports…",
+                        )
+                        .to_owned()
+                } else {
+                    buf
+                }
+            })
+            .font_family(FONT_UI)
+            .text_size(px(TEXT_BASE))
+            .line_height(px(line_h))
+            .text_color(move || {
+                rgb(if is_empty.get() {
+                    INK_MUTED
+                } else {
+                    INK_PRIMARY
+                })
+            });
+            let txt = if selectable {
+                txt.selectable(true)
+            } else {
+                txt
+            };
+            view().w_full().px(px(pad_x)).pb(px(14.0)).child(txt)
+        },
+    )
+}
+
+fn render_evidence_chips(
+    store: AppStore,
+    tokens: Vec<AcmeEvidenceToken>,
+    expanded_ev: Option<&str>,
+    gap_px: f32,
+    pad_x: f32,
+    text_sz: f32,
+) -> View {
+    view()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap(px(gap_px))
+        .children(tokens.into_iter().map(|tok| {
+            let tok_id = tok.id.clone();
+            let selected = expanded_ev == Some(tok_id.as_str());
+            let (fg, bg, border) = match tok.kind {
+                AcmeEvidenceKind::Report => (EMERALD_FG, EMERALD_BG, EMERALD_BORDER),
+                AcmeEvidenceKind::Xbrl => (SKY_FG, SKY_BG, SKY_BORDER),
+                AcmeEvidenceKind::Dossier => (GOLD_FG, GOLD_BG, GOLD_BORDER),
+            };
+            view()
+                .px(px(pad_x))
+                .py(px(2.0))
+                .rounded_sm()
+                .bg(if selected { rgb(BG_ACTIVE) } else { rgba(bg) })
+                .border_1()
+                .border_color(rgba(border))
+                .hover(|s| s.bg(rgb(BG_HOVER)))
+                .cursor_pointer()
+                .on_press(move || {
+                    store.agent_expanded_evidence.update(|cur| {
+                        *cur = if cur.as_deref() == Some(tok_id.as_str()) {
+                            None
+                        } else {
+                            Some(tok_id.clone())
+                        };
+                    });
+                })
+                .child(
+                    text(tok.label)
+                        .font_family(FONT_MONO_TERM)
+                        .text_size(px(text_sz))
+                        .text_color(rgb(fg)),
+                )
+        }))
+}
+
+fn render_expanded_evidence_panel(
+    store: AppStore,
+    tok: AcmeEvidenceToken,
+    l: UiLang,
+    compact: bool,
+) -> View {
+    let jump_ticker = tok.ticker.clone();
+    let cite_text = format!("[{}:{}] {}", tok.kind.prefix(), tok.ticker, tok.summary);
+    let cite_label = tok.label.clone();
+    let mut hdr_actions =
+        view()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(if compact { 6.0 } else { 8.0 }));
+    if tok.kind == AcmeEvidenceKind::Xbrl {
+        let lbl = if compact {
+            l.t("跳至 XBRL 底表 →", "XBRL Ledger →")
+        } else {
+            l.t("跳至 3 XBRL 底表 →", "Jump to 3 XBRL Ledger →")
+        };
+        hdr_actions = hdr_actions.child(action_button(lbl, false, move || {
+            let exists = store.reports.with_untracked(|reps| {
+                reps.iter()
+                    .any(|r| r.ticker.eq_ignore_ascii_case(&jump_ticker))
+            });
+            if compact {
+                if exists {
+                    store.open_company(&jump_ticker, CompanyViewTab::XbrlInspector);
+                }
+            } else {
+                if exists {
+                    store.load_selection(&jump_ticker);
+                }
+                store.company_view_tab.set(CompanyViewTab::XbrlInspector);
+            }
+        }));
+    }
+    hdr_actions = hdr_actions
+        .child(action_button(
+            if compact {
+                l.t("复制引用", "Copy")
+            } else {
+                l.t("复制引用", "Copy Citation")
+            },
+            false,
+            move || copy_text_with_notice(store, cite_text.clone(), &cite_label),
+        ))
+        .child(action_button(
+            if compact {
+                l.t("收起", "Hide")
+            } else {
+                l.t("收起", "Collapse")
+            },
+            false,
+            move || store.agent_expanded_evidence.set(None),
+        ));
+    let title = match (compact, l) {
+        (true, UiLang::Zh) => format!("证据核验 · {}", tok.label),
+        (true, UiLang::En) => format!("Evidence · {}", tok.label),
+        (false, UiLang::Zh) => format!("Acme 证据核验 · {}", tok.label),
+        (false, UiLang::En) => format!("Acme Evidence Verification · {}", tok.label),
+    };
+    view()
+        .p(px(if compact { 10.0 } else { 12.0 }))
+        .rounded_sm()
+        .bg(rgb(BG_WELL))
+        .border_1()
+        .border_color(rgb(BORDER_PILL))
+        .flex()
+        .flex_col()
+        .gap(px(if compact { 6.0 } else { 8.0 }))
+        .child(
+            view()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(title)
+                        .font_family(FONT_MONO_TERM)
+                        .text_size(px(TEXT_XS))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(INK_HERO)),
+                )
+                .child(hdr_actions),
+        )
+        .child(
+            text(tok.summary)
+                .font_family(FONT_UI)
+                .text_size(px(TEXT_XS))
+                .line_height(px(if compact { 18.0 } else { 19.0 }))
+                .text_color(rgb(INK_SECONDARY)),
+        )
+}
+
 fn render_alan_message_stream(store: AppStore) -> View {
     let l = store.lang.get();
     let scope = store.alan_scope.get();
@@ -1023,25 +1218,12 @@ fn render_alan_message_stream(store: AppStore) -> View {
                 );
             }
             AgentMessageRole::Assistant => {
-                let body = if msg.text.is_empty() && msg.streaming {
-                    l.t(
-                        "Alan 正在读取 /mnt/m3 与确定性报告…",
-                        "Alan is reading /mnt/m3 and deterministic reports…",
-                    )
-                    .to_owned()
-                } else {
-                    msg.text.clone()
-                };
                 let mut box_el = view().flex().flex_col().gap(px(8.0)).child(
-                    text(body)
+                    text(msg.text)
                         .font_family(FONT_UI)
                         .text_size(px(TEXT_BASE))
                         .line_height(px(21.0))
-                        .text_color(rgb(if msg.text.is_empty() && msg.streaming {
-                            INK_MUTED
-                        } else {
-                            INK_PRIMARY
-                        }))
+                        .text_color(rgb(INK_PRIMARY))
                         .selectable(true),
                 );
 
@@ -1059,44 +1241,14 @@ fn render_alan_message_stream(store: AppStore) -> View {
                 }
 
                 if !msg.tokens.is_empty() {
-                    let chips = view().flex().flex_row().flex_wrap().gap(px(5.0)).children(
-                        msg.tokens.into_iter().map(|tok| {
-                            let tok_id = tok.id.clone();
-                            let selected = expanded_ev.as_deref() == Some(tok_id.as_str());
-                            let (fg, bg, border) = match tok.kind {
-                                AcmeEvidenceKind::Report => {
-                                    (EMERALD_FG, EMERALD_BG, EMERALD_BORDER)
-                                }
-                                AcmeEvidenceKind::Xbrl => (SKY_FG, SKY_BG, SKY_BORDER),
-                                AcmeEvidenceKind::Dossier => (GOLD_FG, GOLD_BG, GOLD_BORDER),
-                            };
-                            view()
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded_sm()
-                                .bg(if selected { rgb(BG_ACTIVE) } else { rgba(bg) })
-                                .border_1()
-                                .border_color(rgba(border))
-                                .hover(|s| s.bg(rgb(BG_HOVER)))
-                                .cursor_pointer()
-                                .on_press(move || {
-                                    store.agent_expanded_evidence.update(|cur| {
-                                        if cur.as_deref() == Some(tok_id.as_str()) {
-                                            *cur = None;
-                                        } else {
-                                            *cur = Some(tok_id.clone());
-                                        }
-                                    });
-                                })
-                                .child(
-                                    text(tok.label)
-                                        .font_family(FONT_MONO_TERM)
-                                        .text_size(px(TEXT_2XS))
-                                        .text_color(rgb(fg)),
-                                )
-                        }),
-                    );
-                    box_el = box_el.child(chips);
+                    box_el = box_el.child(render_evidence_chips(
+                        store,
+                        msg.tokens,
+                        expanded_ev.as_deref(),
+                        5.0,
+                        7.0,
+                        TEXT_2XS,
+                    ));
                 }
                 stream = stream.child(box_el);
             }
@@ -1104,82 +1256,14 @@ fn render_alan_message_stream(store: AppStore) -> View {
     }
 
     if let Some(tok) = expanded_token {
-        let jump_ticker = tok.ticker.clone();
-        let is_xbrl = tok.kind == AcmeEvidenceKind::Xbrl;
-        let cite_text = format!("[{}:{}] {}", tok.kind.prefix(), tok.ticker, tok.summary);
-        let cite_label = tok.label.clone();
-
-        let mut hdr_actions = view().flex().flex_row().items_center().gap(px(6.0));
-        if is_xbrl {
-            hdr_actions = hdr_actions.child(action_button(
-                l.t("跳至 XBRL 底表 →", "XBRL Ledger →"),
-                false,
-                move || {
-                    let exists = store.reports.with_untracked(|reps| {
-                        reps.iter()
-                            .any(|r| r.ticker.eq_ignore_ascii_case(&jump_ticker))
-                    });
-                    if exists {
-                        store.open_company(&jump_ticker, CompanyViewTab::XbrlInspector);
-                    }
-                },
-            ));
-        }
-        hdr_actions = hdr_actions
-            .child(action_button(
-                l.t("复制引用", "Copy"),
-                false,
-                move || {
-                    copy_text_with_notice(store, cite_text.clone(), &cite_label);
-                },
-            ))
-            .child(action_button(l.t("收起", "Hide"), false, move || {
-                store.agent_expanded_evidence.set(None);
-            }));
-
-        stream = stream.child(
-            view()
-                .p(px(10.0))
-                .rounded_sm()
-                .bg(rgb(BG_WELL))
-                .border_1()
-                .border_color(rgb(BORDER_PILL))
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    view()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            text(match l {
-                                UiLang::Zh => format!("证据核验 · {}", tok.label),
-                                UiLang::En => format!("Evidence · {}", tok.label),
-                            })
-                            .font_family(FONT_MONO_TERM)
-                            .text_size(px(TEXT_XS))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(INK_HERO)),
-                        )
-                        .child(hdr_actions),
-                )
-                .child(
-                    text(tok.summary)
-                        .font_family(FONT_UI)
-                        .text_size(px(TEXT_XS))
-                        .line_height(px(18.0))
-                        .text_color(rgb(INK_SECONDARY)),
-                ),
-        );
+        stream = stream.child(render_expanded_evidence_panel(store, tok, l, true));
     }
 
     stream
 }
 
 fn render_alan_composer_footer(store: AppStore) -> View {
+    let has_history = computed(move || store.agent_messages.with(|m| !m.is_empty()));
     view()
         .flex_shrink_0()
         .w_full()
@@ -1267,9 +1351,8 @@ fn render_alan_composer_footer(store: AppStore) -> View {
         .child(dynamic(move || {
             let l = store.lang.get();
             let streaming = store.agent_streaming.get();
-            let has_history = store.agent_messages.with(|m| !m.is_empty());
+            let has_history = has_history.get();
             let scope = store.alan_scope.get();
-
             let row = view()
                 .w_full()
                 .flex()
@@ -2509,36 +2592,31 @@ fn research_runs_history_card(store: AppStore) -> View {
 }
 
 fn alan_console(store: AppStore, tape_drawer_open: Signal<bool>) -> View {
+    let has_history = computed(move || {
+        store.agent_messages.with(|m| !m.is_empty()) || store.agent_tape.with(|t| !t.is_empty())
+    });
     obsidian_card()
         // Header bar
         .child(dynamic(move || {
-            let l = store.lang.get();
-            let ticker = store.selected_ticker.get();
-            let streaming = store.agent_streaming.get();
-            let hint = store.agent_status_hint.get();
-            let has_history =
-                store.agent_messages.with(|m| !m.is_empty()) || store.agent_tape.with(|t| !t.is_empty());
+            let (l, ticker, streaming, hint, has_history) = (
+                store.lang.get(),
+                store.selected_ticker.get(),
+                store.agent_streaming.get(),
+                store.agent_status_hint.get(),
+                has_history.get(),
+            );
 
             let status_pill = if streaming {
-                badge_pill(
-                    hint.unwrap_or_else(|| {
-                        l.t("Alan 审讯运行中…", "Alan interrogation running…")
-                            .to_owned()
-                    }),
-                    VIOLET_FG,
-                    VIOLET_BG,
-                    VIOLET_BORDER,
-                )
+                let txt = hint.unwrap_or_else(|| {
+                    l.t("Alan 审讯运行中…", "Alan interrogation running…").to_owned()
+                });
+                badge_pill(txt, VIOLET_FG, VIOLET_BG, VIOLET_BORDER)
             } else {
-                badge_pill(
-                    l.t(
-                        "只读 /mnt/m3 · 确定性工具",
-                        "Read-only /mnt/m3 · Deterministic Tools",
-                    ),
-                    EMERALD_FG,
-                    EMERALD_BG,
-                    EMERALD_BORDER,
-                )
+                let txt = l.t(
+                    "只读 /mnt/m3 · 确定性工具",
+                    "Read-only /mnt/m3 · Deterministic Tools",
+                );
+                badge_pill(txt, EMERALD_FG, EMERALD_BG, EMERALD_BORDER)
             };
 
             let mut actions = view().flex().flex_row().items_center().gap(px(8.0));
@@ -2766,67 +2844,22 @@ fn alan_console(store: AppStore, tape_drawer_open: Signal<bool>) -> View {
                             );
                         }
                         AgentMessageRole::Assistant => {
-                            let body = if msg.text.is_empty() && msg.streaming {
-                                l.t(
-                                    "Alan 正在读取 /mnt/m3 与确定性报告…",
-                                    "Alan is reading /mnt/m3 and deterministic reports…",
-                                )
-                                .to_owned()
-                            } else {
-                                msg.text.clone()
-                            };
                             let mut box_el = view().flex().flex_col().gap(px(8.0)).child(
-                                text(body)
+                                text(msg.text)
                                     .font_family(FONT_UI)
                                     .text_size(px(TEXT_BASE))
                                     .line_height(px(22.0))
-                                    .text_color(rgb(if msg.text.is_empty() && msg.streaming {
-                                        INK_MUTED
-                                    } else {
-                                        INK_PRIMARY
-                                    })),
+                                    .text_color(rgb(INK_PRIMARY)),
                             );
                             if !msg.tokens.is_empty() {
-                                let chips = view().flex().flex_row().flex_wrap().gap(px(6.0)).children(
-                                    msg.tokens.into_iter().map(|tok| {
-                                        let tok_id = tok.id.clone();
-                                        let selected = expanded_ev.as_deref() == Some(tok_id.as_str());
-                                        let (fg, bg, border) = match tok.kind {
-                                            AcmeEvidenceKind::Report => {
-                                                (EMERALD_FG, EMERALD_BG, EMERALD_BORDER)
-                                            }
-                                            AcmeEvidenceKind::Xbrl => (SKY_FG, SKY_BG, SKY_BORDER),
-                                            AcmeEvidenceKind::Dossier => {
-                                                (GOLD_FG, GOLD_BG, GOLD_BORDER)
-                                            }
-                                        };
-                                        view()
-                                            .px(px(8.0))
-                                            .py(px(2.0))
-                                            .rounded_sm()
-                                            .bg(if selected { rgb(BG_ACTIVE) } else { rgba(bg) })
-                                            .border_1()
-                                            .border_color(rgba(border))
-                                            .hover(|s| s.bg(rgb(BG_HOVER)))
-                                            .cursor_pointer()
-                                            .on_press(move || {
-                                                store.agent_expanded_evidence.update(|cur| {
-                                                    if cur.as_deref() == Some(tok_id.as_str()) {
-                                                        *cur = None;
-                                                    } else {
-                                                        *cur = Some(tok_id.clone());
-                                                    }
-                                                });
-                                            })
-                                            .child(
-                                                text(tok.label)
-                                                    .font_family(FONT_MONO_TERM)
-                                                    .text_size(px(TEXT_XS))
-                                                    .text_color(rgb(fg)),
-                                            )
-                                    }),
-                                );
-                                box_el = box_el.child(chips);
+                                box_el = box_el.child(render_evidence_chips(
+                                    store,
+                                    msg.tokens,
+                                    expanded_ev.as_deref(),
+                                    6.0,
+                                    8.0,
+                                    TEXT_XS,
+                                ));
                             }
                             stream = stream.child(box_el);
                         }
@@ -2835,82 +2868,12 @@ fn alan_console(store: AppStore, tape_drawer_open: Signal<bool>) -> View {
             }
 
             if let Some(tok) = expanded_token {
-                let jump_ticker = tok.ticker.clone();
-                let is_xbrl = tok.kind == AcmeEvidenceKind::Xbrl;
-                let cite_text = format!("[{}:{}] {}", tok.kind.prefix(), tok.ticker, tok.summary);
-                let cite_label = tok.label.clone();
-
-                let mut hdr_actions = view().flex().flex_row().items_center().gap(px(8.0));
-                if is_xbrl {
-                    hdr_actions = hdr_actions.child(action_button(
-                        l.t("跳至 3 XBRL 底表 →", "Jump to 3 XBRL Ledger →"),
-                        false,
-                        move || {
-                            let exists = store.reports.with_untracked(|reps| {
-                                reps.iter().any(|r| r.ticker.eq_ignore_ascii_case(&jump_ticker))
-                            });
-                            if exists {
-                                store.load_selection(&jump_ticker);
-                            }
-                            store.company_view_tab.set(CompanyViewTab::XbrlInspector);
-                        },
-                    ));
-                }
-                hdr_actions = hdr_actions
-                    .child(action_button(
-                        l.t("复制引用", "Copy Citation"),
-                        false,
-                        move || {
-                            copy_text_with_notice(store, cite_text.clone(), &cite_label);
-                        },
-                    ))
-                    .child(action_button(l.t("收起", "Collapse"), false, move || {
-                        store.agent_expanded_evidence.set(None);
-                    }));
-
-                stream = stream.child(
-                    view()
-                        .p(px(12.0))
-                        .rounded_sm()
-                        .bg(rgb(BG_WELL))
-                        .border_1()
-                        .border_color(rgb(BORDER_PILL))
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .child(
-                            view()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .child(
-                                    text(match l {
-                                        UiLang::Zh => format!("Acme 证据核验 · {}", tok.label),
-                                        UiLang::En => {
-                                            format!("Acme Evidence Verification · {}", tok.label)
-                                        }
-                                    })
-                                    .font_family(FONT_MONO_TERM)
-                                    .text_size(px(TEXT_XS))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(INK_HERO)),
-                                )
-                                .child(hdr_actions),
-                        )
-                        .child(
-                            text(tok.summary)
-                                .font_family(FONT_UI)
-                                .text_size(px(TEXT_XS))
-                                .line_height(px(19.0))
-                                .text_color(rgb(INK_SECONDARY)),
-                        ),
-                );
+                stream = stream.child(render_expanded_evidence_panel(store, tok, l, false));
             }
 
             stream
         }))
+        .child(render_alan_streaming_tail(store, 16.0, 22.0, false))
         // Expandable Turing Tape event drawer
         .child(dynamic(move || {
             let l = store.lang.get();

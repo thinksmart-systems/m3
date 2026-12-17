@@ -6,8 +6,8 @@ use crate::components::{
 };
 use crate::format::{
     budget_watermark_summary_for, count_inbox_filter, filter_inbox_signals, fmt_money_compact,
-    fmt_money_compact_opt, fmt_pct_clean, fmt_price, fmt_time_cn_for, resolve_active_inbox_signal,
-    signal_kind_badge_for, signal_status_badge_for,
+    fmt_money_compact_opt, fmt_pct_clean, fmt_price, fmt_time_cn_for, signal_kind_badge_for,
+    signal_status_badge_for,
 };
 use crate::platform_desktop::{copy_text_with_notice, open_external_url};
 use crate::stores::{
@@ -52,6 +52,7 @@ pub fn inbox_view(store: AppStore) -> impl IntoElement {
             ))
         },
     );
+    let active_filter = computed(move || store.inbox_state.with(|st| st.filter));
     view()
         .flex_1()
         .min_h(px(0.0))
@@ -62,7 +63,7 @@ pub fn inbox_view(store: AppStore) -> impl IntoElement {
         .child(render_inbox_kpi_ribbon(store))
         .child(when(
             move || store.inbox_view_mode.get() == InboxViewMode::Stream,
-            move || render_inbox_filter_bar(store, filter_tabs.clone()),
+            move || render_inbox_filter_bar(store, filter_tabs.clone(), active_filter),
         ))
         .child(when(
             move || store.inbox_error.with(|e| e.is_some()),
@@ -89,7 +90,7 @@ pub fn inbox_view(store: AppStore) -> impl IntoElement {
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .child(dynamic(move || render_inbox_body(store))),
+                .child(dynamic(move || render_inbox_body(store, active_filter))),
         )
 }
 
@@ -250,11 +251,15 @@ fn kpi_stat_inline(label: &str, value: String, color: u32) -> View {
         )
 }
 
-fn render_inbox_filter_bar(store: AppStore, filter_tabs: nsh_ui_sdk::TabsParts) -> View {
+fn render_inbox_filter_bar(
+    store: AppStore,
+    filter_tabs: nsh_ui_sdk::TabsParts,
+    active_filter_memo: Memo<InboxFilter>,
+) -> View {
     view_filter_strip()
         .child(dynamic(move || {
             let l = store.lang.get();
-            let active_filter = store.inbox_state.with(|st| st.filter);
+            let active_filter = active_filter_memo.get();
             let signals = store.inbox_signals.get();
 
             filter_tabs
@@ -328,11 +333,11 @@ fn render_inbox_filter_bar(store: AppStore, filter_tabs: nsh_ui_sdk::TabsParts) 
         )
 }
 
-fn render_inbox_body(store: AppStore) -> View {
+fn render_inbox_body(store: AppStore, active_filter: Memo<InboxFilter>) -> View {
     let l = store.lang.get();
     let sub = match store.inbox_view_mode.get() {
         InboxViewMode::Briefing => render_briefing_view(store, l),
-        InboxViewMode::Stream => render_stream_view(store, l),
+        InboxViewMode::Stream => render_stream_view(store, active_filter, l),
     };
     crate::views::today_review_panel::today_shared_top_shell(store, sub)
 }
@@ -1214,7 +1219,7 @@ fn render_briefing_reading_pane(store: AppStore, b: &CircleBriefing, l: UiLang) 
         .child(watchdog_card)
 }
 
-fn render_stream_view(store: AppStore, l: UiLang) -> View {
+fn render_stream_view(store: AppStore, active_filter: Memo<InboxFilter>, l: UiLang) -> View {
     let show_onboarding = store.should_show_onboarding();
     let lake_present = store.universe_lake_present.get();
     let lake_summary = store.universe_summary.get();
@@ -1223,7 +1228,7 @@ fn render_stream_view(store: AppStore, l: UiLang) -> View {
             .as_ref()
             .is_some_and(|s| s.total_companies == 0);
     let signals = store.inbox_signals.get();
-    let st = store.inbox_state.get();
+    let filter = active_filter.get();
     let triages = store.signal_triages.get();
     let noise_expanded = store.inbox_noise_expanded.get();
     if !store.startup_hydrated.get() && signals.is_empty() {
@@ -1249,24 +1254,29 @@ fn render_stream_view(store: AppStore, l: UiLang) -> View {
         .iter()
         .map(|tr| (tr.signal_id.as_str(), tr))
         .collect();
-    let visible = filter_inbox_signals(&signals, st.filter);
-    let active =
-        resolve_active_inbox_signal(&visible, st.selected_signal_id.as_deref(), st.cursor_index);
+    let visible = filter_inbox_signals(&signals, filter);
+    let visible_ids: Vec<String> = visible.iter().map(|s| s.signal_id.clone()).collect();
+    let active_id = computed(move || {
+        let st = store.inbox_state.get();
+        st.selected_signal_id
+            .filter(|id| visible_ids.iter().any(|v| v == id))
+            .or_else(|| {
+                visible_ids
+                    .get(st.cursor_index.min(visible_ids.len().saturating_sub(1)))
+                    .cloned()
+            })
+    });
 
     let list_inner = if visible.is_empty() {
-        let empty_view = render_inbox_empty_filter_state(store, st.filter, l);
+        let empty_view = render_inbox_empty_filter_state(store, filter, l);
         crate::views::today_review_panel::today_with_discovery_and_empty_filter(store, empty_view)
     } else {
-        let active_id = active.map(|(_, a)| a.signal_id.clone());
         let mut alerts_material: Vec<(usize, &SignalInboxRow, &SignalTriageRecord)> = Vec::new();
         let mut discovery_rows: Vec<(usize, &SignalInboxRow)> = Vec::new();
         let mut noise_rows: Vec<(usize, &SignalInboxRow, &SignalTriageRecord)> = Vec::new();
-
         for (idx, sig) in visible.iter().enumerate() {
             match triage_map.get(sig.signal_id.as_str()).copied() {
-                Some(tr) if tr.verdict == TriageVerdict::Noise => {
-                    noise_rows.push((idx, sig, tr));
-                }
+                Some(tr) if tr.verdict == TriageVerdict::Noise => noise_rows.push((idx, sig, tr)),
                 Some(tr) if tr.verdict != TriageVerdict::NeedsVerification => {
                     alerts_material.push((idx, sig, tr))
                 }
@@ -1274,43 +1284,32 @@ fn render_stream_view(store: AppStore, l: UiLang) -> View {
             }
         }
         alerts_material.sort_by_key(|(_, _, tr)| std::cmp::Reverse(tr.verdict.priority()));
-
         let mut list_col = view().flex().flex_col();
-
-        // 1. 证伪警报 & 能力圈实质异动
         if !alerts_material.is_empty() {
-            list_col = list_col.child(stream_group_header(
-                l.t(
-                    "证伪警报 & 能力圈实质异动",
-                    "Falsification Alerts & Material Circle Deltas",
-                ),
-                alerts_material.len(),
-                CORAL_FG,
-            ));
+            let hdr = l.t(
+                "证伪警报 & 能力圈实质异动",
+                "Falsification Alerts & Material Circle Deltas",
+            );
+            list_col = list_col.child(stream_group_header(hdr, alerts_material.len(), CORAL_FG));
             for (idx, sig, tr) in alerts_material {
-                let is_selected = active_id.as_deref() == Some(sig.signal_id.as_str());
-                let verdict = Some(tr.verdict);
-                list_col =
-                    list_col.child(render_inbox_row(store, sig, verdict, idx, is_selected, l));
+                list_col = list_col.child(render_inbox_row(
+                    store,
+                    sig,
+                    Some(tr.verdict),
+                    idx,
+                    active_id,
+                    l,
+                ));
             }
         }
-
-        // 2. 击球与发现
         if !discovery_rows.is_empty() {
-            list_col = list_col.child(stream_group_header(
-                l.t("击球与发现", "Pitches & Discovery"),
-                discovery_rows.len(),
-                SKY_FG,
-            ));
+            let hdr = l.t("击球与发现", "Pitches & Discovery");
+            list_col = list_col.child(stream_group_header(hdr, discovery_rows.len(), SKY_FG));
             for (idx, sig) in discovery_rows {
-                let is_selected = active_id.as_deref() == Some(sig.signal_id.as_str());
-                let verdict = triage_map.get(sig.signal_id.as_str()).map(|tr| tr.verdict);
-                list_col =
-                    list_col.child(render_inbox_row(store, sig, verdict, idx, is_selected, l));
+                let v = triage_map.get(sig.signal_id.as_str()).map(|tr| tr.verdict);
+                list_col = list_col.child(render_inbox_row(store, sig, v, idx, active_id, l));
             }
         }
-
-        // 3. 常规低噪 (collapsed by default, never deleted/archived)
         if !noise_rows.is_empty() {
             let noise_cnt = noise_rows.len();
             let header_label = match l {
@@ -1347,30 +1346,38 @@ fn render_stream_view(store: AppStore, l: UiLang) -> View {
             );
             if noise_expanded {
                 for (idx, sig, tr) in noise_rows {
-                    let is_selected = active_id.as_deref() == Some(sig.signal_id.as_str());
                     list_col = list_col.child(render_inbox_row(
                         store,
                         sig,
                         Some(tr.verdict),
                         idx,
-                        is_selected,
+                        active_id,
                         l,
                     ));
                 }
             }
         }
-
         list_col
     };
 
-    let detail_inner = match active {
-        Some((_, sig)) => {
-            let triage_opt = triage_map.get(sig.signal_id.as_str()).copied();
-            render_inbox_detail(store, sig, triage_opt, l)
-        }
-        None => render_inbox_no_selection(l),
-    };
-
+    let detail_pane = scroll()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(view().p(px(20.0)).child(dynamic(move || {
+            let sig_id = active_id.get();
+            let sigs = store.inbox_signals.get_untracked();
+            let tris = store.signal_triages.get_untracked();
+            let found = sig_id
+                .as_deref()
+                .and_then(|id| sigs.iter().find(|s| s.signal_id == id));
+            found.map_or_else(
+                || render_inbox_no_selection(l),
+                |sig| {
+                    let tr = tris.iter().find(|t| t.signal_id == sig.signal_id);
+                    render_inbox_detail(store, sig, tr, l)
+                },
+            )
+        })));
     let split = view()
         .flex_1()
         .min_h(px(0.0))
@@ -1397,12 +1404,7 @@ fn render_stream_view(store: AppStore, l: UiLang) -> View {
                 .h_full()
                 .flex()
                 .flex_col()
-                .child(
-                    scroll()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .child(view().p(px(20.0)).child(detail_inner)),
-                ),
+                .child(detail_pane),
         );
 
     if show_onboarding {
@@ -1543,12 +1545,13 @@ fn render_inbox_row(
     sig: &SignalInboxRow,
     verdict_opt: Option<TriageVerdict>,
     idx: usize,
-    is_selected: bool,
+    active_id: Memo<Option<String>>,
     l: UiLang,
 ) -> View {
     let (kind_label, kind_fg, kind_bg, kind_br) = signal_kind_badge_for(sig.kind, l);
     let (st_label, st_fg, st_bg, st_br) = signal_status_badge_for(sig.status, l);
     let sig_id = sig.signal_id.clone();
+    let sig_id_bg = sig.signal_id.clone();
     let secondary_tickers: Vec<&str> = sig
         .tickers
         .iter()
@@ -1557,29 +1560,26 @@ fn render_inbox_row(
         .map(String::as_str)
         .collect();
     let date_label = fmt_time_cn_for(Some(sig.updated_at_ms), l);
-
-    let mut row = view()
+    let base_bg = [BG_VIEWPORT, BG_ROW_ALT][idx % 2];
+    let is_sel = computed(move || active_id.with(|id| id.as_deref() == Some(sig_id_bg.as_str())));
+    let row = view()
         .px(px(16.0))
         .py(px(12.0))
         .border_b_1()
         .border_color(rgb(BORDER_HAIRLINE))
+        .bg(move || {
+            rgb(if is_sel.get() {
+                BG_SELECTED_ROW
+            } else {
+                base_bg
+            })
+        })
+        .hover(|s| s.bg(rgb(BG_HOVER)))
         .cursor_pointer()
         .flex()
         .flex_col()
         .gap(px(6.0))
         .on_press(move || store.select_inbox_signal(&sig_id, idx));
-
-    if is_selected {
-        row = row.bg(rgb(BG_SELECTED_ROW));
-    } else {
-        row = row
-            .bg(rgb(if idx % 2 == 1 {
-                BG_ROW_ALT
-            } else {
-                BG_VIEWPORT
-            }))
-            .hover(|s| s.bg(rgb(BG_HOVER)));
-    }
 
     let mut top_left = view()
         .flex_1()
@@ -1651,7 +1651,7 @@ fn render_inbox_row(
             } else {
                 FontWeight::NORMAL
             })
-            .text_color(rgb(if is_selected { INK_HERO } else { INK_PRIMARY }))
+            .text_color(move || rgb(if is_sel.get() { INK_HERO } else { INK_PRIMARY }))
             .truncate()
             .number_of_lines(1),
     )

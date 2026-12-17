@@ -194,31 +194,19 @@ fn sync_decimal_input_effect(sig: Signal<Decimal>, text_sig: Signal<String>) {
 
 /// Renders the Company Dossier / Research Desk overlay.
 pub fn company_view(store: AppStore) -> impl IntoElement {
-    let mult_text = signal(
-        store
-            .sandbox_multiple
-            .get_untracked()
-            .normalize()
-            .to_string(),
-    );
-    let ret_text = signal(
-        store
-            .sandbox_target_return
-            .get_untracked()
-            .normalize()
-            .to_string(),
-    );
-    let gro_text = signal(
-        store
-            .sandbox_expected_growth
-            .get_untracked()
-            .normalize()
-            .to_string(),
+    let dec_sig = |s: Signal<Decimal>| signal(s.get_untracked().normalize().to_string());
+    let (mult_text, ret_text, gro_text) = (
+        dec_sig(store.sandbox_multiple),
+        dec_sig(store.sandbox_target_return),
+        dec_sig(store.sandbox_expected_growth),
     );
     let metric_draft = signal(String::new());
     sync_decimal_input_effect(store.sandbox_multiple, mult_text);
     sync_decimal_input_effect(store.sandbox_target_return, ret_text);
     sync_decimal_input_effect(store.sandbox_expected_growth, gro_text);
+
+    let active_rep = computed(move || active_report(store));
+    let has_rep = computed(move || active_rep.with(|r| r.is_some()));
 
     view()
         .flex_1()
@@ -228,38 +216,41 @@ pub fn company_view(store: AppStore) -> impl IntoElement {
         .overflow_hidden()
         .child(rich_top_bar(store))
         .child(dynamic(move || {
-            let l = store.lang.get();
-            let Some(rep) = active_report(store) else {
-                let empty = empty_company_state(store, l)
+            if !has_rep.get() {
+                let empty = empty_company_state(store, store.lang.get())
                     .child(super::disagreement_panel::disagreement_panel(store));
                 return crate::views::understanding_panel::m2_empty_company_fallback(store, empty);
-            };
-            let body_pane = match store.company_view_tab.get() {
-                CompanyViewTab::FinancialsMemo | CompanyViewTab::DeepResearchAlan => scroll()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .min_h(px(0.0))
-                    .child(crate::views::understanding_panel::m2_company_stack(
-                        store,
-                        rep.price.as_ref().map(|p| p.price),
-                        financials_memo_body(
-                            store,
-                            &rep,
-                            mult_text,
-                            ret_text,
-                            gro_text,
-                            metric_draft,
-                        ),
-                    ))
-                    .into_element(),
-                CompanyViewTab::XbrlInspector => scroll()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .min_h(px(0.0))
-                    .child(xbrl_inspector_body(store, &rep))
-                    .into_element(),
-            };
-
+            }
+            let body_pane = scroll()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .child(dynamic(move || {
+                    let Some(rep) = active_rep.get() else {
+                        return view().into_element();
+                    };
+                    match store.company_view_tab.get() {
+                        CompanyViewTab::FinancialsMemo | CompanyViewTab::DeepResearchAlan => {
+                            let body = financials_memo_body(
+                                store,
+                                &rep,
+                                mult_text,
+                                ret_text,
+                                gro_text,
+                                metric_draft,
+                            );
+                            crate::views::understanding_panel::m2_company_stack(
+                                store,
+                                rep.price.as_ref().map(|p| p.price),
+                                body,
+                            )
+                            .into_element()
+                        }
+                        CompanyViewTab::XbrlInspector => {
+                            xbrl_inspector_body(store, &rep).into_element()
+                        }
+                    }
+                }));
             view()
                 .flex_1()
                 .min_h(px(0.0))

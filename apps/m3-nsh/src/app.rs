@@ -637,6 +637,14 @@ fn render_main_viewport(store: AppStore) -> impl IntoElement {
         }))
 }
 
+fn sel_rail_bg(active: bool) -> Rgba {
+    rgba(if active { RAIL_SELECTED } else { 0 })
+}
+
+fn sel_rgb(active: bool, on: u32, off: u32) -> Rgba {
+    rgb(if active { on } else { off })
+}
+
 fn render_sidebar(store: AppStore) -> impl IntoElement {
     view()
         .w(px(SIDEBAR_WIDTH))
@@ -673,10 +681,6 @@ fn render_sidebar(store: AppStore) -> impl IntoElement {
                         .child(dynamic(move || {
                             let l = store.lang.get();
                             let reports = store.reports.get();
-                            let active_tab = store.active_tab.get();
-                            let company_open = store.company_open.get();
-                            let basket_filter = store.basket_filter.get();
-                            let selected_ticker = store.selected_ticker.get();
 
                             view().flex().flex_col().gap(px(8.0)).children(
                                 Bucket::display_order().into_iter().map(|b| {
@@ -684,9 +688,11 @@ fn render_sidebar(store: AppStore) -> impl IntoElement {
                                         reports.iter().filter(|r| r.bucket == b).collect();
                                     let cnt = members.len();
                                     let (fg, _, _) = bucket_colors(b);
-                                    let bkt_active = !company_open
-                                        && active_tab == WorkspaceTab::Baskets
-                                        && basket_filter == Some(b);
+                                    let bkt_active = computed(move || {
+                                        !store.company_open.get()
+                                            && store.active_tab.get() == WorkspaceTab::Baskets
+                                            && store.basket_filter.get() == Some(b)
+                                    });
 
                                     view()
                                         .flex()
@@ -698,11 +704,7 @@ fn render_sidebar(store: AppStore) -> impl IntoElement {
                                                 .mb(px(2.0))
                                                 .rounded_md()
                                                 .cursor_pointer()
-                                                .bg(if bkt_active {
-                                                    rgba(RAIL_SELECTED)
-                                                } else {
-                                                    rgba(0x00000000)
-                                                })
+                                                .bg(move || sel_rail_bg(bkt_active.get()))
                                                 .hover(|s| s.bg(rgba(RAIL_HOVER)))
                                                 .active(|s| s.bg(rgba(RAIL_ACTIVE)))
                                                 .flex()
@@ -710,11 +712,9 @@ fn render_sidebar(store: AppStore) -> impl IntoElement {
                                                 .items_center()
                                                 .justify_between()
                                                 .on_press(move || {
-                                                    if bkt_active {
-                                                        store.focus_basket(None);
-                                                    } else {
-                                                        store.focus_basket(Some(b));
-                                                    }
+                                                    let next =
+                                                        (!bkt_active.get_untracked()).then_some(b);
+                                                    store.focus_basket(next);
                                                 })
                                                 .child(
                                                     view()
@@ -734,40 +734,51 @@ fn render_sidebar(store: AppStore) -> impl IntoElement {
                                                                 .font_family(FONT_MONO_TERM)
                                                                 .text_size(px(TEXT_2XS))
                                                                 .font_weight(FontWeight::BOLD)
-                                                                .text_color(rgb(if bkt_active {
-                                                                    fg
-                                                                } else {
-                                                                    INK_PRIMARY
-                                                                })),
+                                                                .text_color(move || {
+                                                                    sel_rgb(
+                                                                        bkt_active.get(),
+                                                                        fg,
+                                                                        INK_PRIMARY,
+                                                                    )
+                                                                }),
                                                         )
                                                         .child(
                                                             text(b.short_label_for(l))
                                                                 .font_family(FONT_UI)
                                                                 .text_size(px(TEXT_XS))
-                                                                .text_color(rgb(if bkt_active {
-                                                                    INK_HERO
-                                                                } else {
-                                                                    INK_MUTED
-                                                                })),
+                                                                .text_color(move || {
+                                                                    sel_rgb(
+                                                                        bkt_active.get(),
+                                                                        INK_HERO,
+                                                                        INK_MUTED,
+                                                                    )
+                                                                }),
                                                         ),
                                                 )
                                                 .child(
                                                     text(format!("{cnt}"))
                                                         .font_family(FONT_MONO_NUM)
                                                         .text_size(px(TEXT_2XS))
-                                                        .text_color(rgb(if bkt_active {
-                                                            INK_HERO
-                                                        } else {
-                                                            INK_MUTED
-                                                        })),
+                                                        .text_color(move || {
+                                                            sel_rgb(
+                                                                bkt_active.get(),
+                                                                INK_HERO,
+                                                                INK_MUTED,
+                                                            )
+                                                        }),
                                                 ),
                                         )
                                         .children(members.into_iter().map(|rep| {
-                                            let is_sel =
-                                                company_open && selected_ticker == rep.ticker;
                                             let dot_col = status_dot_color(rep.status);
                                             let ticker = rep.ticker.clone();
                                             let ticker_ctx = rep.ticker.clone();
+                                            let ticker_sel = rep.ticker.clone();
+                                            let is_sel = computed(move || {
+                                                store.company_open.get()
+                                                    && store
+                                                        .selected_ticker
+                                                        .with(|s| s == &ticker_sel)
+                                            });
                                             let price_str = fmt_price(
                                                 rep.price.as_ref().map(|p| p.price),
                                                 &rep.currency,
@@ -779,11 +790,7 @@ fn render_sidebar(store: AppStore) -> impl IntoElement {
                                                 .mb(px(2.0))
                                                 .rounded_md()
                                                 .cursor_pointer()
-                                                .bg(if is_sel {
-                                                    rgba(RAIL_SELECTED)
-                                                } else {
-                                                    rgba(0x00000000)
-                                                })
+                                                .bg(move || sel_rail_bg(is_sel.get()))
                                                 .hover(|s| s.bg(rgba(RAIL_HOVER)))
                                                 .active(|s| s.bg(rgba(RAIL_ACTIVE)))
                                                 .flex()
@@ -819,22 +826,26 @@ fn render_sidebar(store: AppStore) -> impl IntoElement {
                                                                 .font_family(FONT_MONO_NUM)
                                                                 .text_size(px(TEXT_SM))
                                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(rgb(if is_sel {
-                                                                    INK_HERO
-                                                                } else {
-                                                                    INK_PRIMARY
-                                                                })),
+                                                                .text_color(move || {
+                                                                    sel_rgb(
+                                                                        is_sel.get(),
+                                                                        INK_HERO,
+                                                                        INK_PRIMARY,
+                                                                    )
+                                                                }),
                                                         ),
                                                 )
                                                 .child(
                                                     text(price_str)
                                                         .font_family(FONT_MONO_NUM)
                                                         .text_size(px(TEXT_XS))
-                                                        .text_color(rgb(if is_sel {
-                                                            INK_SECONDARY
-                                                        } else {
-                                                            INK_RAIL_PRICE
-                                                        })),
+                                                        .text_color(move || {
+                                                            sel_rgb(
+                                                                is_sel.get(),
+                                                                INK_SECONDARY,
+                                                                INK_RAIL_PRICE,
+                                                            )
+                                                        }),
                                                 )
                                         }))
                                 }),
@@ -845,51 +856,39 @@ fn render_sidebar(store: AppStore) -> impl IntoElement {
 }
 
 fn collect_topbar_messages(store: AppStore) -> Vec<TopbarMessage> {
-    let l = store.lang.get();
     let applied = store.update_applied_version.get();
-    let applying = store.update_applying.get();
     let upd_prog = store.update_progress.get();
     let upd_detail = store.update_progress_detail.get();
-    let upd_chk = store.update_checking.get();
     let upd_notice = store.update_notice.get();
-    let u_sync = store.universe_syncing.get();
     let u_prog = store.universe_sync_progress.get();
     let u_detail = store.universe_sync_progress_detail.get();
-    let i_catch = store.inbox_catching_up.get();
     let i_prog = store.inbox_catchup_progress.get();
-    let dr_run = store.deep_research_running.get();
     let dr_ticker = store.deep_research_ticker.get();
-    let ind_run = store.industry_research_running.get();
     let ind_prog = store.industry_research_progress.get();
-    let syncing = store.sync_running.get();
     let sync_stage = store.sync_stage.get();
-    let sync_progress = store.sync_progress.get();
-    let themes_syncing = store.themes_syncing.get();
-    let storage_scanning = store.storage_scanning.get();
     let messages = store.messages.get();
-
     build_topbar_messages(&TopbarMessageInputs {
-        lang: l,
+        lang: store.lang.get(),
         update_applied_version: applied.as_deref(),
-        update_applying: applying,
+        update_applying: store.update_applying.get(),
         update_progress: upd_prog.as_deref(),
         update_progress_fraction: upd_detail.as_ref().map(|d| d.fraction),
-        update_checking: upd_chk,
+        update_checking: store.update_checking.get(),
         update_notice: upd_notice.as_ref(),
-        universe_syncing: u_sync,
+        universe_syncing: store.universe_syncing.get(),
         universe_progress: u_prog.as_deref(),
         universe_progress_fraction: u_detail.as_ref().map(|d| d.fraction),
-        inbox_catching_up: i_catch,
+        inbox_catching_up: store.inbox_catching_up.get(),
         inbox_progress: i_prog.as_deref(),
-        deep_research_running: dr_run,
+        deep_research_running: store.deep_research_running.get(),
         deep_research_ticker: dr_ticker.as_deref(),
-        industry_research_running: ind_run,
+        industry_research_running: store.industry_research_running.get(),
         industry_progress: ind_prog.as_deref(),
-        syncing,
+        syncing: store.sync_running.get(),
         sync_stage: sync_stage.as_deref(),
-        sync_progress,
-        themes_syncing,
-        storage_scanning,
+        sync_progress: store.sync_progress.get(),
+        themes_syncing: store.themes_syncing.get(),
+        storage_scanning: store.storage_scanning.get(),
         messages: &messages,
     })
 }

@@ -373,7 +373,7 @@ pub struct AnnualFinancials {
     pub provenance: Vec<FieldProvenance>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct YtdPeriodFinancials {
     pub period_label: String,
     pub start: String,
@@ -469,7 +469,7 @@ impl RawCompanyFactsSummary {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PriceSnapshot {
     pub schema_version: u32,
     pub symbol: String,
@@ -508,7 +508,7 @@ impl PriceSnapshot {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnnualMetricRow {
     pub label: String,
     pub period_end: String,
@@ -564,7 +564,7 @@ pub enum WarningSeverity {
     Info,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WarningFlag {
     pub code: String,
     pub severity: WarningSeverity,
@@ -654,7 +654,7 @@ pub struct SandboxResult {
     pub expected_total_return_pct: Option<Decimal>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MungerReport {
     pub schema_version: u32,
     pub computed_at_ms: u64,
