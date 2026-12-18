@@ -309,7 +309,7 @@ pub fn render_app_root() -> impl IntoElement {
                 let _ = next_frame().await;
                 install_smoked_black_glass_backdrop();
             });
-
+            crate::frame_telemetry::spawn_frame_budget_probe();
             let breadcrumb = topbar_breadcrumb(store);
 
             let root = view()

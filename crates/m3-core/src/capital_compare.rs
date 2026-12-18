@@ -15,7 +15,7 @@
 //! All calculations are 100% read-only: this module never mutates cash balance, positions,
 //! decision journal, or watchlist.
 
-use crate::domain_types::Ticker;
+use crate::domain_types::{Currency, DomainTypeError, Money, Ticker};
 use crate::store::{WorkspacePaths, now_ms};
 use crate::understanding::{self, CompanyUnderstandingRecord, JudgmentStatus};
 use crate::valuation_plan::{self, PlanQuote, PlanValidityReason, evaluate_plan_status};
@@ -1188,13 +1188,22 @@ fn evaluate_equity_option(
     })
 }
 
-fn ending_value(outcome: &OptionOutcome) -> Option<Decimal> {
+fn ending_value_money(outcome: &OptionOutcome) -> Option<Money> {
     match outcome {
         OptionOutcome::Complete {
             ending_value_usd, ..
-        } => Some(*ending_value_usd),
+        } => Some(Money::new(*ending_value_usd, Currency::usd())),
         OptionOutcome::Incomplete { .. } => None,
     }
+}
+
+/// Computes a currency-safe opportunity-cost difference (`lhs - rhs`) rounded to 4 decimal places.
+pub fn checked_opportunity_cost_diff(lhs: &Money, rhs: &Money) -> Result<Money, DomainTypeError> {
+    let diff = lhs.checked_sub(rhs)?;
+    Ok(Money::new(
+        diff.amount().round_dp(4),
+        diff.currency().clone(),
+    ))
 }
 
 fn build_opportunity_cost_summary(
@@ -1204,7 +1213,11 @@ fn build_opportunity_cost_summary(
     bench: &OptionOutcome,
 ) -> OpportunityCostSummary {
     let diff = |lhs: &OptionOutcome, rhs: &OptionOutcome| -> Option<Decimal> {
-        Some((ending_value(lhs)? - ending_value(rhs)?).round_dp(4))
+        let lhs_m = ending_value_money(lhs)?;
+        let rhs_m = ending_value_money(rhs)?;
+        checked_opportunity_cost_diff(&lhs_m, &rhs_m)
+            .ok()
+            .map(|m| m.amount())
     };
     OpportunityCostSummary {
         plan_a_minus_cash_usd: diff(plan_a, cash),

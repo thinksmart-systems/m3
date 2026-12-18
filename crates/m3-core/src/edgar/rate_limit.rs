@@ -25,13 +25,13 @@ struct LimiterState {
 /// Revalidates both minimum inter-request spacing and any server-requested cooldown
 /// after waking from sleep so queued concurrent callers can never bypass a 429
 /// `Retry-After` window recorded while they were waiting.
-pub(crate) struct SecRateLimiter {
+pub struct SecRateLimiter {
     min_interval: Duration,
     state: Mutex<LimiterState>,
 }
 
 impl SecRateLimiter {
-    pub(crate) const fn new(min_interval: Duration) -> Self {
+    pub const fn new(min_interval: Duration) -> Self {
         Self {
             min_interval,
             state: Mutex::new(LimiterState {
@@ -41,7 +41,7 @@ impl SecRateLimiter {
         }
     }
 
-    pub(crate) fn acquire(&self) {
+    pub fn acquire(&self) {
         loop {
             let sleep_for = {
                 let mut guard = self
@@ -65,7 +65,7 @@ impl SecRateLimiter {
         }
     }
 
-    pub(crate) fn defer_at_least(&self, delay: Duration) {
+    pub fn defer_at_least(&self, delay: Duration) {
         if delay.is_zero() {
             return;
         }
@@ -81,8 +81,8 @@ impl SecRateLimiter {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn remaining_cooldown(&self) -> Duration {
+    /// Returns the remaining duration before the next request slot or active cooldown expires.
+    pub fn remaining_cooldown(&self) -> Duration {
         let guard = self
             .state
             .lock()
@@ -99,14 +99,14 @@ impl SecRateLimiter {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct RetryPolicy {
-    pub(crate) max_429_retries: u32,
-    pub(crate) base_backoff: Duration,
-    pub(crate) max_retry_after: Duration,
+pub struct RetryPolicy {
+    pub max_429_retries: u32,
+    pub base_backoff: Duration,
+    pub max_retry_after: Duration,
 }
 
 impl RetryPolicy {
-    pub(crate) const DEFAULT: Self = Self {
+    pub const DEFAULT: Self = Self {
         max_429_retries: DEFAULT_MAX_429_RETRIES,
         base_backoff: DEFAULT_RETRY_BASE_BACKOFF,
         max_retry_after: DEFAULT_MAX_RETRY_AFTER,
