@@ -46,6 +46,7 @@ use nsh_core::element::desktop::{current_window, on_reopen, window};
 use nsh_core::keymap::When;
 use nsh_core::platform::Os;
 use nsh_core::prelude::*;
+use nsh_ui_sdk::AgentViewExt as _;
 
 fn shell_root_bg() -> Rgba {
     if os() == Os::MacOs {
@@ -244,9 +245,7 @@ pub fn register_shell_controls(store: AppStore) {
 /// Mounts the M3 reactive shell inside NSH 0.7.0's declarative `window()`, configuring desktop
 /// chrome, live menus, Dock reopen behavior, translucent dark glass, and global shortcuts.
 pub fn render_app_root() -> impl IntoElement {
-    // NSH 0.7.0 resets declarative `window()` appearance from `surface.root.ns().appearance()`
-    // (`None`) when `Appearance::Dark` is only set in `AppOptions`; `set_color_scheme` updates
-    // both `surface.root` and opened windows to `NSAppearanceNameDarkAqua`.
+    // Sync `surface.root` and opened windows to `NSAppearanceNameDarkAqua`.
     set_color_scheme(Appearance::Dark);
     let store = AppStore::start();
     provide_context(store);
@@ -365,7 +364,8 @@ pub fn render_app_root() -> impl IntoElement {
                     move || store.pending_graduation_ticker.get().is_some(),
                     move || render_graduation_soft_gate_modal(store),
                 ))
-                .child(morphing_topbar_command_box(store, breadcrumb));
+                .child(morphing_topbar_command_box(store, breadcrumb))
+                .child(crate::agent_presence::render_agent_presence_overlay());
 
             if os().is_desktop() {
                 root
@@ -962,6 +962,7 @@ fn render_sidebar_toggle_button(store: AppStore) -> View {
             })
         }))
         .child(cmd_kbd_bottom_corner(store, "⌘B"));
+    let btn = btn.agent_presence_target(crate::agent_bridge::ids::WORKSPACE_SIDEBAR);
     if let Some(sb) = nsh_ui_sdk::use_part::<nsh_ui_sdk::DisclosureParts>(
         crate::agent_bridge::ids::WORKSPACE_SIDEBAR,
     ) {
@@ -974,30 +975,23 @@ fn render_sidebar_toggle_button(store: AppStore) -> View {
     }
 }
 
+fn active_rgba(active: bool, color: u32) -> Rgba {
+    rgba(if active { color } else { 0 })
+}
+
 fn render_alan_toggle_button(store: AppStore) -> View {
     let alan_active = computed(move || store.alan_stage_mode.get().is_open());
     view()
+        .agent_presence_target(crate::agent_bridge::ids::ALAN_STAGE_MODE)
         .relative()
         .window_drag(false)
         .w(px(28.0))
         .h(px(26.0))
         .rounded_md()
         .cursor_pointer()
-        .bg(move || {
-            if alan_active.get() {
-                rgba(VIOLET_BG)
-            } else {
-                rgba(0x00000000)
-            }
-        })
+        .bg(move || active_rgba(alan_active.get(), VIOLET_BG))
         .border_1()
-        .border_color(move || {
-            if alan_active.get() {
-                rgba(VIOLET_BORDER)
-            } else {
-                rgba(0x00000000)
-            }
-        })
+        .border_color(move || active_rgba(alan_active.get(), VIOLET_BORDER))
         .hover(|s| s.bg(rgba(RAIL_HOVER)))
         .active(|s| s.bg(rgba(RAIL_ACTIVE)))
         .flex()
@@ -1135,6 +1129,7 @@ fn render_unified_topbar(store: AppStore) -> impl IntoElement {
                         .child(render_topbar_message_box_button(store))
                         .child(
                             view()
+                                .agent_presence_target(crate::agent_bridge::ids::WORKSPACE_RELOAD)
                                 .relative()
                                 .w(px(28.0))
                                 .h(px(26.0))
@@ -1171,18 +1166,15 @@ fn render_unified_topbar(store: AppStore) -> impl IntoElement {
                         )
                         .child(
                             view()
+                                .agent_presence_target(
+                                    crate::agent_bridge::ids::PREFS_SETTINGS_OPEN,
+                                )
                                 .relative()
                                 .w(px(28.0))
                                 .h(px(26.0))
                                 .rounded_md()
                                 .cursor_pointer()
-                                .bg(move || {
-                                    if settings_active.get() {
-                                        rgba(RAIL_SELECTED)
-                                    } else {
-                                        rgba(0x00000000)
-                                    }
-                                })
+                                .bg(move || active_rgba(settings_active.get(), RAIL_SELECTED))
                                 .hover(|s| s.bg(rgba(RAIL_HOVER)))
                                 .active(|s| s.bg(rgba(RAIL_ACTIVE)))
                                 .flex()

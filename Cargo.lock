@@ -2128,8 +2128,8 @@ dependencies = [
 
 [[package]]
 name = "nsh-ui-agent"
-version = "0.15.0"
-source = "git+https://github.com/realmorrisliu/nsh-ui-sdk?tag=v0.15.0#9f2b5ac0c3ea47ac1bd077b6c5a4e28dbd5d3e83"
+version = "0.16.0"
+source = "git+https://github.com/realmorrisliu/nsh-ui-sdk?tag=v0.16.0#86140174be90200be014f6ab86870eced6b27ae0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2137,16 +2137,16 @@ dependencies = [
 
 [[package]]
 name = "nsh-ui-behaviors"
-version = "0.15.0"
-source = "git+https://github.com/realmorrisliu/nsh-ui-sdk?tag=v0.15.0#9f2b5ac0c3ea47ac1bd077b6c5a4e28dbd5d3e83"
+version = "0.16.0"
+source = "git+https://github.com/realmorrisliu/nsh-ui-sdk?tag=v0.16.0#86140174be90200be014f6ab86870eced6b27ae0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "nsh-ui-sdk"
-version = "0.15.0"
-source = "git+https://github.com/realmorrisliu/nsh-ui-sdk?tag=v0.15.0#9f2b5ac0c3ea47ac1bd077b6c5a4e28dbd5d3e83"
+version = "0.16.0"
+source = "git+https://github.com/realmorrisliu/nsh-ui-sdk?tag=v0.16.0#86140174be90200be014f6ab86870eced6b27ae0"
 dependencies = [
  "nsh-core",
  "nsh-ui-agent",
@@ -3073,7 +3073,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8050abb251097357e24aff63ba2c52a6309ecb7d23a5474023df960a02694d8"
 dependencies = [
  "annotate-snippets",
- "base64 0.22.1",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",

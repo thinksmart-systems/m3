@@ -88,6 +88,7 @@ pub fn install_live_agent_bridge(store: AppStore) -> (AgentRegistry, LiveAgentBr
     let bridge = use_live_agent_bridge();
     let registry = use_agent_root();
     provide_context(bridge.clone());
+    let _ = crate::agent_presence::install_agent_presence();
 
     crate::app::register_shell_controls(store);
     register_co_use_shell_controls(store);
