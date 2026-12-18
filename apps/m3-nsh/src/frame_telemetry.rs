@@ -237,4 +237,93 @@ mod tests {
         assert_eq!(summary.p99_us, 7_000);
         assert!(summary.within_budget());
     }
+
+    #[test]
+    fn headless_120fps_frame_budget_measurement() {
+        use crate::agent_bridge::{ids, install_live_agent_bridge};
+        use crate::stores::AppStore;
+        use m3_core::store::WorkspacePaths;
+        use nsh_core::element::{RustCall, RustOp, ToJs, create_root};
+        use nsh_core::prelude::{px, size};
+        use nsh_core::{ApproxTextEngine, Core, Op};
+        use nsh_ui_sdk::LiveSnapshotOptions;
+        use nsh_ui_sdk::nsh_ui_agent::AgentStep;
+
+        let dir = std::env::temp_dir().join(format!(
+            "m3_frame_telemetry_120fps_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(m3_core::app_config::ensure_initialized_workspace(&dir).is_ok());
+
+        let paths = WorkspacePaths::from_root(dir.clone());
+        let mut core = Core::new(ApproxTextEngine, size(px(1280.0), px(800.0)));
+        let summary_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let summary_out = std::sync::Arc::clone(&summary_slot);
+
+        let apply_res = core.apply(Op::Rust(RustOp {
+            call: 1,
+            run: RustCall::Op(Box::new(move |_| {
+                let (owner, bridge) = create_root(move || {
+                    let store = AppStore::new(paths);
+                    let (_registry, bridge) = install_live_agent_bridge(store);
+                    bridge
+                });
+
+                let tabs = ["today", "company", "journal", "universe", "industry"];
+                let mut telemetry = FrameBudgetTelemetry::new_120fps();
+                let mut last_summary = None;
+
+                for i in 0..DEFAULT_WINDOW_CAPACITY {
+                    let tab = tabs[i % tabs.len()];
+                    let t0 = Instant::now();
+                    let _ =
+                        bridge.act(&[AgentStep::new(ids::WORKSPACE_TABS, "select").with_arg(tab)]);
+                    let _ =
+                        bridge.snapshot(LiveSnapshotOptions::default().with_section("Workspace"));
+                    let elapsed = t0.elapsed();
+                    if let Some(s) = telemetry.record_duration(elapsed) {
+                        last_summary = Some(s);
+                    }
+                }
+
+                owner.dispose();
+                if let Ok(mut guard) = summary_out.lock() {
+                    *guard = last_summary;
+                }
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }));
+        assert!(
+            apply_res.is_ok(),
+            "headless frame probe failed: {apply_res:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let summary = summary_slot
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .expect("120 frames should produce a FrameBudgetSummary");
+        assert_eq!(summary.sample_count, DEFAULT_WINDOW_CAPACITY);
+        eprintln!(
+            "[120fps-telemetry] samples={} budget={:.2}ms p50={:.3}ms ({}us) p95={:.3}ms ({}us) p99={:.3}ms ({}us) max={:.3}ms ({}us) over_budget={} within_budget={}",
+            summary.sample_count,
+            summary.budget_us as f64 / 1_000.0,
+            summary.p50_us as f64 / 1_000.0,
+            summary.p50_us,
+            summary.p95_us as f64 / 1_000.0,
+            summary.p95_us,
+            summary.p99_us as f64 / 1_000.0,
+            summary.p99_us,
+            summary.max_us as f64 / 1_000.0,
+            summary.max_us,
+            summary.over_budget_count,
+            summary.within_budget(),
+        );
+    }
 }
