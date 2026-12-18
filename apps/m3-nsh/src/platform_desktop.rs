@@ -920,6 +920,102 @@ pub(crate) fn find_onscreen_window_id(pid: u32) -> Result<u32, String> {
     macos_window::find_onscreen_window_id(pid)
 }
 
+#[cfg(unix)]
+mod unix_peer_cred {
+    use std::os::unix::io::AsRawFd as _;
+    use std::os::unix::net::UnixStream;
+
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        fn getpeereid(fd: std::ffi::c_int, euid: *mut u32, egid: *mut u32) -> std::ffi::c_int;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        fn getsockopt(
+            socket: std::ffi::c_int,
+            level: std::ffi::c_int,
+            name: std::ffi::c_int,
+            value: *mut std::ffi::c_void,
+            option_len: *mut u32,
+        ) -> std::ffi::c_int;
+    }
+
+    pub(super) fn verify_peer_same_uid(stream: &UnixStream) -> bool {
+        // SAFETY: `geteuid` has no preconditions and returns the current process effective UID.
+        let expected = unsafe { geteuid() };
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            let mut peer_uid = u32::MAX;
+            let mut peer_gid = u32::MAX;
+            // SAFETY: `as_raw_fd()` returns a valid open socket descriptor for `stream`.
+            let rc = unsafe { getpeereid(stream.as_raw_fd(), &mut peer_uid, &mut peer_gid) };
+            rc == 0 && peer_uid == expected
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            #[repr(C)]
+            struct UCred {
+                pid: i32,
+                uid: u32,
+                gid: u32,
+            }
+            const SOL_SOCKET: std::ffi::c_int = 1;
+            const SO_PEERCRED: std::ffi::c_int = 17;
+            let mut cred = UCred {
+                pid: 0,
+                uid: u32::MAX,
+                gid: u32::MAX,
+            };
+            let mut len = std::mem::size_of::<UCred>() as u32;
+            // SAFETY: `cred` is properly aligned and `len` matches its byte size.
+            let rc = unsafe {
+                getsockopt(
+                    stream.as_raw_fd(),
+                    SOL_SOCKET,
+                    SO_PEERCRED,
+                    (&raw mut cred).cast::<std::ffi::c_void>(),
+                    &raw mut len,
+                )
+            };
+            rc == 0 && cred.uid == expected
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+            target_os = "linux",
+            target_os = "android"
+        )))]
+        {
+            let _ = (stream, expected);
+            false
+        }
+    }
+}
+
+/// Verifies that the connected Unix domain socket peer runs under the same effective UID
+/// as the current M3 process (fail-closed).
+#[cfg(unix)]
+pub(crate) fn verify_peer_same_uid(stream: &std::os::unix::net::UnixStream) -> bool {
+    unix_peer_cred::verify_peer_same_uid(stream)
+}
+
 #[cfg(test)]
 mod background_launch_tests {
     use super::{is_background_launch, should_apply_dock_visibility};
