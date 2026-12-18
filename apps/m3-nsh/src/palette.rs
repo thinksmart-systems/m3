@@ -959,8 +959,11 @@ pub fn morphing_topbar_command_box(store: AppStore, breadcrumb: Memo<String>) ->
                 .flex_col()
                 .items_center()
                 .child(
-                    view()
-                        .w(move || px(if store.palette_open.get() { 560.0 } else { 400.0 }))
+                    nsh_ui_sdk::AgentViewExt::agent_presence_target(
+                        view()
+                            .w(move || px(if store.palette_open.get() { 560.0 } else { 400.0 })),
+                        crate::agent_bridge::ids::WORKSPACE_PALETTE,
+                    )
                         .max_h(px(480.0))
                         .rounded_lg()
                         .bg(move || {

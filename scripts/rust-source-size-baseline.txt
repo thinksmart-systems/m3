@@ -1,6 +1,6 @@
 # Rust source files above the 1,500-line target. Keep sorted by path.
 # A file may only stay equal to this maximum or shrink with this entry tightened.
-apps/m3-nsh/src/app.rs 2172
+apps/m3-nsh/src/app.rs 2164
 apps/m3-nsh/src/format.rs 1617
 apps/m3-nsh/src/views/baskets.rs 1702
 apps/m3-nsh/src/views/inbox.rs 3138

@@ -208,7 +208,7 @@ pub fn render_sidebar_nav_section(store: AppStore) -> View {
         .flex()
         .flex_col();
     let nav_group = if let Some(ref tabs) = workspace_tabs {
-        tabs.bind_list(nav_group)
+        tabs.bind_list_with_presence(nav_group)
     } else {
         nav_group
     };

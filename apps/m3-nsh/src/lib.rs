@@ -3,6 +3,7 @@
 //! NSH 0.10.0 cross-platform UI crate for Project M3.
 
 pub mod agent_bridge;
+pub mod agent_presence;
 pub mod app;
 pub mod components;
 pub mod control_ipc;
