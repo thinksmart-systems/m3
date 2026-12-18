@@ -7,6 +7,7 @@ pub mod app;
 pub mod components;
 pub mod control_ipc;
 pub mod format;
+pub mod frame_telemetry;
 pub mod icons;
 pub mod palette;
 #[allow(unsafe_code)]

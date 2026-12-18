@@ -4,7 +4,7 @@
 //! on today's eligibility, quotes or decision journal during reconciliation.
 
 use crate::{
-    Ticker, WorkspacePaths, market,
+    Currency, DomainTypeError, Money, Ticker, WorkspacePaths, market,
     model::serde_decimal,
     store, understanding,
     valuation_plan::{self, PlanQuote},
@@ -104,6 +104,41 @@ fn notional(shares: Decimal, price: Decimal) -> Result<Decimal> {
 }
 
 impl PaperLedger {
+    /// Returns the validated [`Currency`] of this paper ledger.
+    pub fn parsed_currency(&self) -> std::result::Result<Currency, DomainTypeError> {
+        Currency::parse(&self.currency)
+    }
+
+    /// Returns the currency-tagged opening cash balance.
+    pub fn initial_cash_money(&self) -> std::result::Result<Money, DomainTypeError> {
+        Ok(Money::new(self.initial_cash, self.parsed_currency()?))
+    }
+
+    /// Returns the currency-tagged current cash balance.
+    pub fn current_cash_money(&self) -> std::result::Result<Money, DomainTypeError> {
+        Ok(Money::new(self.current_cash, self.parsed_currency()?))
+    }
+
+    /// Computes total capital deployed across all fills (`notional + fee`) using currency-safe [`Money`].
+    pub fn total_spent_money(&self) -> std::result::Result<Money, DomainTypeError> {
+        let ccy = self.parsed_currency()?;
+        let mut spent = Money::new(Decimal::ZERO, ccy.clone());
+        for fill in &self.fills {
+            let notional_m = Money::new(fill.buy_notional, ccy.clone());
+            let fee_m = Money::new(fill.fee, ccy.clone());
+            let fill_total = notional_m.checked_add(&fee_m)?;
+            spent = spent.checked_add(&fill_total)?;
+        }
+        Ok(spent)
+    }
+
+    /// Reconciles remaining cash (`initial_cash - total_spent`) using currency-safe [`Money`].
+    pub fn checked_reconciled_cash_money(&self) -> std::result::Result<Money, DomainTypeError> {
+        let initial = self.initial_cash_money()?;
+        let spent = self.total_spent_money()?;
+        initial.checked_sub(&spent)
+    }
+
     // Replay from the opening balance. No current market data or owner records
     // participate: a revocation can block new buys but can never sell a position.
     fn verify(&self) -> Result<()> {
@@ -691,6 +726,29 @@ mod tests {
         let mut bad = paths.clone();
         bad.workbench_dir = other.join("../other");
         assert!(reconcile_paper_ledger(&bad).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn money_summary_helpers_reconcile_cash_and_reject_currency_mismatch() -> Result<()> {
+        let (ws, req) = fixture()?;
+        let _ = buy_paper(&ws.0, &req)?;
+        let ledger = reconcile_paper_ledger(&ws.0)?;
+
+        let initial = ledger.initial_cash_money()?;
+        let spent = ledger.total_spent_money()?;
+        let reconciled = ledger.checked_reconciled_cash_money()?;
+        assert_eq!(reconciled, ledger.current_cash_money()?);
+        assert_eq!(reconciled.checked_add(&spent)?, initial);
+
+        let eur = Money::new(Decimal::from(100), Currency::parse("EUR")?);
+        assert_eq!(
+            reconciled.checked_sub(&eur),
+            Err(DomainTypeError::CurrencyMismatch {
+                lhs: Currency::usd(),
+                rhs: Currency::parse("EUR")?,
+            })
+        );
         Ok(())
     }
 }

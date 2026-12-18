@@ -1012,3 +1012,19 @@ fn bad_intermediate_observations_cannot_trigger_or_establish_no_hit() -> Result<
     fs::remove_dir_all(paths.repo_root)?;
     Ok(())
 }
+
+#[test]
+fn opportunity_cost_diff_enforces_currency_match_and_rounds_to_4dp() {
+    let usd = Currency::usd();
+    let hkd = Currency::parse("HKD").expect("valid HKD");
+    let a = Money::new(Decimal::new(1234567, 5), usd.clone());
+    let b = Money::new(Decimal::new(234561, 5), usd.clone());
+    let diff = checked_opportunity_cost_diff(&a, &b).expect("USD - USD succeeds");
+    assert_eq!(diff, Money::new(Decimal::new(100001, 4), usd.clone()));
+
+    let foreign = Money::new(Decimal::from(100), hkd.clone());
+    assert_eq!(
+        checked_opportunity_cost_diff(&a, &foreign),
+        Err(DomainTypeError::CurrencyMismatch { lhs: usd, rhs: hkd })
+    );
+}

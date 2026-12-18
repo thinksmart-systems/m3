@@ -32,6 +32,7 @@ pub fn decimal_sqrt(value: Decimal) -> Option<Decimal> {
         }
         guess = next;
     }
+    debug_assert!(guess >= Decimal::ZERO, "decimal_sqrt must be non-negative");
     Some(guess)
 }
 
@@ -40,14 +41,10 @@ fn mean_and_stddev(values: &[Decimal]) -> Option<(Decimal, Decimal)> {
         return None;
     }
     let count = Decimal::from(values.len() as u64);
-    let sum: Decimal = values.iter().copied().sum();
-    let mean = sum / count;
+    let mean = values.iter().copied().sum::<Decimal>() / count;
     let var = values
         .iter()
-        .map(|v| {
-            let diff = *v - mean;
-            diff * diff
-        })
+        .map(|v| (*v - mean) * (*v - mean))
         .sum::<Decimal>()
         / count;
     let stddev = decimal_sqrt(var).unwrap_or(Decimal::ZERO);
@@ -775,7 +772,7 @@ pub fn evaluate_sandbox(
     };
     let implied_growth_for_target_pct = strict_fcf_yield_pct.map(|y| target_return_pct - y);
     let expected_total_return_pct = strict_fcf_yield_pct.map(|y| y + expected_growth_pct);
-
+    debug_assert!(fair_value.is_none_or(|fv| multiple <= Decimal::ZERO || fv > Decimal::ZERO));
     SandboxResult {
         fair_value,
         distance_to_strike_pct,
@@ -843,6 +840,8 @@ pub fn build_report(
     if let Some(f) = facts {
         rep.latest_filing_end = latest_summary_filing_end(f).map(str::to_owned);
     }
+    debug_assert_eq!(rep.schema_version, REPORT_SCHEMA_VERSION);
+    debug_assert!(rep.ticker.eq_ignore_ascii_case(&company.ticker));
     rep
 }
 

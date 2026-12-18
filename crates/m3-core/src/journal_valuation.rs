@@ -3,6 +3,7 @@
 //! Value the saved cash and positions at a supplied instant. Journal entries are
 //! intent only. Keep full Decimal precision until the caller formats the result.
 
+use crate::domain_types::{Currency, DomainTypeError, Money};
 use crate::market::validate_quote_session;
 use crate::model::{DecisionJournal, PriceSnapshot};
 use rust_decimal::Decimal;
@@ -46,6 +47,42 @@ fn percentage(amount: Decimal, base: Decimal) -> Option<Decimal> {
     (base > Decimal::ZERO).then(|| amount / base * Decimal::ONE_HUNDRED)
 }
 
+/// Sums monetary amounts in a single currency, rejecting currency mismatches or overflow.
+pub fn checked_sum_money(currency: &Currency, amounts: &[Money]) -> Result<Money, DomainTypeError> {
+    let mut total = Money::new(Decimal::ZERO, currency.clone());
+    for item in amounts {
+        total = total.checked_add(item)?;
+    }
+    Ok(total)
+}
+
+/// Computes currency-tagged net worth (`cash + holdings`) while rejecting cross-currency mixing.
+pub fn checked_net_worth_money(cash: &Money, holdings: &Money) -> Result<Money, DomainTypeError> {
+    cash.checked_add(holdings)
+}
+
+impl PortfolioValuation {
+    /// Returns the currency-tagged holdings value if the portfolio is complete and `currency` is valid.
+    pub fn complete_holdings_money(&self, currency: &Currency) -> Option<Money> {
+        match &self.status {
+            PortfolioValuationStatus::Complete { holdings_value, .. } => {
+                Some(Money::new(*holdings_value, currency.clone()))
+            }
+            PortfolioValuationStatus::Incomplete { .. } => None,
+        }
+    }
+
+    /// Returns the currency-tagged net worth if the portfolio is complete and `currency` is valid.
+    pub fn complete_net_worth_money(&self, currency: &Currency) -> Option<Money> {
+        match &self.status {
+            PortfolioValuationStatus::Complete { net_worth, .. } => {
+                Some(Money::new(*net_worth, currency.clone()))
+            }
+            PortfolioValuationStatus::Incomplete { .. } => None,
+        }
+    }
+}
+
 /// Use the same 10-day market-session limit as journal evidence capture.
 /// A recent fetch cannot refresh an old or undated market observation.
 pub fn evaluate_portfolio(
@@ -53,9 +90,13 @@ pub fn evaluate_portfolio(
     quotes: &[PriceSnapshot],
     as_of_ms: u64,
 ) -> PortfolioValuation {
+    let journal_currency = Currency::parse(&journal.currency).ok();
     let mut missing_quote_tickers = Vec::new();
     let mut stale_quote_tickers = Vec::new();
     let mut holdings_value = Decimal::ZERO;
+    let mut holdings_money = journal_currency
+        .as_ref()
+        .map(|c| Money::new(Decimal::ZERO, c.clone()));
     let mut holdings = Vec::with_capacity(journal.positions.len());
     for pos in &journal.positions {
         let quote = quotes.iter().find(|q| {
@@ -74,7 +115,20 @@ pub fn evaluate_portfolio(
             continue;
         }
         let market_value = pos.shares * quote.price;
-        holdings_value += market_value;
+        if let (Some(acc), Some(q_ccy)) = (
+            holdings_money.as_ref(),
+            Currency::parse(&quote.currency).ok(),
+        ) {
+            let item = Money::new(market_value, q_ccy);
+            if let Ok(next) = acc.checked_add(&item) {
+                holdings_value = next.amount();
+                holdings_money = Some(next);
+            } else {
+                holdings_value += market_value;
+            }
+        } else {
+            holdings_value += market_value;
+        }
         let cost = pos.shares * pos.avg_cost;
         let unrealized_pnl = market_value - cost;
         holdings.push(HoldingValuation::Priced {
@@ -86,7 +140,14 @@ pub fn evaluate_portfolio(
     }
 
     let status = if missing_quote_tickers.is_empty() && stale_quote_tickers.is_empty() {
-        let net_worth = journal.cash_balance + holdings_value;
+        let net_worth = match (&journal_currency, &holdings_money) {
+            (Some(ccy), Some(hm)) => {
+                checked_net_worth_money(&Money::new(journal.cash_balance, ccy.clone()), hm)
+                    .map(|m| m.amount())
+                    .unwrap_or_else(|_| journal.cash_balance + holdings_value)
+            }
+            _ => journal.cash_balance + holdings_value,
+        };
         PortfolioValuationStatus::Complete {
             holdings_value,
             net_worth,
@@ -101,6 +162,11 @@ pub fn evaluate_portfolio(
             known_priced_holdings_value: holdings_value,
         }
     };
+    debug_assert_eq!(
+        holdings.len(),
+        journal.positions.len(),
+        "portfolio valuation must emit one holding entry per journal position"
+    );
     PortfolioValuation { status, holdings }
 }
 
@@ -227,6 +293,35 @@ mod tests {
                 total_return_pct: None,
                 cash_pct: Some(Decimal::ONE_HUNDRED),
             }
+        );
+    }
+
+    #[test]
+    fn money_helpers_sum_same_currency_and_reject_currency_mismatch() {
+        let usd = Currency::usd();
+        let hkd = Currency::parse("HKD").expect("valid HKD");
+        let a = Money::new(Decimal::new(1250, 2), usd.clone());
+        let b = Money::new(Decimal::new(750, 2), usd.clone());
+        let foreign = Money::new(Decimal::new(500, 2), hkd.clone());
+
+        let sum = checked_sum_money(&usd, &[a.clone(), b.clone()]).expect("same currency sum");
+        assert_eq!(sum, Money::new(Decimal::new(2000, 2), usd.clone()));
+
+        let err = checked_sum_money(&usd, &[a.clone(), foreign.clone()])
+            .expect_err("cross-currency sum must fail");
+        assert_eq!(
+            err,
+            DomainTypeError::CurrencyMismatch {
+                lhs: usd.clone(),
+                rhs: hkd.clone(),
+            }
+        );
+
+        let nw_err =
+            checked_net_worth_money(&a, &foreign).expect_err("cross-currency net worth must fail");
+        assert_eq!(
+            nw_err,
+            DomainTypeError::CurrencyMismatch { lhs: usd, rhs: hkd }
         );
     }
 }

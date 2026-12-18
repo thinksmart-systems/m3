@@ -19,7 +19,7 @@ pub(crate) const MAX_ANNUAL_YEARS: usize = 8;
 mod cash;
 mod debt;
 mod extract;
-pub(crate) mod rate_limit;
+pub mod rate_limit;
 mod tags;
 mod ttm;
 
@@ -278,7 +278,7 @@ pub(crate) fn fetch_and_extract_from_url(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn fetch_and_extract_from_url_with_policy(
+pub fn fetch_and_extract_from_url_with_policy(
     client: &Client,
     ticker: &str,
     norm_cik: &str,

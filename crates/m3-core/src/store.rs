@@ -60,32 +60,28 @@ pub fn resolve_repo_root() -> Result<PathBuf> {
 }
 
 pub fn resolve_repo_root_with_paths(m3_paths: &crate::app_config::M3Paths) -> Result<PathBuf> {
-    if let Ok(explicit) = std::env::var("M3_REPO_ROOT") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            anyhow::ensure!(
-                p.join("workbench/watchlist.json").exists(),
-                "M3_REPO_ROOT `{trimmed}` 缺少 workbench/watchlist.json"
-            );
-            return p.canonicalize().context("canonicalize M3_REPO_ROOT");
-        }
+    if let Ok(explicit) = std::env::var("M3_REPO_ROOT")
+        && !explicit.trim().is_empty()
+    {
+        let p = PathBuf::from(explicit.trim());
+        anyhow::ensure!(
+            p.join("workbench/watchlist.json").exists(),
+            "M3_REPO_ROOT `{}` 缺少 workbench/watchlist.json",
+            explicit.trim()
+        );
+        return p.canonicalize().context("canonicalize M3_REPO_ROOT");
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        for ancestor in cwd.ancestors() {
-            if ancestor.join("workbench/watchlist.json").exists() {
-                if let Ok(canon) = ancestor.canonicalize() {
-                    return Ok(canon);
-                }
-                return Ok(ancestor.to_path_buf());
-            }
-        }
+    if let Ok(cwd) = std::env::current_dir()
+        && let Some(a) = cwd
+            .ancestors()
+            .find(|a| a.join("workbench/watchlist.json").exists())
+    {
+        return Ok(a.canonicalize().unwrap_or_else(|_| a.to_path_buf()));
     }
     if let Some(configured) = crate::app_config::read_workspace_root_with_paths(m3_paths) {
         return Ok(configured);
     }
-    let default_ws = m3_paths.default_workspace_dir();
-    crate::app_config::ensure_initialized_workspace(&default_ws)
+    crate::app_config::ensure_initialized_workspace(&m3_paths.default_workspace_dir())
 }
 
 pub use crate::atomic_io::write_atomic;
@@ -109,12 +105,10 @@ pub struct WorkspacePaths {
 
 impl WorkspacePaths {
     pub fn from_root(repo_root: PathBuf) -> Self {
-        let workbench_dir = repo_root.join("workbench");
-        let data_dir = repo_root.join("data/munger");
         Self {
+            workbench_dir: repo_root.join("workbench"),
+            data_dir: repo_root.join("data/munger"),
             repo_root,
-            workbench_dir,
-            data_dir,
         }
     }
 
@@ -366,15 +360,17 @@ pub fn save_journal(paths: &WorkspacePaths, journal: &DecisionJournal) -> Result
         let existing: DecisionJournal = read_json(&path)?;
         crate::atomic_io::verify_journal_append_only(&existing, journal)?;
     }
-    write_json_atomic(&path, journal)
+    write_json_atomic(&path, journal)?;
+    debug_assert!(
+        path.exists(),
+        "save_journal must leave journal file on disk"
+    );
+    Ok(())
 }
 
 pub fn load_dossier(paths: &WorkspacePaths, ticker: &str) -> Result<Option<Dossier>> {
     let path = paths.dossier_path(ticker);
-    if !path.exists() {
-        return Ok(None);
-    }
-    read_json(&path).map(Some)
+    path.exists().then(|| read_json(&path)).transpose()
 }
 
 pub use crate::domain_types::{
@@ -392,7 +388,10 @@ pub(crate) fn save_dossier(paths: &WorkspacePaths, dossier: &Dossier) -> Result<
     let upper = normalize_dossier_ticker(&dossier.ticker)?;
     let mut normalized = dossier.clone();
     normalized.ticker = upper.clone();
-    write_json_atomic(&paths.dossier_path(&upper), &normalized)
+    let path = paths.dossier_path(&upper);
+    write_json_atomic(&path, &normalized)?;
+    debug_assert!(normalized.ticker == upper && path.exists());
+    Ok(())
 }
 
 pub fn load_or_init_dossier(paths: &WorkspacePaths, ticker: &str) -> Result<Dossier> {
