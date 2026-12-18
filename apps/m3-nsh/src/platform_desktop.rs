@@ -672,9 +672,22 @@ pub fn read_clipboard_async(on_read: impl FnOnce(String) + 'static) {
     });
 }
 
+/// Returns `true` when native macOS panels, Finder reveals, or external file/URL opens
+/// must be suppressed because an Agent IPC action is currently in progress.
+fn should_suppress_native_panel(action: &'static str) -> bool {
+    if nsh_ui_sdk::is_agent_action_in_progress() {
+        tracing::info!(
+            action,
+            "skipping native panel or external open while agent action is in progress"
+        );
+        return true;
+    }
+    false
+}
+
 /// Prompts the user to select a workspace directory using the native OS dialog.
 pub fn prompt_choose_workspace(store: AppStore) {
-    if !os().is_desktop() {
+    if should_suppress_native_panel("prompt_choose_workspace") || !os().is_desktop() {
         return;
     }
     let l = store.lang.get_untracked();
@@ -702,7 +715,7 @@ pub fn prompt_pick_folder(
     button: impl Into<String>,
     on_picked: impl FnOnce(std::path::PathBuf) + 'static,
 ) {
-    if !os().is_desktop() {
+    if should_suppress_native_panel("prompt_pick_folder") || !os().is_desktop() {
         return;
     }
     let title = title.into();
@@ -719,18 +732,25 @@ pub fn prompt_pick_folder(
 
 /// Reveals a local path in Finder (desktop only).
 pub fn reveal_workspace_dir(path: &Path) {
-    if os().is_desktop() {
-        drop(reveal_path(path.to_path_buf()));
+    if should_suppress_native_panel("reveal_workspace_dir") || !os().is_desktop() {
+        return;
     }
+    drop(reveal_path(path.to_path_buf()));
 }
 
 /// Opens a local file with the system default handler.
 pub fn open_local_file(path: &Path) {
+    if should_suppress_native_panel("open_local_file") {
+        return;
+    }
     drop(open_path(path.to_path_buf()));
 }
 
 /// Opens an external HTTP/HTTPS URL in the system browser.
 pub fn open_external_url(url: &str) {
+    if should_suppress_native_panel("open_external_url") {
+        return;
+    }
     drop(open_url(url.to_owned()));
 }
 
@@ -1019,8 +1039,17 @@ pub(crate) fn verify_peer_same_uid(stream: &std::os::unix::net::UnixStream) -> b
 
 #[cfg(test)]
 mod background_launch_tests {
-    use super::{is_background_launch, should_apply_dock_visibility};
-    use std::sync::Mutex;
+    use super::{
+        is_background_launch, open_external_url, open_local_file, prompt_pick_folder,
+        reveal_workspace_dir, should_apply_dock_visibility, should_suppress_native_panel,
+    };
+    use std::path::Path;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    static AGENT_GUARD_LOCK: Mutex<()> = Mutex::new(());
 
     fn eval_m3_background_launch(
         global_val: Option<&str>,
@@ -1107,6 +1136,7 @@ mod background_launch_tests {
 
     #[test]
     fn agent_action_in_progress_suppresses_dock_activation() {
+        let _lock = AGENT_GUARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(should_apply_dock_visibility(false, true, false));
         nsh_ui_sdk::with_agent_action_guard(|| {
             assert!(nsh_ui_sdk::is_agent_action_in_progress());
@@ -1115,6 +1145,43 @@ mod background_launch_tests {
         });
         assert!(!nsh_ui_sdk::is_agent_action_in_progress());
         assert!(should_apply_dock_visibility(false, true, false));
+    }
+
+    #[test]
+    fn agent_action_in_progress_suppresses_native_panels_and_finder_reveals() {
+        let _lock = AGENT_GUARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!should_suppress_native_panel("prompt_pick_folder"));
+        assert!(!should_suppress_native_panel("prompt_choose_workspace"));
+        assert!(!should_suppress_native_panel("reveal_workspace_dir"));
+        assert!(!should_suppress_native_panel("open_local_file"));
+        assert!(!should_suppress_native_panel("open_external_url"));
+
+        let callback_invoked = Arc::new(AtomicBool::new(false));
+        let callback_flag = Arc::clone(&callback_invoked);
+
+        nsh_ui_sdk::with_agent_action_guard(|| {
+            assert!(should_suppress_native_panel("prompt_pick_folder"));
+            assert!(should_suppress_native_panel("prompt_choose_workspace"));
+            assert!(should_suppress_native_panel("reveal_workspace_dir"));
+            assert!(should_suppress_native_panel("open_local_file"));
+            assert!(should_suppress_native_panel("open_external_url"));
+
+            // All native panel / external open helpers must return cleanly without
+            // spawning async runtime work, popping NSOpenPanel/Finder, or firing callbacks.
+            prompt_pick_folder("Select Folder", "Choose", move |_| {
+                callback_flag.store(true, Ordering::SeqCst);
+            });
+            reveal_workspace_dir(Path::new("/tmp"));
+            open_local_file(Path::new("/tmp"));
+            open_external_url("https://m3.thinksmart.systems");
+        });
+
+        assert!(
+            !callback_invoked.load(Ordering::SeqCst),
+            "prompt_pick_folder must not invoke callback when suppressed by agent action guard"
+        );
+        assert!(!should_suppress_native_panel("prompt_pick_folder"));
+        assert!(!should_suppress_native_panel("reveal_workspace_dir"));
     }
 
     #[test]
