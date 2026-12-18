@@ -1,22 +1,25 @@
 //! Thin `nsh-agent/0.3` coordinator for Project M3 (`apps/m3-nsh`), powered by `nsh-ui-sdk`.
 //!
-//! All 22 semantic controls live in their owning view modules via `use_*_parts`,
-//! `use_part`, and `use_revealed_scope_unit`, leaving this file as a pure
+//! All 24 semantic controls live in their owning view modules (and shell co-use helpers)
+//! via `use_*_parts`, `use_part`, and `use_revealed_scope_unit`, leaving this file as a pure
 //! coordinator + IPC dispatcher with zero manual shadow registration.
 
 use crate::stores::AppStore;
-use nsh_core::prelude::{provide_context, use_context};
+use nsh_core::prelude::{provide_context, try_os, untracked, use_context};
 use nsh_ui_sdk::nsh_ui_agent::{IpcRequest, IpcResponse};
 use nsh_ui_sdk::{
-    AgentRegistry, LiveAgentBridge, dispatch_ipc_request, fail_closed_confirm_policy,
-    use_agent_root, use_live_agent_bridge,
+    AgentRegistry, AgentScope, ButtonPartsConfig, DisclosurePartsConfig, LiveAgentBridge,
+    dispatch_ipc_request, fail_closed_confirm_policy, use_agent_root, use_button_parts,
+    use_disclosure_parts, use_live_agent_bridge, with_agent_scope,
 };
 
 /// Stable semantic control identifiers preserved for agents and scripts.
 pub mod ids {
     pub const WORKSPACE_TABS: &str = "m3.workspace.tabs";
     pub const WORKSPACE_SIDEBAR: &str = "m3.workspace.sidebar";
+    pub const WORKSPACE_PALETTE: &str = "m3.workspace.palette";
     pub const WORKSPACE_PALETTE_QUERY: &str = "m3.workspace.palette_query";
+    pub const WORKSPACE_RELOAD: &str = "m3.workspace.reload";
     pub const WORKSPACE_UNIVERSE_QUERY: &str = "m3.workspace.universe_query";
     pub const WORKSPACE_UNIVERSE_PRESET: &str = "m3.workspace.universe_preset";
     pub const WORKSPACE_INBOX_FILTER: &str = "m3.workspace.inbox_filter";
@@ -42,6 +45,39 @@ pub mod ids {
     pub const GOV_REMOVE_FROM_CIRCLE: &str = "m3.governance.remove_from_circle";
 }
 
+/// Registers co-use shell controls (`Command Palette` disclosure and `Reload Workspace` button)
+/// so agents can open/close the palette and refresh local workspace state over `nsh-agent/0.3`
+/// without stealing OS focus, mouse cursor, or keyboard input.
+fn register_co_use_shell_controls(store: AppStore) {
+    with_agent_scope(AgentScope::section("Workspace"), move || {
+        let _ = use_disclosure_parts(DisclosurePartsConfig::new(
+            ids::WORKSPACE_PALETTE,
+            "Command Palette",
+            move || untracked(|| store.palette_open.try_get()).unwrap_or(false),
+            move |open| {
+                if open {
+                    store.open_palette();
+                } else {
+                    store.close_palette();
+                }
+                if try_os().is_some() {
+                    crate::components::animate_shell_spring();
+                }
+                Ok(())
+            },
+        ));
+
+        let _ = use_button_parts(ButtonPartsConfig::new(
+            ids::WORKSPACE_RELOAD,
+            "Reload Workspace",
+            move || {
+                store.reload_all();
+                Ok(())
+            },
+        ));
+    });
+}
+
 /// Ensures an ambient [`AgentRegistry`], [`nsh_ui_sdk::AgentLayerStack`], and lifecycle-aware
 /// [`LiveAgentBridge`] exist on the root owner and mounts M3's declarative semantic Parts from
 /// their owning views.
@@ -54,6 +90,7 @@ pub fn install_live_agent_bridge(store: AppStore) -> (AgentRegistry, LiveAgentBr
     provide_context(bridge.clone());
 
     crate::app::register_shell_controls(store);
+    register_co_use_shell_controls(store);
     crate::views::universe::register_universe_controls(store);
     crate::views::baskets::register_baskets_controls(store);
     crate::views::company::register_company_controls(store);
@@ -77,6 +114,23 @@ pub fn live_agent_bridge_context() -> Option<LiveAgentBridge> {
 /// Dispatches an IPC request with fail-closed two-phase `confirmToken` minting on guarded controls.
 pub fn dispatch_agent_ipc_request(registry: &AgentRegistry, req: &IpcRequest) -> IpcResponse {
     dispatch_ipc_request(registry, req, Some(&fail_closed_confirm_policy()))
+}
+
+/// Dispatches an IPC request while enforcing [`LiveAgentBridge`] attachment when provided.
+///
+/// If the root owner has cleaned up and detached the bridge, fails closed with `"unavailable"`
+/// instead of touching stale reactive signals.
+pub fn dispatch_live_agent_ipc_request(
+    registry: &AgentRegistry,
+    live_bridge: Option<&LiveAgentBridge>,
+    req: &IpcRequest,
+) -> IpcResponse {
+    if let Some(bridge) = live_bridge
+        && !bridge.is_attached()
+    {
+        return IpcResponse::err(req.id.clone(), "unavailable", "LiveAgentBridge is detached");
+    }
+    dispatch_agent_ipc_request(registry, req)
 }
 
 #[cfg(test)]

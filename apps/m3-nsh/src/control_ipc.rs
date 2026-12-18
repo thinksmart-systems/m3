@@ -12,6 +12,7 @@ use crate::stores::{
     AlanCanvasTab, AlanScope, AlanStageMode, AppStore, CompanyViewTab, WorkspaceTab,
 };
 use m3_core::app_control::{AppControlRequest, AppControlResponse, AppControlState};
+use nsh_ui_sdk::LiveAgentBridge;
 use nsh_ui_sdk::nsh_ui_agent::AgentRegistry;
 
 #[cfg(unix)]
@@ -34,17 +35,32 @@ pub(crate) enum ControlEnvelope {
 }
 
 /// Starts the desktop app control IPC server once per process on Unix platforms,
-/// automatically attaching the ambient [`AgentRegistry`] if provided on the current owner.
+/// automatically attaching the ambient [`AgentRegistry`] and [`LiveAgentBridge`] if provided
+/// on the current owner.
 ///
 /// Must be called from the NSH engine thread (for example inside `app::render_app_root`).
 pub fn start_control_server(store: AppStore) {
-    start_control_server_with_agent(store, nsh_ui_sdk::use_agent_registry());
+    start_control_server_with_live_agent(
+        store,
+        nsh_ui_sdk::use_agent_registry(),
+        crate::agent_bridge::live_agent_bridge_context(),
+    );
 }
 
 /// Starts the desktop app control IPC server with an explicit optional [`AgentRegistry`]
 /// for coexisting `nsh-agent/0.3` NDJSON IPC traffic.
-#[cfg(unix)]
 pub fn start_control_server_with_agent(store: AppStore, registry: Option<AgentRegistry>) {
+    start_control_server_with_live_agent(store, registry, None);
+}
+
+/// Starts the desktop app control IPC server with an explicit optional [`AgentRegistry`]
+/// and lifecycle-aware [`LiveAgentBridge`] for coexisting `nsh-agent/0.3` NDJSON IPC traffic.
+#[cfg(unix)]
+pub fn start_control_server_with_live_agent(
+    store: AppStore,
+    registry: Option<AgentRegistry>,
+    live_bridge: Option<LiveAgentBridge>,
+) {
     use tokio::sync::mpsc;
 
     static CONTROL_SERVER_STARTED: OnceLock<()> = OnceLock::new();
@@ -64,7 +80,12 @@ pub fn start_control_server_with_agent(store: AppStore, registry: Option<AgentRe
     let engine_registry = registry.clone();
     crate::stores::async_bridge::spawn_detached(async move {
         while let Some(env) = rx.recv().await {
-            dispatch_control_envelope(store, engine_registry.as_ref(), env);
+            dispatch_control_envelope_with_bridge(
+                store,
+                engine_registry.as_ref(),
+                live_bridge.as_ref(),
+                env,
+            );
         }
     });
 
@@ -78,13 +99,30 @@ pub fn start_control_server_with_agent(store: AppStore, registry: Option<AgentRe
 
 /// Non-Unix no-op stub.
 #[cfg(not(unix))]
-pub fn start_control_server_with_agent(_store: AppStore, _registry: Option<AgentRegistry>) {}
+pub fn start_control_server_with_live_agent(
+    _store: AppStore,
+    _registry: Option<AgentRegistry>,
+    _live_bridge: Option<LiveAgentBridge>,
+) {
+}
 
 /// Dispatches a marshaled [`ControlEnvelope`] on the NSH engine thread.
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 pub(crate) fn dispatch_control_envelope(
     store: AppStore,
     registry: Option<&AgentRegistry>,
+    env: ControlEnvelope,
+) {
+    dispatch_control_envelope_with_bridge(store, registry, None, env);
+}
+
+/// Dispatches a marshaled [`ControlEnvelope`] on the NSH engine thread, enforcing
+/// [`LiveAgentBridge`] attachment when provided.
+#[cfg(unix)]
+pub(crate) fn dispatch_control_envelope_with_bridge(
+    store: AppStore,
+    registry: Option<&AgentRegistry>,
+    live_bridge: Option<&LiveAgentBridge>,
     env: ControlEnvelope,
 ) {
     match env {
@@ -94,7 +132,9 @@ pub(crate) fn dispatch_control_envelope(
         }
         ControlEnvelope::Agent { request, reply_tx } => {
             let response = match registry {
-                Some(reg) => crate::agent_bridge::dispatch_agent_ipc_request(reg, &request),
+                Some(reg) => {
+                    crate::agent_bridge::dispatch_live_agent_ipc_request(reg, live_bridge, &request)
+                }
                 None => nsh_ui_sdk::nsh_ui_agent::IpcResponse::err(
                     request.id,
                     "unavailable",
@@ -135,6 +175,10 @@ fn run_control_listener_thread(
     for stream_res in listener.incoming() {
         match stream_res {
             Ok(stream) => {
+                if !crate::platform_desktop::verify_peer_same_uid(&stream) {
+                    log::warn!("m3-nsh rejected control IPC connection from non-matching UID");
+                    continue;
+                }
                 let conn_tx = tx.clone();
                 let conn_registry = registry.clone();
                 if let Err(err) = std::thread::Builder::new()
@@ -271,10 +315,8 @@ pub(crate) fn handle_control_connection(
     tx: &tokio::sync::mpsc::UnboundedSender<ControlEnvelope>,
     registry: Option<&AgentRegistry>,
 ) {
-    use nsh_ui_sdk::nsh_ui_agent::{
-        IpcEvent, IpcId, IpcRequest, IpcResponse, ObserveGuard, ObserveOptions, UnobserveParams,
-    };
-    use std::collections::HashMap;
+    use nsh_ui_sdk::nsh_ui_agent::ipc::IpcSession;
+    use nsh_ui_sdk::nsh_ui_agent::{IpcRequest, IpcResponse};
     use std::io::BufReader;
     use std::sync::mpsc::{RecvTimeoutError, sync_channel};
     use std::sync::{Arc, Mutex};
@@ -288,20 +330,53 @@ pub(crate) fn handle_control_connection(
     };
     let writer = Arc::new(Mutex::new(write_stream));
     let mut reader = BufReader::new(stream);
-    let mut subscriptions: HashMap<String, ObserveGuard> = HashMap::new();
-    let mut next_sub_num: u64 = 1;
+
+    let engine_tx = tx.clone();
+    let dispatcher = move |req: IpcRequest| {
+        let (reply_tx, reply_rx) = sync_channel(1);
+        let req_id_fallback = req.id.clone();
+        if engine_tx
+            .send(ControlEnvelope::Agent {
+                request: req,
+                reply_tx,
+            })
+            .is_err()
+        {
+            IpcResponse::err(
+                req_id_fallback,
+                "unavailable",
+                "NSH engine thread is unavailable",
+            )
+        } else {
+            match reply_rx.recv_timeout(Duration::from_secs(15)) {
+                Ok(resp) => resp,
+                Err(RecvTimeoutError::Timeout) => IpcResponse::err(
+                    req_id_fallback,
+                    "timeout",
+                    "timed out waiting for NSH engine thread",
+                ),
+                Err(RecvTimeoutError::Disconnected) => IpcResponse::err(
+                    req_id_fallback,
+                    "unavailable",
+                    "NSH engine thread dropped agent IPC request",
+                ),
+            }
+        }
+    };
+
+    let mut agent_session = match registry {
+        Some(reg) => {
+            IpcSession::with_registry_and_dispatcher(Arc::clone(&writer), reg.clone(), dispatcher)
+        }
+        None => IpcSession::with_dispatcher(Arc::clone(&writer), dispatcher),
+    };
 
     loop {
         let line = match read_bounded_control_line(&mut reader, MAX_REQUEST_LINE_BYTES) {
             Ok(Some(line)) => line,
             Ok(None) => break,
-            Err(err)
-                if err.kind() == std::io::ErrorKind::Interrupted
-                    || (matches!(
-                        err.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) && !subscriptions.is_empty()) =>
-            {
+            Err(err) if agent_session.should_continue_on_read_error(&err) => {
+                agent_session.prune_dead_subscriptions();
                 continue;
             }
             Err(_) => break,
@@ -313,109 +388,13 @@ pub(crate) fn handle_control_connection(
 
         // Auto-detect standard `nsh-agent/0.3` JSON requests (`{"id": ..., "method": "...", ...}`)
         // while keeping legacy `AppControlRequest` (`"ping"`, `"get_state"`, `{"navigate": ...}`)
-        // 100% backward-compatible on the same 0600 Unix domain socket.
+        // 100% backward-compatible on the same 0600 same-UID Unix domain socket.
         if let Ok(raw_val) = serde_json::from_str::<serde_json::Value>(trimmed)
             && raw_val
                 .as_object()
                 .is_some_and(|obj| obj.contains_key("method"))
         {
-            let req_id = raw_val
-                .get("id")
-                .and_then(|v| serde_json::from_value::<IpcId>(v.clone()).ok())
-                .unwrap_or(IpcId::Null);
-
-            let response = match serde_json::from_value::<IpcRequest>(raw_val) {
-                Ok(req) => match (req.method.as_str(), registry) {
-                    ("observe", Some(reg)) => {
-                        match serde_json::from_value::<ObserveOptions>(req.params.clone()) {
-                            Ok(opts) => {
-                                let sub_id = format!("sub-{next_sub_num}");
-                                next_sub_num += 1;
-                                let writer_clone = Arc::clone(&writer);
-                                let event_sub_id = sub_id.clone();
-                                let guard = reg.observe(
-                                    move |change| {
-                                        let frame = IpcEvent::change(&event_sub_id, change.clone());
-                                        let _ = write_ndjson_line(&writer_clone, &frame);
-                                    },
-                                    opts,
-                                );
-                                subscriptions.insert(sub_id.clone(), guard);
-                                IpcResponse::ok(
-                                    req.id,
-                                    serde_json::json!({ "subscriptionId": sub_id }),
-                                )
-                            }
-                            Err(err) => IpcResponse::err(
-                                req.id,
-                                "invalid-request",
-                                format!("Invalid observe params: {err}"),
-                            ),
-                        }
-                    }
-                    ("unobserve", Some(_)) => {
-                        match serde_json::from_value::<UnobserveParams>(req.params.clone()) {
-                            Ok(params) => {
-                                if subscriptions.remove(&params.subscription_id).is_some() {
-                                    IpcResponse::ok(
-                                        req.id,
-                                        serde_json::json!({ "unsubscribed": true }),
-                                    )
-                                } else {
-                                    IpcResponse::err(
-                                        req.id,
-                                        "unknown-subscription",
-                                        format!("Unknown subscription: {}", params.subscription_id),
-                                    )
-                                }
-                            }
-                            Err(err) => IpcResponse::err(
-                                req.id,
-                                "invalid-request",
-                                format!("Invalid unobserve params: {err}"),
-                            ),
-                        }
-                    }
-                    _ => {
-                        let (reply_tx, reply_rx) = sync_channel(1);
-                        let req_id_fallback = req.id.clone();
-                        if tx
-                            .send(ControlEnvelope::Agent {
-                                request: req,
-                                reply_tx,
-                            })
-                            .is_err()
-                        {
-                            IpcResponse::err(
-                                req_id_fallback,
-                                "unavailable",
-                                "NSH engine thread is unavailable",
-                            )
-                        } else {
-                            match reply_rx.recv_timeout(Duration::from_secs(15)) {
-                                Ok(resp) => resp,
-                                Err(RecvTimeoutError::Timeout) => IpcResponse::err(
-                                    req_id_fallback,
-                                    "timeout",
-                                    "timed out waiting for NSH engine thread",
-                                ),
-                                Err(RecvTimeoutError::Disconnected) => IpcResponse::err(
-                                    req_id_fallback,
-                                    "unavailable",
-                                    "NSH engine thread dropped agent IPC request",
-                                ),
-                            }
-                        }
-                    }
-                },
-                Err(err) => IpcResponse::err(
-                    req_id,
-                    "invalid-request",
-                    format!("Invalid nsh-agent/0.3 request envelope: {err}"),
-                ),
-            };
-
-            if write_ndjson_line(&writer, &response).is_err() {
+            if agent_session.handle_value(raw_val).is_err() {
                 break;
             }
             continue;

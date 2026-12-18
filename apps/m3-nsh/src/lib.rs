@@ -20,6 +20,8 @@ mod b6_native_e2e_tests;
 #[cfg(test)]
 mod backup_tests;
 #[cfg(test)]
+mod control_ipc_tests;
+#[cfg(test)]
 mod discovery_tests;
 #[cfg(test)]
 mod m2_tests;
