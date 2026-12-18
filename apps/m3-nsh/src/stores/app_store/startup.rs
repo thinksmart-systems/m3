@@ -246,6 +246,7 @@ impl AppStore {
             company_open: signal(false),
             company_view_tab: signal(CompanyViewTab::FinancialsMemo),
             palette_open: signal(false),
+            palette_auto_focus: signal(false),
             palette_query: signal(String::new()),
             palette_cursor: signal(0),
             palette_expanded_groups: signal(HashSet::new()),

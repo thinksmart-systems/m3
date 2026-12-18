@@ -113,7 +113,13 @@ pub fn live_agent_bridge_context() -> Option<LiveAgentBridge> {
 
 /// Dispatches an IPC request with fail-closed two-phase `confirmToken` minting on guarded controls.
 pub fn dispatch_agent_ipc_request(registry: &AgentRegistry, req: &IpcRequest) -> IpcResponse {
-    dispatch_ipc_request(registry, req, Some(&fail_closed_confirm_policy()))
+    if req.method == "act" {
+        nsh_ui_sdk::with_agent_action_guard(|| {
+            dispatch_ipc_request(registry, req, Some(&fail_closed_confirm_policy()))
+        })
+    } else {
+        dispatch_ipc_request(registry, req, Some(&fail_closed_confirm_policy()))
+    }
 }
 
 /// Dispatches an IPC request while enforcing [`LiveAgentBridge`] attachment when provided.
@@ -196,6 +202,26 @@ mod live_bridge_tests {
                     "expected live bridge action to succeed: {act_res:?}"
                 );
                 assert_eq!(store.active_tab.get_untracked(), WorkspaceTab::Journal);
+
+                // Agent opening the Command Palette must not steal human input focus.
+                let open_pal_res = bridge.act(&[AgentStep::new(ids::WORKSPACE_PALETTE, "open")]);
+                assert!(
+                    open_pal_res
+                        .as_ref()
+                        .is_ok_and(|steps| steps.len() == 1 && steps[0].ok),
+                    "expected live bridge palette open to succeed: {open_pal_res:?}"
+                );
+                assert!(store.palette_open.get_untracked());
+                assert!(
+                    !store.palette_auto_focus.get_untracked(),
+                    "agent-opened palette must suppress auto_focus"
+                );
+                store.close_palette();
+                store.open_palette();
+                assert!(
+                    store.palette_auto_focus.get_untracked(),
+                    "human-opened palette should still auto_focus"
+                );
 
                 owner.dispose();
                 assert!(!bridge.is_attached());

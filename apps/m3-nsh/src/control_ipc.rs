@@ -127,7 +127,9 @@ pub(crate) fn dispatch_control_envelope_with_bridge(
 ) {
     match env {
         ControlEnvelope::Legacy { request, reply_tx } => {
-            let response = dispatch_app_control_request(store, request);
+            let response = nsh_ui_sdk::with_agent_action_guard(|| {
+                dispatch_app_control_request(store, request)
+            });
             let _ = reply_tx.send(response);
         }
         ControlEnvelope::Agent { request, reply_tx } => {
