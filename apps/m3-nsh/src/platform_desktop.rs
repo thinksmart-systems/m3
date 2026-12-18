@@ -319,17 +319,18 @@ pub fn is_background_launch() -> bool {
 }
 
 /// Decides whether the reactive tray effect should apply Dock visibility/activation.
-/// On initial startup in background mode, skips activation so background launches
-/// (`NSH_AGENT_BACKGROUND`, `M3_NSH_BACKGROUND`, `M3_BACKGROUND`) do not steal
-/// foreground focus; subsequent hide/reopen transitions still apply.
+/// On initial startup in background mode, or while an Agent IPC action is in progress,
+/// skips activation so background launches (`NSH_AGENT_BACKGROUND`, `M3_NSH_BACKGROUND`,
+/// `M3_BACKGROUND`) and Agent co-use actions do not steal foreground focus.
 fn should_apply_dock_visibility(is_initial: bool, open: bool, background: bool) -> bool {
-    nsh_ui_sdk::should_apply_startup_activation(is_initial, open, background)
+    nsh_ui_sdk::should_activate_window(is_initial, open, background)
 }
 
 /// Shows (`Regular`) or hides (`Accessory`) the macOS Dock icon while keeping the tray-resident app alive.
 pub fn set_macos_dock_visible(visible: bool) {
     #[cfg(target_os = "macos")]
     {
+        let should_activate = visible && !nsh_ui_sdk::is_agent_action_in_progress();
         drop(run_on_main_thread(move || {
             use nsh_platform_macos::objc2::MainThreadMarker;
             use nsh_platform_macos::objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
@@ -346,7 +347,7 @@ pub fn set_macos_dock_visible(visible: bool) {
             if app.activationPolicy() != target {
                 app.setActivationPolicy(target);
             }
-            if visible {
+            if should_activate {
                 #[allow(deprecated)]
                 app.activateIgnoringOtherApps(true);
             }
@@ -1102,6 +1103,18 @@ mod background_launch_tests {
         assert!(eval_m3_background_launch(None, None, Some("1")));
         assert!(eval_m3_background_launch(Some("0"), Some("yes"), None));
         assert!(eval_m3_background_launch(Some("0"), None, Some("on")));
+    }
+
+    #[test]
+    fn agent_action_in_progress_suppresses_dock_activation() {
+        assert!(should_apply_dock_visibility(false, true, false));
+        nsh_ui_sdk::with_agent_action_guard(|| {
+            assert!(nsh_ui_sdk::is_agent_action_in_progress());
+            assert!(!should_apply_dock_visibility(false, true, false));
+            assert!(!should_apply_dock_visibility(true, true, false));
+        });
+        assert!(!nsh_ui_sdk::is_agent_action_in_progress());
+        assert!(should_apply_dock_visibility(false, true, false));
     }
 
     #[test]

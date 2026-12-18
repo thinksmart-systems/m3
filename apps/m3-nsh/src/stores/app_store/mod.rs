@@ -120,6 +120,7 @@ pub struct AppStore {
     pub company_open: Signal<bool>,
     pub company_view_tab: Signal<CompanyViewTab>,
     pub palette_open: Signal<bool>,
+    pub palette_auto_focus: Signal<bool>,
     pub palette_query: Signal<String>,
     pub palette_cursor: Signal<usize>,
     pub palette_expanded_groups: Signal<HashSet<String>>,

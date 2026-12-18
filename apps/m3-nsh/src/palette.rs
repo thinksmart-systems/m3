@@ -1072,7 +1072,11 @@ pub fn morphing_topbar_command_box(store: AppStore, breadcrumb: Memo<String>) ->
                                                     },
                                                     false,
                                                 )
-                                                .auto_focus(true)
+                                                .auto_focus(
+                                                    store.palette_auto_focus.get_untracked()
+                                                        && !nsh_ui_sdk::is_agent_action_in_progress(
+                                                        ),
+                                                )
                                                 .border_none()
                                                 .bg(rgba(0x00000000))
                                                 .flex_1();

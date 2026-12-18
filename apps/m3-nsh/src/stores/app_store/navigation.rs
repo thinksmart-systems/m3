@@ -150,6 +150,8 @@ impl AppStore {
             self.message_box_open.set(false);
             self.settings_open.set(false);
         }
+        self.palette_auto_focus
+            .set(open && !nsh_ui_sdk::is_agent_action_in_progress());
         self.palette_open.set(open);
         self.palette_query.set(String::new());
         self.palette_cursor.set(0);
@@ -159,6 +161,8 @@ impl AppStore {
     pub fn open_palette(self) {
         self.message_box_open.set(false);
         self.settings_open.set(false);
+        self.palette_auto_focus
+            .set(!nsh_ui_sdk::is_agent_action_in_progress());
         self.palette_open.set(true);
         self.palette_query.set(String::new());
         self.palette_cursor.set(0);
@@ -166,6 +170,7 @@ impl AppStore {
     }
 
     pub fn close_palette(self) {
+        self.palette_auto_focus.set(false);
         self.palette_open.set(false);
         self.palette_query.set(String::new());
         self.palette_cursor.set(0);
