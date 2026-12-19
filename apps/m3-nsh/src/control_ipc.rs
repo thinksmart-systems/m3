@@ -317,7 +317,7 @@ pub(crate) fn handle_control_connection(
     tx: &tokio::sync::mpsc::UnboundedSender<ControlEnvelope>,
     registry: Option<&AgentRegistry>,
 ) {
-    use nsh_ui_sdk::nsh_ui_agent::ipc::IpcSession;
+    use nsh_ui_sdk::nsh_ui_agent::ipc::{IpcServerOptions, IpcSession};
     use nsh_ui_sdk::nsh_ui_agent::{IpcRequest, IpcResponse};
     use std::io::BufReader;
     use std::sync::mpsc::{RecvTimeoutError, sync_channel};
@@ -366,12 +366,11 @@ pub(crate) fn handle_control_connection(
         }
     };
 
-    let mut agent_session = match registry {
-        Some(reg) => {
-            IpcSession::with_registry_and_dispatcher(Arc::clone(&writer), reg.clone(), dispatcher)
-        }
-        None => IpcSession::with_dispatcher(Arc::clone(&writer), dispatcher),
-    };
+    let mut options = IpcServerOptions::dispatched(dispatcher);
+    if let Some(reg) = registry {
+        options = options.with_registry(reg.clone());
+    }
+    let mut agent_session = IpcSession::with_options(Arc::clone(&writer), options);
 
     loop {
         let line = match read_bounded_control_line(&mut reader, MAX_REQUEST_LINE_BYTES) {
