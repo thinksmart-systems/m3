@@ -326,11 +326,23 @@ fn should_apply_dock_visibility(is_initial: bool, open: bool, background: bool) 
     nsh_ui_sdk::should_activate_window(is_initial, open, background)
 }
 
+fn should_activate_dock_window(
+    visible: bool,
+    agent_action_in_progress: bool,
+    background: bool,
+) -> bool {
+    visible && !agent_action_in_progress && !background
+}
+
 /// Shows (`Regular`) or hides (`Accessory`) the macOS Dock icon while keeping the tray-resident app alive.
 pub fn set_macos_dock_visible(visible: bool) {
     #[cfg(target_os = "macos")]
     {
-        let should_activate = visible && !nsh_ui_sdk::is_agent_action_in_progress();
+        let should_activate = should_activate_dock_window(
+            visible,
+            nsh_ui_sdk::is_agent_action_in_progress(),
+            is_background_launch(),
+        );
         drop(run_on_main_thread(move || {
             use nsh_platform_macos::objc2::MainThreadMarker;
             use nsh_platform_macos::objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
@@ -1215,5 +1227,14 @@ mod background_launch_tests {
             let _g3 = EnvVarGuard::set("M3_BACKGROUND", Some("1"));
             assert!(is_background_launch());
         }
+    }
+
+    #[test]
+    fn dock_activation_skips_background_and_agent_actions() {
+        assert!(super::should_activate_dock_window(true, false, false));
+        assert!(!super::should_activate_dock_window(false, false, false));
+        assert!(!super::should_activate_dock_window(true, true, false));
+        assert!(!super::should_activate_dock_window(true, false, true));
+        assert!(!super::should_activate_dock_window(true, true, true));
     }
 }
