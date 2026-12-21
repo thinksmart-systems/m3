@@ -66,6 +66,11 @@ const MNT_M3_ALLOWED_ROOTS: &[&str] = &[
     "briefings",
     "events",
     "lake",
+    "understanding",
+    "valuation_plans",
+    "evidence_snapshots",
+    "monitor",
+    "today",
 ];
 
 /// One directory entry returned by [`M3WorkbenchFs::list_mnt_entries`].
@@ -463,7 +468,61 @@ impl TreeSnapshot {
             },
         );
 
-        const TOP_DIRS: [&str; 7] = [
+        // Read-only P0-P8 durable artifacts: understanding, valuation_plans, evidence_snapshots, monitor, today.
+        let mut load_ro_json_dir = |disk_dir: &std::path::Path, vfs_prefix: &str| {
+            if let Ok(entries) = std::fs::read_dir(disk_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|e| e.to_str()) == Some("json")
+                        && let Some(fname) = p.file_name().and_then(|n| n.to_str())
+                        && let Ok(bytes) = std::fs::read(&p)
+                    {
+                        files.insert(
+                            format!("{vfs_prefix}/{fname}"),
+                            TreeEntry {
+                                bytes,
+                                target: WriteTarget::ReadOnly,
+                            },
+                        );
+                    }
+                }
+            }
+        };
+        load_ro_json_dir(
+            &crate::understanding::understanding_dir(paths),
+            "understanding",
+        );
+        load_ro_json_dir(
+            &crate::valuation_plan::valuation_plans_dir(paths),
+            "valuation_plans",
+        );
+        load_ro_json_dir(
+            &crate::evidence_snapshot::evidence_snapshots_dir(paths),
+            "evidence_snapshots",
+        );
+        let monitor_dir = paths.workbench_dir.join("operating_conditions");
+        load_ro_json_dir(&monitor_dir, "monitor/conditions");
+        load_ro_json_dir(&monitor_dir.join("reports"), "monitor/reports");
+        if let Ok(bytes) = std::fs::read(crate::today_review::today_reviews_path(paths)) {
+            files.insert(
+                "today/reviews.json".to_string(),
+                TreeEntry {
+                    bytes,
+                    target: WriteTarget::ReadOnly,
+                },
+            );
+        }
+        if let Ok(bytes) = std::fs::read(crate::today_review::today_coverage_path(paths)) {
+            files.insert(
+                "today/coverage.json".to_string(),
+                TreeEntry {
+                    bytes,
+                    target: WriteTarget::ReadOnly,
+                },
+            );
+        }
+
+        const TOP_DIRS: [&str; 12] = [
             "computed",
             "dossiers",
             "industries",
@@ -471,6 +530,11 @@ impl TreeSnapshot {
             "briefings",
             "events",
             "lake",
+            "understanding",
+            "valuation_plans",
+            "evidence_snapshots",
+            "monitor",
+            "today",
         ];
         let mut dirs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         {

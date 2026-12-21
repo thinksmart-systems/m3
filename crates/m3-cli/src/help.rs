@@ -111,6 +111,12 @@ const VALUE_FLAGS: &[&str] = &[
     "--benchmark",
     "--inputs",
     "--years",
+    "--role",
+    "--label",
+    "--params",
+    "--confirm-token",
+    "--round",
+    "--answer",
 ];
 
 /// Returns true when the CLI flag at `flag_idx` consumes the immediately following token as a value.
@@ -561,6 +567,9 @@ USAGE:
               [--pin true|false] [--anchor <LABEL>] [--prompt <TEXT>] [--submit] [--timeout <SECS>]
   m3 app action <ACTION> [--ticker <T>] [--timeout <SECS>]
   m3 app screenshot <PATH> [--timeout <SECS>]
+  m3 app snapshot [--timeout <SECS>]
+  m3 app query [--role <ROLE>] [--id <ID>] [--label <LABEL>] [--timeout <SECS>]
+  m3 app act --id <CONTROL_ID> --action <ACTION> [--params '<JSON>'] [--confirm-token <TOK>] [--timeout <SECS>]
 
 OPTIONS:
   --tab <TAB>         Workspace tab (`inbox|universe|industry|baskets|journal|settings`)
@@ -788,10 +797,15 @@ EXAMPLES:
             "m3 start — Launch the M3 macOS desktop app
 
 USAGE:
-  m3 start
+  m3 start [--background]
+
+OPTIONS:
+  --background        Launch M3.app in background without stealing focus
+                      (sets NSH_AGENT_BACKGROUND=1 and M3_NSH_BACKGROUND=1)
 
 EXAMPLES:
   m3 start
+  m3 start --background
 "
         }
         "companion" => {

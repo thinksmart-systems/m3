@@ -340,8 +340,262 @@ pub(super) fn cmd_app(args: &[String]) -> Result<serde_json::Value> {
         "alan" => cmd_app_alan(rest),
         "action" => cmd_app_action(rest),
         "screenshot" => cmd_app_screenshot(rest),
-        _ => anyhow::bail!("usage: m3 app <ping|state|navigate|alan|action|screenshot> [OPTIONS]"),
+        "snapshot" => cmd_app_snapshot(rest),
+        "query" => cmd_app_query(rest),
+        "act" => cmd_app_act(rest),
+        _ => anyhow::bail!(
+            "usage: m3 app <ping|state|navigate|alan|action|screenshot|snapshot|query|act> [OPTIONS]"
+        ),
     }
+}
+
+fn cmd_app_snapshot(args: &[String]) -> Result<serde_json::Value> {
+    let timeout_secs = parse_app_timeout_only(args, "snapshot")?;
+    execute_app_nsh_agent("snapshot", json!({}), timeout_secs)
+}
+
+fn cmd_app_query(args: &[String]) -> Result<serde_json::Value> {
+    let mut role: Option<String> = None;
+    let mut id: Option<String> = None;
+    let mut label: Option<String> = None;
+    let mut timeout_secs = app_control::DEFAULT_APP_CONTROL_TIMEOUT.as_secs();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--role" => {
+                i += 1;
+                role = Some(args.get(i).context("--role requires value")?.clone());
+            }
+            "--id" => {
+                i += 1;
+                id = Some(args.get(i).context("--id requires value")?.clone());
+            }
+            "--label" => {
+                i += 1;
+                label = Some(args.get(i).context("--label requires value")?.clone());
+            }
+            "--timeout" => {
+                timeout_secs =
+                    parse_usize_flag(args, &mut i, "--timeout", 1, MAX_APP_TIMEOUT_SECS)? as u64;
+            }
+            other => anyhow::bail!("unknown app query flag: {other}"),
+        }
+        i += 1;
+    }
+    let mut params = serde_json::Map::new();
+    if let Some(r) = role {
+        params.insert("role".into(), json!(r));
+    }
+    if let Some(control_id) = id {
+        params.insert("id".into(), json!(control_id));
+    }
+    if let Some(lbl) = label {
+        params.insert("label".into(), json!(lbl));
+    }
+    execute_app_nsh_agent("query", serde_json::Value::Object(params), timeout_secs)
+}
+
+fn cmd_app_act(args: &[String]) -> Result<serde_json::Value> {
+    let mut id: Option<String> = None;
+    let mut action: Option<String> = None;
+    let mut action_params: Option<serde_json::Value> = None;
+    let mut confirm_token: Option<String> = None;
+    let mut timeout_secs = app_control::DEFAULT_APP_CONTROL_TIMEOUT.as_secs();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--id" => {
+                i += 1;
+                id = Some(args.get(i).context("--id requires control id")?.clone());
+            }
+            "--action" => {
+                i += 1;
+                action = Some(
+                    args.get(i)
+                        .context("--action requires action name")?
+                        .clone(),
+                );
+            }
+            "--params" => {
+                i += 1;
+                let raw = args.get(i).context("--params requires JSON value")?;
+                action_params = Some(
+                    serde_json::from_str(raw)
+                        .with_context(|| format!("invalid --params JSON: {raw}"))?,
+                );
+            }
+            "--confirm-token" => {
+                i += 1;
+                confirm_token = Some(
+                    args.get(i)
+                        .context("--confirm-token requires token")?
+                        .clone(),
+                );
+            }
+            "--timeout" => {
+                timeout_secs =
+                    parse_usize_flag(args, &mut i, "--timeout", 1, MAX_APP_TIMEOUT_SECS)? as u64;
+            }
+            other => anyhow::bail!("unknown app act flag: {other}"),
+        }
+        i += 1;
+    }
+    let control_id = id.context("usage: m3 app act --id <CONTROL_ID> --action <ACTION> [--params '<JSON>'] [--confirm-token <TOK>]")?;
+    let action_name = action.context("usage: m3 app act --id <CONTROL_ID> --action <ACTION> [--params '<JSON>'] [--confirm-token <TOK>]")?;
+    let mut params = serde_json::Map::new();
+    params.insert("id".into(), json!(control_id));
+    params.insert("action".into(), json!(action_name));
+    if let Some(p) = action_params {
+        params.insert("params".into(), p);
+    }
+    if let Some(tok) = confirm_token {
+        params.insert("confirmToken".into(), json!(tok));
+    }
+    execute_app_nsh_agent("act", serde_json::Value::Object(params), timeout_secs)
+}
+
+fn execute_app_nsh_agent(
+    method: &str,
+    params: serde_json::Value,
+    timeout_secs: u64,
+) -> Result<serde_json::Value> {
+    let sock = app_control::control_socket_path()?;
+    execute_app_nsh_agent_at(&sock, method, params, timeout_secs)
+}
+
+pub(crate) fn execute_app_nsh_agent_at(
+    socket_path: &Path,
+    method: &str,
+    params: serde_json::Value,
+    timeout_secs: u64,
+) -> Result<serde_json::Value> {
+    let resp = app_control::send_nsh_agent_request_at(
+        socket_path,
+        method,
+        params,
+        Duration::from_secs(timeout_secs),
+    )?;
+    if let Some(err) = resp.get("error").filter(|v| !v.is_null()) {
+        let msg = err
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| err.to_string());
+        anyhow::bail!("nsh-agent {method} failed: {msg}");
+    }
+    Ok(json!({
+        "schema_version": 1,
+        "ok": true,
+        "data": resp.get("result").cloned().unwrap_or(resp),
+    }))
+}
+
+pub(super) fn cmd_memo(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    match sub {
+        "read" => {
+            let ticker = args.get(1).context("usage: m3 memo read <TICKER>")?;
+            ensure!(args.len() == 2, "usage: m3 memo read <TICKER>");
+            execute_memo_read(paths, ticker)
+        }
+        _ => anyhow::bail!("usage: m3 memo read <TICKER>"),
+    }
+}
+
+pub(super) fn cmd_watchlist(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    match sub {
+        "remove" => {
+            let ticker = args.get(1).context("usage: m3 watchlist remove <TICKER>")?;
+            ensure!(args.len() == 2, "usage: m3 watchlist remove <TICKER>");
+            let lake_db = if paths.lake_db_path().exists() {
+                Some(m3_core::lake::LakeDb::open(paths).context(
+                    "failed to open m3.duckdb before removing from watchlist; watchlist.json was not modified",
+                )?)
+            } else {
+                None
+            };
+            let removed = store::remove_company_from_watchlist(paths, ticker)?;
+            if let Some(db) = lake_db {
+                db.refresh_watchlist_flags(paths)?;
+            }
+            Ok(json!({
+                "schema_version": 1,
+                "ok": true,
+                "data": {
+                    "ticker": ticker.trim().to_ascii_uppercase(),
+                    "removed": removed,
+                }
+            }))
+        }
+        _ => anyhow::bail!("usage: m3 watchlist remove <TICKER>"),
+    }
+}
+
+pub(super) fn cmd_feynman(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    ensure!(
+        sub == "round",
+        "usage: m3 feynman round [<TICKER> | --scope company:TICKER|industry:SLUG] --round <1|2|3> --answer <TEXT> [--lang zh|en] [--metric <TEXT>...]"
+    );
+    let rest = &args[1..];
+    let mut scope: Option<m3_core::feynman::FeynmanScope> = None;
+    let mut round_num: Option<u8> = None;
+    let mut answer: Option<String> = None;
+    let mut lang: Option<UiLang> = None;
+    let mut metrics: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--scope" => {
+                i += 1;
+                let raw = rest.get(i).context("--scope requires value")?;
+                let parsed = parse_alan_scope(raw)?;
+                scope = Some(match parsed {
+                    AlanScope::Company(ticker) => {
+                        m3_core::feynman::FeynmanScope::Company { ticker }
+                    }
+                    AlanScope::Industry(slug) => m3_core::feynman::FeynmanScope::Industry { slug },
+                    _ => anyhow::bail!(
+                        "feynman round requires company:TICKER or industry:SLUG scope"
+                    ),
+                });
+            }
+            "--round" => {
+                round_num = Some(parse_usize_flag(rest, &mut i, "--round", 1, 3)? as u8);
+            }
+            "--answer" => {
+                i += 1;
+                answer = Some(rest.get(i).context("--answer requires text")?.clone());
+            }
+            "--lang" => {
+                i += 1;
+                let raw = rest.get(i).context("--lang requires zh|en")?;
+                lang = Some(parse_ui_lang(raw)?);
+            }
+            "--metric" => {
+                i += 1;
+                metrics.push(rest.get(i).context("--metric requires text")?.clone());
+            }
+            other if !other.starts_with('-') && scope.is_none() => {
+                scope = Some(m3_core::feynman::FeynmanScope::Company {
+                    ticker: other.trim().to_ascii_uppercase(),
+                });
+            }
+            other => anyhow::bail!("unknown feynman round flag: {other}"),
+        }
+        i += 1;
+    }
+    let scope = scope.context("feynman round requires <TICKER> or --scope")?;
+    let round = match round_num.context("--round <1|2|3> is required")? {
+        1 => m3_core::feynman::FeynmanRound::MoatAndEconomics,
+        2 => m3_core::feynman::FeynmanRound::FailureModesAndFalsification,
+        3 => m3_core::feynman::FeynmanRound::ValuationAndDiscipline,
+        _ => anyhow::bail!("--round must be 1, 2, or 3"),
+    };
+    let answer = answer.context("--answer <TEXT> is required")?;
+    let resolved_lang = lang.unwrap_or_else(app_config::read_ui_language);
+    execute_feynman_round(paths, &scope, round, &answer, resolved_lang, &metrics)
 }
 
 fn parse_app_timeout_only(args: &[String], sub: &str) -> Result<u64> {
@@ -826,4 +1080,133 @@ pub(crate) fn execute_feynman_round(
             "raw_response": raw_response,
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use m3_core::model::{Bucket, CompanyEntry, DataSource, ValuationAssumptions, WatchlistFile};
+    use rust_decimal::Decimal;
+
+    #[test]
+    fn cli_memo_read_watchlist_remove_and_start_flag_validation_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "m3-cli-parity-test-{}-{}",
+            std::process::id(),
+            store::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = WorkspacePaths::from_root(dir.clone());
+        store::save_watchlist(
+            &paths,
+            &WatchlistFile {
+                schema_version: 1,
+                benchmark_symbol: "^GSPC".into(),
+                default_target_return_pct: Decimal::from(10),
+                companies: vec![CompanyEntry {
+                    ticker: "CSU.TO".into(),
+                    name: "Constellation Software".into(),
+                    bucket: Bucket::Watch,
+                    source: DataSource::Manual,
+                    cik: None,
+                    currency: "CAD".into(),
+                    circle: "VMS".into(),
+                    too_hard_reason: None,
+                    assumptions: ValuationAssumptions {
+                        multiple_low: Decimal::from(18),
+                        multiple_high: Decimal::from(22),
+                        target_return_pct: Decimal::from(10),
+                        expected_growth_pct: Decimal::from(8),
+                        strike_price_override: None,
+                    },
+                }],
+            },
+        )
+        .unwrap();
+
+        let memos_dir = paths.workbench_dir.join("memos");
+        std::fs::create_dir_all(&memos_dir).unwrap();
+        std::fs::write(
+            memos_dir.join("CSU.TO.md"),
+            "# CSU.TO\n\n## Human Notes\nDecentralized VMS acquirer.\n",
+        )
+        .unwrap();
+
+        let memo = crate::run(&paths, &["memo".into(), "read".into(), "CSU.TO".into()]).unwrap();
+        assert_eq!(memo["ok"], true);
+        assert_eq!(memo["data"]["memo_exists"], true);
+        assert!(
+            memo["data"]["memo_markdown"]
+                .as_str()
+                .is_some_and(|c| c.contains("Decentralized VMS"))
+        );
+
+        let removed = crate::run(
+            &paths,
+            &["watchlist".into(), "remove".into(), "CSU.TO".into()],
+        )
+        .unwrap();
+        assert_eq!(removed["ok"], true);
+        assert_eq!(removed["data"]["removed"], true);
+        assert!(store::load_watchlist(&paths).unwrap().companies.is_empty());
+
+        let start_err = crate::run(&paths, &["start".into(), "--bogus".into()]).unwrap_err();
+        assert!(start_err.to_string().contains("--background"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_app_snapshot_query_act_roundtrip_over_control_socket() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let sock = std::env::temp_dir().join(format!(
+            "m3-cli-nsh-agent-{}-{}.sock",
+            std::process::id(),
+            store::now_ms()
+        ));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let resp = match req["method"].as_str().unwrap() {
+                    "snapshot" => json!({"id": 1, "result": {"controls": [{"id": "nav-tabs"}]}}),
+                    "query" => json!({"id": 1, "result": {"matches": [req["params"]]}}),
+                    "act" => json!({"id": 1, "result": {"acted": req["params"]}}),
+                    other => json!({"id": 1, "error": {"message": format!("unexpected {other}")}}),
+                };
+                let mut out = serde_json::to_string(&resp).unwrap();
+                out.push('\n');
+                stream.write_all(out.as_bytes()).unwrap();
+            }
+        });
+
+        let snap = execute_app_nsh_agent_at(&sock, "snapshot", json!({}), 5).unwrap();
+        assert_eq!(snap["ok"], true);
+        assert_eq!(snap["data"]["controls"][0]["id"], "nav-tabs");
+
+        let query = execute_app_nsh_agent_at(&sock, "query", json!({"role": "button"}), 5).unwrap();
+        assert_eq!(query["data"]["matches"][0]["role"], "button");
+
+        let act = execute_app_nsh_agent_at(
+            &sock,
+            "act",
+            json!({"id": "nav-tabs", "action": "select", "params": {"tab": "journal"}}),
+            5,
+        )
+        .unwrap();
+        assert_eq!(act["data"]["acted"]["id"], "nav-tabs");
+        assert_eq!(act["data"]["acted"]["params"]["tab"], "journal");
+
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
+    }
 }

@@ -147,11 +147,13 @@ Include `[report:TICKER]`, `[xbrl:TICKER]`, or `[dossier:TICKER]` citations in a
 
 ## 5. Live Desktop Copilot Workflow (`m3_app_*` / `m3 app`)
 
-When the user has `M3.app` open (`m3 app ping` succeeds over `control.sock`), you can act as a calm copilot directly alongside their visual workspace:
+When the user has `M3.app` open (`m3 app ping` succeeds over `control.sock`), or launched headlessly via `m3 start --background` (which sets `NSH_AGENT_BACKGROUND=1` and `M3_NSH_BACKGROUND=1`), you can drive all 24 registered `nsh-agent/0.3` semantic controls directly from CLI without screenshots:
 
-1. **Inspect Context First**: Call `m3_app_state` (or `m3 app state`) to see which tab, company, industry, and Alan canvas state (`Closed | Split | Immersive`, `alan_scope`, `alan_context_pinned`) the user is currently looking at.
-2. **Focus the Canvas**: Call `m3_app_navigate` to open the relevant tab or ticker, then `m3_app_alan` (e.g. `mode: "split"`, `scope: "company:COST"`, `pin: true`) to bring up the unified Alan Canvas without cluttering overview tabs.
+1. **Inspect Context First**: Call `m3_app_state` (or `m3 app state`) or `m3 --json app snapshot` / `m3 --json app query --role <ROLE>` to enumerate the 24 live `nsh-agent/0.3` controls, active tab, company, industry, and Alan canvas state (`Closed | Split | Immersive`, `alan_scope`, `alan_context_pinned`).
+2. **Focus & Act Semantically**: Call `m3_app_navigate` / `m3_app_alan` or `m3 --json app act --id <CONTROL_ID> --action <ACTION> [--params '<JSON>'] [--confirm-token <TOK>]` to act directly on registered semantic controls.
 3. **Visual Verification**: Call `m3_app_screenshot` (or `m3 app screenshot /tmp/m3-window.png`) when you need to verify rendered charts, evidence cards, or layout state visually.
+
+`/mnt/m3` read-only roots also expose durable P0–P8 artifacts under `understanding/`, `valuation_plans/`, `evidence_snapshots/`, `monitor/{conditions,reports}/`, and `today/{reviews,coverage}.json`.
 
 ---
 
@@ -169,6 +171,13 @@ All MCP capabilities are also exposed directly by the `m3` CLI (`--compact` / `-
 m3 --json doctor
 m3 --json report COST --summary
 m3 --json report COST --years 3 --no-provenance
+m3 --json memo read COST
+m3 --json watchlist remove COST
+m3 --json feynman round COST --round 1 --answer "..."
+m3 --json start --background
+m3 --json app snapshot
+m3 --json app query --role button
+m3 --json app act --id <CONTROL_ID> --action <ACTION>
 m3 --json alan status
 m3 --json alan test
 m3 --json alan ask --scope company:COST "Verify Costco moat & bucket [report:COST]" --lang en

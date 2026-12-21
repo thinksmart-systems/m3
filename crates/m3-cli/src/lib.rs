@@ -225,7 +225,10 @@ pub fn run(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value>
         "today" => today_cmd::cmd_today(paths, rest),
         "companion" => companion_cmd::cmd_companion(paths, rest),
         "compare" => compare_cmd::cmd_compare(paths, rest),
-        "start" => cmd_start(paths),
+        "memo" => cmd_memo(paths, rest),
+        "feynman" => cmd_feynman(paths, rest),
+        "watchlist" => cmd_watchlist(paths, rest),
+        "start" => cmd_start(paths, rest),
         _ => anyhow::bail!("unknown command `{sub}`; run 'm3 --help' to see available commands"),
     }
 }
@@ -819,10 +822,17 @@ fn cmd_themes_sync(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json
     }))
 }
 
-fn cmd_start(paths: &WorkspacePaths) -> Result<serde_json::Value> {
+fn cmd_start(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value> {
+    let mut background = false;
+    for arg in args {
+        match arg.as_str() {
+            "--background" => background = true,
+            other => anyhow::bail!("unknown start flag: {other}; usage: m3 start [--background]"),
+        }
+    }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = paths;
+        let _ = (paths, background);
         anyhow::bail!("start is only supported on macOS");
     }
     #[cfg(target_os = "macos")]
@@ -845,18 +855,19 @@ fn cmd_start(paths: &WorkspacePaths) -> Result<serde_json::Value> {
                 installed
             }
         };
-        ensure!(
-            std::process::Command::new("/usr/bin/open")
-                .arg(&app)
-                .status()?
-                .success(),
-            "failed to launch M3.app"
-        );
+        let mut cmd = std::process::Command::new("/usr/bin/open");
+        if background {
+            cmd.arg("-g")
+                .args(["--env", "NSH_AGENT_BACKGROUND=1"])
+                .args(["--env", "M3_NSH_BACKGROUND=1"]);
+        }
+        ensure!(cmd.arg(&app).status()?.success(), "failed to launch M3.app");
         Ok(json!({
             "schema_version": 1,
             "ok": true,
             "data": {
                 "launched": app.display().to_string(),
+                "background": background,
                 "workbench_root": paths.repo_root.display().to_string()
             }
         }))
