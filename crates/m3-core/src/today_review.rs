@@ -1223,12 +1223,24 @@ pub fn build_today_review_from_workspace(
     build_today_review_from_workspace_inner(paths, current_ms, true)
 }
 
+/// Builds a [`TodayReviewQueue`] from the persisted local workspace state without mutating
+/// valuation plans or replaying pending plan-pause writes. Suitable for read-only inspection
+/// surfaces such as `m3_today` in MCP `--read-only` mode.
+pub fn build_today_review_from_workspace_read_only(
+    paths: &WorkspacePaths,
+    current_ms: u64,
+) -> Result<TodayReviewQueue> {
+    build_today_review_from_workspace_inner(paths, current_ms, false)
+}
+
 fn build_today_review_from_workspace_inner(
     paths: &WorkspacePaths,
     current_ms: u64,
     persist_operating_pauses: bool,
 ) -> Result<TodayReviewQueue> {
-    replay_pending_plan_pauses(paths)?;
+    if persist_operating_pauses {
+        replay_pending_plan_pauses(paths)?;
+    }
     let ts = if current_ms == 0 {
         now_ms()
     } else {

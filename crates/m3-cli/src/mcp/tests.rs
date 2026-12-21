@@ -1436,6 +1436,8 @@ fn mcp_report_projections_and_structured_error_codes_work() {
         json!({"ticker": "MCO"}),
     ));
     assert!(!is_err, "m3_monitor_status failed: {mon}");
+    assert_eq!(mon["data"]["evaluation_state"], "unevaluated");
+    assert_eq!(mon["data"]["latest_report"], Value::Null);
     let (is_err, rem) = parse_tool_payload(&call_tool(
         &mut server,
         408,

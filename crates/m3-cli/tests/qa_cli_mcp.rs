@@ -415,3 +415,138 @@ fn qa_step4_mcp_full_capability_and_read_only_contracts() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn qa_mcp_today_read_only_and_monitor_status_evaluation() -> Result<()> {
+    let ws = TempWorkspace::new("today-monitor")?;
+
+    // 1. Before any evaluation, m3_monitor_status reports unevaluated + null latest_report.
+    let pre = run_mcp_session(
+        ws.path(),
+        &["--read-only"],
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"m3_monitor_status","arguments":{"ticker":"COST"}}}"#,
+        ],
+    )?;
+    let pre_text = pre[1]
+        .pointer("/result/content/0/text")
+        .and_then(Value::as_str)
+        .context("missing m3_monitor_status pre content")?;
+    let pre_payload: Value = serde_json::from_str(pre_text)?;
+    assert_eq!(pre_payload["data"]["evaluation_state"], "unevaluated");
+    assert_eq!(pre_payload["data"]["latest_report"], Value::Null);
+
+    // 2. Define + persist a breached operating condition, then save an active waiting plan
+    // so an open operating change exists alongside an unpaused v1 waiting plan.
+    let _ = run_m3_json(
+        ws.path(),
+        &[
+            "monitor",
+            "define",
+            "COST",
+            "--id",
+            "roic_min",
+            "--metric",
+            "roic",
+            "--description",
+            "ROIC floor",
+            "--op",
+            "lt",
+            "--threshold",
+            "15",
+        ],
+    )?;
+    let src_rel = "data/munger/lake/raw/sec/COST_roic.json";
+    let src_abs = ws.path().join(src_rel);
+    fs::create_dir_all(src_abs.parent().unwrap())?;
+    let mut rows = vec![serde_json::json!({
+        "ticker": "COST",
+        "metric": "roic",
+        "fiscal_period": "FY2026",
+        "disclosed_at_date": "2026-02-20",
+        "value": "10",
+        "source_sha256": "",
+        "source_ref": "",
+    })];
+    let payload = serde_json::to_vec_pretty(&serde_json::json!({
+        "ticker": "COST",
+        "disclosures": rows,
+    }))?;
+    fs::write(&src_abs, &payload)?;
+    let sha = m3_core::latent::sha256_hex(&payload);
+    for r in &mut rows {
+        if let Some(obj) = r.as_object_mut() {
+            obj.insert("source_ref".into(), serde_json::json!(src_rel));
+            obj.insert("source_sha256".into(), serde_json::json!(sha));
+        }
+    }
+    let obs_path = ws.path().join("obs.json");
+    fs::write(&obs_path, serde_json::to_vec(&rows)?)?;
+    let check_res = run_m3_json(
+        ws.path(),
+        &[
+            "monitor",
+            "check",
+            "COST",
+            "--input-file",
+            obs_path.to_str().unwrap(),
+        ],
+    )?;
+    assert_eq!(check_res["ok"], true);
+    let _ = run_m3_json(
+        ws.path(),
+        &[
+            "valuation",
+            "save",
+            "COST",
+            "--expected-version",
+            "0",
+            "--scenario",
+            "conservative:3:15",
+            "--willing-price",
+            "39",
+        ],
+    )?;
+
+    // 3. In --read-only MCP mode:
+    //    - m3_monitor_status exposes the persisted breach (`premise_challenged` + `latest_report`).
+    //    - m3_today inspects the queue without persisting a valuation-plan pause.
+    let post = run_mcp_session(
+        ws.path(),
+        &["--read-only"],
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"m3_monitor_status","arguments":{"ticker":"COST"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"m3_today","arguments":{}}}"#,
+        ],
+    )?;
+    let mon_payload: Value = serde_json::from_str(
+        post[1]
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .context("missing m3_monitor_status post content")?,
+    )?;
+    assert_eq!(
+        mon_payload["data"]["evaluation_state"],
+        "premise_challenged"
+    );
+    assert!(mon_payload["data"]["latest_report"]["active_challenges"]["roic_min"].is_object());
+
+    let today_payload: Value = serde_json::from_str(
+        post[2]
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .context("missing m3_today content")?,
+    )?;
+    assert_eq!(today_payload["ok"], true);
+
+    let val = run_m3_json(ws.path(), &["valuation", "show", "COST"])?;
+    assert_eq!(val["data"]["current"]["version"], 1);
+    assert_eq!(
+        val["data"]["current"]["waiting_plan"]["needs_review"],
+        false
+    );
+
+    Ok(())
+}

@@ -1004,9 +1004,17 @@ impl McpServer {
             }
             "m3_today" => {
                 reject_unknown_keys(args, &[])?;
-                Ok(self
-                    .require_workspace()
-                    .and_then(|paths| crate::today_cmd::cmd_today(paths, &["status".into()])))
+                Ok(self.require_workspace().and_then(|paths| {
+                    let queue = m3_core::today_review::build_today_review_from_workspace_read_only(
+                        paths,
+                        m3_core::store::now_ms(),
+                    )?;
+                    Ok(json!({
+                        "schema_version": 1,
+                        "ok": true,
+                        "data": queue,
+                    }))
+                }))
             }
             "m3_evidence_list" => {
                 reject_unknown_keys(args, &["ticker"])?;
@@ -1048,10 +1056,49 @@ impl McpServer {
             "m3_monitor_status" => {
                 reject_unknown_keys(args, &["ticker"])?;
                 let ticker = require_non_empty_string(args, "ticker")?;
-                let cli_args = vec!["list".to_owned(), ticker];
-                Ok(self
-                    .require_workspace()
-                    .and_then(|paths| crate::monitor_cmd::cmd_monitor(paths, &cli_args)))
+                Ok(self.require_workspace().and_then(|paths| {
+                    let parsed = m3_core::Ticker::parse(&ticker)?.into_inner();
+                    let conditions =
+                        m3_core::operating_monitor::list_operating_conditions(paths, &parsed)?;
+                    let latest_report =
+                        m3_core::operating_monitor::load_latest_operating_report(paths, &parsed)?;
+                    let evaluation_state = match latest_report.as_ref() {
+                        None => "unevaluated",
+                        Some(report)
+                            if !report.active_challenges.is_empty()
+                                || report.results.iter().any(|r| {
+                                    matches!(
+                                        r.verdict,
+                                        m3_core::operating_monitor::OperatingConditionVerdict::PremiseChallenged { .. }
+                                    )
+                                }) =>
+                        {
+                            "premise_challenged"
+                        }
+                        Some(report)
+                            if report.results.iter().any(|r| {
+                                matches!(
+                                    r.verdict,
+                                    m3_core::operating_monitor::OperatingConditionVerdict::NeedsManualVerification { .. }
+                                )
+                            }) =>
+                        {
+                            "needs_manual_verification"
+                        }
+                        Some(report) if report.results.is_empty() => "unevaluated",
+                        Some(_) => "intact",
+                    };
+                    Ok(json!({
+                        "schema_version": 1,
+                        "ok": true,
+                        "data": {
+                            "ticker": parsed,
+                            "conditions": conditions,
+                            "evaluation_state": evaluation_state,
+                            "latest_report": latest_report,
+                        }
+                    }))
+                }))
             }
             "m3_compare" => {
                 reject_unknown_keys(
