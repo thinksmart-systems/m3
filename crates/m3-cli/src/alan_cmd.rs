@@ -518,10 +518,38 @@ pub(crate) fn execute_app_nsh_agent_at(
             .unwrap_or_else(|| resp.to_string());
         anyhow::bail!("nsh-agent {method} failed: {msg}");
     }
+    let data = resp.get("result").cloned().unwrap_or(resp);
+    if method == "act"
+        && let Some(first_failed) = data
+            .get("results")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|steps| {
+                steps
+                    .iter()
+                    .find(|s| s.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
+            })
+    {
+        let err_code = first_failed
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("ACTION_FAILED");
+        let err_msg = first_failed
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("nsh-agent act step failed: {err_code}"));
+        return Ok(json!({
+            "schema_version": 1,
+            "ok": false,
+            "error_code": err_code,
+            "error": err_msg,
+            "data": data,
+        }));
+    }
     Ok(json!({
         "schema_version": 1,
         "ok": true,
-        "data": resp.get("result").cloned().unwrap_or(resp),
+        "data": data,
     }))
 }
 
@@ -1206,7 +1234,7 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
 
         let server = std::thread::spawn(move || {
-            for _ in 0..4 {
+            for _ in 0..5 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
@@ -1219,7 +1247,13 @@ mod tests {
                     "query" => json!({"id": 1, "ok": true, "result": {"query": req["params"]}}),
                     "act" => {
                         let steps = req["params"]["steps"].as_array().expect("steps array");
-                        json!({"id": 1, "ok": true, "result": {"results": [{"ok": true, "step": steps[0]}]}})
+                        if steps[0].get("confirmToken").is_none()
+                            && steps[0]["ref"] == "Move Company Circle Tier"
+                        {
+                            json!({"id": 1, "ok": true, "result": {"results": [{"ok": false, "error": "ConfirmationRequired", "confirmToken": "minted-tok"}]}})
+                        } else {
+                            json!({"id": 1, "ok": true, "result": {"results": [{"ok": true, "step": steps[0]}]}})
+                        }
                     }
                     "fail" => json!({"id": 1, "ok": false, "error": "control not found"}),
                     other => json!({"id": 1, "ok": false, "error": format!("unexpected {other}")}),
@@ -1258,9 +1292,27 @@ mod tests {
             5,
         )
         .unwrap();
+        assert_eq!(act["ok"], true);
         assert_eq!(act["data"]["results"][0]["step"]["ref"], "Workspace Tabs");
         assert_eq!(act["data"]["results"][0]["step"]["args"][0], "universe");
         assert_eq!(act["data"]["results"][0]["step"]["confirmToken"], "tok-1");
+
+        let gated = execute_app_nsh_agent_at(
+            &sock,
+            "act",
+            json!({
+                "steps": [{
+                    "ref": "Move Company Circle Tier",
+                    "action": "setValue",
+                    "args": ["core"]
+                }]
+            }),
+            5,
+        )
+        .unwrap();
+        assert_eq!(gated["ok"], false);
+        assert_eq!(gated["error_code"], "ConfirmationRequired");
+        assert_eq!(gated["data"]["results"][0]["confirmToken"], "minted-tok");
 
         let fail = execute_app_nsh_agent_at(&sock, "fail", json!({}), 5).unwrap_err();
         assert!(fail.to_string().contains("control not found"));
