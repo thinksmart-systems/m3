@@ -780,14 +780,19 @@ fn sync_price_episodes(
     paths: &WorkspacePaths,
     observations: &[PriceEpisodeObservation],
     current_ms: u64,
+    persist: bool,
 ) -> Result<TodayReviewLedger> {
-    let ledger = load_today_review_ledger(paths)?;
+    let mut ledger = load_today_review_ledger(paths)?;
     if observations.is_empty() {
         return Ok(ledger);
     }
     let mut probe = ledger.price_episodes.clone();
     if !apply_price_episode_observations(&mut probe, &ledger.resolutions, observations, current_ms)
     {
+        return Ok(ledger);
+    }
+    if !persist {
+        ledger.price_episodes = probe;
         return Ok(ledger);
     }
     with_today_reviews_lock(paths, || {
@@ -810,6 +815,14 @@ fn sync_price_episodes(
 pub fn build_today_review_queue(
     paths: &WorkspacePaths,
     input: &TodayReviewInput,
+) -> Result<TodayReviewQueue> {
+    build_today_review_queue_inner(paths, input, true)
+}
+
+fn build_today_review_queue_inner(
+    paths: &WorkspacePaths,
+    input: &TodayReviewInput,
+    persist: bool,
 ) -> Result<TodayReviewQueue> {
     let current_ms = if input.now_ms == 0 {
         now_ms()
@@ -867,7 +880,7 @@ pub fn build_today_review_queue(
         }
         plan_statuses.insert(ticker.clone(), status);
     }
-    let ledger = sync_price_episodes(paths, &observations, current_ms)?;
+    let ledger = sync_price_episodes(paths, &observations, current_ms, persist)?;
 
     let mut dedup_items: BTreeMap<String, TodayReviewItem> = BTreeMap::new();
     let mut open_operating_change_tickers: BTreeSet<String> = BTreeSet::new();
@@ -1444,7 +1457,7 @@ fn build_today_review_from_workspace_inner(
         company_coverage: Some(company_cov),
         ..TodayReviewInput::default()
     };
-    let queue = build_today_review_queue(paths, &input)?;
+    let queue = build_today_review_queue_inner(paths, &input, persist_operating_pauses)?;
     if !persist_operating_pauses {
         return Ok(queue);
     }

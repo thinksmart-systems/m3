@@ -547,6 +547,10 @@ fn qa_mcp_today_read_only_and_monitor_status_evaluation() -> Result<()> {
         val["data"]["current"]["waiting_plan"]["needs_review"],
         false
     );
+    assert!(
+        !ws.path().join("workbench/today_reviews.json").exists(),
+        "read-only m3_today must not persist workbench/today_reviews.json"
+    );
 
     Ok(())
 }
