@@ -183,56 +183,6 @@ pub mod serde_decimal_opt {
     }
 }
 
-/// Serializes optional derived currency / per-share `Decimal` values rounded to 2 decimal places
-/// (banker's rounding, trailing zeros stripped) while deserializing arbitrary exact decimals.
-pub mod serde_decimal_opt_dp2 {
-    use super::serde_decimal_opt;
-    use rust_decimal::Decimal;
-    use serde::{Deserializer, Serializer};
-
-    pub fn serialize<S>(value: &Option<Decimal>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match value {
-            Some(v) => serializer.serialize_str(&v.round_dp(2).normalize().to_string()),
-            None => serializer.serialize_none(),
-        }
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Decimal>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        serde_decimal_opt::deserialize(deserializer)
-    }
-}
-
-/// Serializes optional derived ratio / percentage `Decimal` values rounded to 4 decimal places
-/// (banker's rounding, trailing zeros stripped) while deserializing arbitrary exact decimals.
-pub mod serde_decimal_opt_dp4 {
-    use super::serde_decimal_opt;
-    use rust_decimal::Decimal;
-    use serde::{Deserializer, Serializer};
-
-    pub fn serialize<S>(value: &Option<Decimal>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match value {
-            Some(v) => serializer.serialize_str(&v.round_dp(4).normalize().to_string()),
-            None => serializer.serialize_none(),
-        }
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Decimal>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        serde_decimal_opt::deserialize(deserializer)
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Bucket {
@@ -566,19 +516,19 @@ pub struct AnnualMetricRow {
     pub revenue: Decimal,
     #[serde(with = "serde_decimal")]
     pub gross_profit: Decimal,
-    #[serde(default, with = "serde_decimal_opt_dp4")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub gross_margin_pct: Option<Decimal>,
     #[serde(with = "serde_decimal")]
     pub ebit: Decimal,
-    #[serde(default, with = "serde_decimal_opt_dp2")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub nopat: Option<Decimal>,
     #[serde(default, with = "serde_decimal_opt")]
     pub invested_capital: Option<Decimal>,
-    #[serde(default, with = "serde_decimal_opt_dp4")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub roic_pct: Option<Decimal>,
     #[serde(default)]
     pub roic_note: Option<String>,
-    #[serde(default, with = "serde_decimal_opt_dp4")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub roic_total_capital_pct: Option<Decimal>,
     #[serde(with = "serde_decimal")]
     pub ocf: Decimal,
@@ -590,7 +540,7 @@ pub struct AnnualMetricRow {
     pub sbc: Option<Decimal>,
     #[serde(default, with = "serde_decimal_opt")]
     pub strict_owner_earnings: Option<Decimal>,
-    #[serde(default, with = "serde_decimal_opt_dp4")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub sbc_to_ocf_pct: Option<Decimal>,
     #[serde(default, with = "serde_decimal_opt")]
     pub buybacks: Option<Decimal>,
@@ -666,41 +616,41 @@ pub struct ValuationSnapshot {
     pub strict_owner_earnings: Option<Decimal>,
     #[serde(with = "serde_decimal")]
     pub shares_basis: Decimal,
-    #[serde(default, with = "serde_decimal_opt_dp2")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub owner_earnings_per_share: Option<Decimal>,
     #[serde(default, with = "serde_decimal_opt")]
     pub market_cap: Option<Decimal>,
     #[serde(default, with = "serde_decimal_opt")]
     pub enterprise_value: Option<Decimal>,
-    #[serde(default, with = "serde_decimal_opt_dp4")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub strict_fcf_yield_mcap_pct: Option<Decimal>,
-    #[serde(default, with = "serde_decimal_opt_dp4")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub strict_fcf_yield_ev_pct: Option<Decimal>,
-    #[serde(default, with = "serde_decimal_opt_dp2")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub fair_value_low: Option<Decimal>,
-    #[serde(default, with = "serde_decimal_opt_dp2")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub fair_value_high: Option<Decimal>,
-    #[serde(default, with = "serde_decimal_opt_dp2")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub strike_price: Option<Decimal>,
-    #[serde(default, with = "serde_decimal_opt_dp4")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub distance_to_strike_pct: Option<Decimal>,
-    #[serde(default, with = "serde_decimal_opt_dp4")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub implied_growth_for_target_pct: Option<Decimal>,
-    #[serde(default, with = "serde_decimal_opt_dp4")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub expected_total_return_pct: Option<Decimal>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SandboxResult {
-    #[serde(default, with = "serde_decimal_opt_dp2")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub fair_value: Option<Decimal>,
-    #[serde(default, with = "serde_decimal_opt_dp4")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub distance_to_strike_pct: Option<Decimal>,
-    #[serde(default, with = "serde_decimal_opt_dp4")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub strict_fcf_yield_pct: Option<Decimal>,
-    #[serde(default, with = "serde_decimal_opt_dp4")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub implied_growth_for_target_pct: Option<Decimal>,
-    #[serde(default, with = "serde_decimal_opt_dp4")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub expected_total_return_pct: Option<Decimal>,
 }
 
@@ -730,21 +680,21 @@ pub struct MungerReport {
     pub ttm_row: Option<AnnualMetricRow>,
     #[serde(default)]
     pub latest_ytd: Option<YtdPeriodFinancials>,
-    #[serde(default, with = "serde_decimal_opt_dp4")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub roic_5y_avg_pct: Option<Decimal>,
-    #[serde(default, with = "serde_decimal_opt_dp4")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub roic_5y_stddev_pct: Option<Decimal>,
-    #[serde(default, with = "serde_decimal_opt_dp4")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub gross_margin_5y_avg_pct: Option<Decimal>,
-    #[serde(default, with = "serde_decimal_opt_dp4")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub gross_margin_5y_stddev_pct: Option<Decimal>,
-    #[serde(default, with = "serde_decimal_opt_dp4")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub share_change_3y_pct: Option<Decimal>,
-    #[serde(default, with = "serde_decimal_opt_dp4")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub share_change_5y_pct: Option<Decimal>,
     #[serde(default, with = "serde_decimal_opt")]
     pub net_debt: Option<Decimal>,
-    #[serde(default, with = "serde_decimal_opt_dp4")]
+    #[serde(default, with = "serde_decimal_opt")]
     pub net_debt_to_owner_earnings: Option<Decimal>,
     #[serde(default)]
     pub fy_valuation: Option<ValuationSnapshot>,
@@ -775,6 +725,55 @@ impl MungerReport {
     pub fn net_debt_money(&self) -> Result<Option<Money>, DomainTypeError> {
         let currency = self.typed_currency()?;
         Ok(self.net_debt.map(|d| Money::new(d, currency)))
+    }
+
+    /// Rounds derived display ratios (to 4 dp) and derived currency / per-share outputs (to 2 dp)
+    /// in place for CLI/MCP response projections without mutating cached `computed/*.json`
+    /// precision or raw XBRL amounts.
+    pub fn round_for_display(&mut self) {
+        let round_opt = |v: &mut Option<Decimal>, dp: u32| {
+            if let Some(d) = v {
+                *d = d.round_dp(dp).normalize();
+            }
+        };
+        let round_row = |row: &mut AnnualMetricRow| {
+            round_opt(&mut row.gross_margin_pct, 4);
+            round_opt(&mut row.nopat, 2);
+            round_opt(&mut row.roic_pct, 4);
+            round_opt(&mut row.roic_total_capital_pct, 4);
+            round_opt(&mut row.sbc_to_ocf_pct, 4);
+        };
+        for row in &mut self.annual_rows {
+            round_row(row);
+        }
+        if let Some(ttm) = &mut self.ttm_row {
+            round_row(ttm);
+        }
+        round_opt(&mut self.roic_5y_avg_pct, 4);
+        round_opt(&mut self.roic_5y_stddev_pct, 4);
+        round_opt(&mut self.gross_margin_5y_avg_pct, 4);
+        round_opt(&mut self.gross_margin_5y_stddev_pct, 4);
+        round_opt(&mut self.share_change_3y_pct, 4);
+        round_opt(&mut self.share_change_5y_pct, 4);
+        round_opt(&mut self.net_debt_to_owner_earnings, 4);
+
+        let round_val = |val: &mut ValuationSnapshot| {
+            round_opt(&mut val.owner_earnings_per_share, 2);
+            round_opt(&mut val.strict_fcf_yield_mcap_pct, 4);
+            round_opt(&mut val.strict_fcf_yield_ev_pct, 4);
+            round_opt(&mut val.fair_value_low, 2);
+            round_opt(&mut val.fair_value_high, 2);
+            round_opt(&mut val.strike_price, 2);
+            round_opt(&mut val.distance_to_strike_pct, 4);
+            round_opt(&mut val.implied_growth_for_target_pct, 4);
+            round_opt(&mut val.expected_total_return_pct, 4);
+        };
+        if let Some(fy) = &mut self.fy_valuation {
+            round_val(fy);
+        }
+        if let Some(ttm) = &mut self.ttm_valuation {
+            round_val(ttm);
+        }
     }
 }
 

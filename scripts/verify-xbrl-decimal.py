@@ -19,7 +19,7 @@ import json
 import subprocess
 import sys
 from datetime import date
-from decimal import Decimal, ROUND_HALF_EVEN, getcontext
+from decimal import Decimal, getcontext
 from pathlib import Path
 
 getcontext().prec = 28
@@ -30,25 +30,6 @@ ONE = Decimal("1")
 MAX_TAX_RATE = Decimal("0.35")
 DEFAULT_TAX_RATE = Decimal("0.21")
 RATIO_TOL = Decimal("1e-12")
-DP2_QUANT = Decimal("0.01")
-DP4_QUANT = Decimal("0.0001")
-
-
-def check_rounded(
-    name: str,
-    expected: Decimal | None,
-    actual: Decimal | None,
-    quant: Decimal,
-    errors: list[str],
-) -> None:
-    if expected is None and actual is None:
-        return
-    if expected is None or actual is None:
-        errors.append(f"[ROUNDED] {name}: expected {expected}, got {actual}")
-        return
-    expected_q = expected.quantize(quant, rounding=ROUND_HALF_EVEN)
-    if expected_q != actual:
-        errors.append(f"[ROUNDED] {name}: expected {expected_q} (from {expected}), got {actual}")
 
 
 def d(val: str | int | None) -> Decimal | None:
@@ -250,10 +231,8 @@ def verify_row(prefix: str, expected: dict[str, Decimal | None], actual: dict, e
     for key in ("fcf", "strict_owner_earnings", "invested_capital", "net_debt"):
         check_exact(f"{prefix}.{key}", expected[key], d(actual.get(key)), errors)
         checked += 1
-    check_rounded(f"{prefix}.nopat", expected["nopat"], d(actual.get("nopat")), DP2_QUANT, errors)
-    checked += 1
-    for key in ("gross_margin_pct", "roic_pct", "roic_total_capital_pct", "sbc_to_ocf_pct"):
-        check_rounded(f"{prefix}.{key}", expected[key], d(actual.get(key)), DP4_QUANT, errors)
+    for key in ("gross_margin_pct", "nopat", "roic_pct", "roic_total_capital_pct", "sbc_to_ocf_pct"):
+        check_close(f"{prefix}.{key}", expected[key], d(actual.get(key)), errors)
         checked += 1
     return checked
 
@@ -263,17 +242,18 @@ def verify_valuation(prefix: str, expected: dict[str, Decimal | None], actual: d
     for key in ("strict_owner_earnings", "market_cap", "enterprise_value"):
         check_exact(f"{prefix}.{key}", expected[key], d(actual.get(key)), errors)
         checked += 1
-    for key in ("owner_earnings_per_share", "fair_value_low", "fair_value_high", "strike_price"):
-        check_rounded(f"{prefix}.{key}", expected[key], d(actual.get(key)), DP2_QUANT, errors)
-        checked += 1
     for key in (
+        "owner_earnings_per_share",
         "strict_fcf_yield_mcap_pct",
         "strict_fcf_yield_ev_pct",
+        "fair_value_low",
+        "fair_value_high",
+        "strike_price",
         "distance_to_strike_pct",
         "implied_growth_for_target_pct",
         "expected_total_return_pct",
     ):
-        check_rounded(f"{prefix}.{key}", expected[key], d(actual.get(key)), DP4_QUANT, errors)
+        check_close(f"{prefix}.{key}", expected[key], d(actual.get(key)), errors)
         checked += 1
     return checked
 
@@ -315,10 +295,10 @@ def main() -> int:
     gm_vals = [c["gross_margin_pct"] for c in computed_annuals[-5:] if c["gross_margin_pct"] is not None]
     roic_mean, roic_std = mean_and_stddev(roic_vals)
     gm_mean, gm_std = mean_and_stddev(gm_vals)
-    check_rounded("roic_5y_avg_pct", roic_mean, d(report.get("roic_5y_avg_pct")), DP4_QUANT, errors)
-    check_rounded("roic_5y_stddev_pct", roic_std, d(report.get("roic_5y_stddev_pct")), DP4_QUANT, errors)
-    check_rounded("gross_margin_5y_avg_pct", gm_mean, d(report.get("gross_margin_5y_avg_pct")), DP4_QUANT, errors)
-    check_rounded("gross_margin_5y_stddev_pct", gm_std, d(report.get("gross_margin_5y_stddev_pct")), DP4_QUANT, errors)
+    check_close("roic_5y_avg_pct", roic_mean, d(report.get("roic_5y_avg_pct")), errors)
+    check_close("roic_5y_stddev_pct", roic_std, d(report.get("roic_5y_stddev_pct")), errors)
+    check_close("gross_margin_5y_avg_pct", gm_mean, d(report.get("gross_margin_5y_avg_pct")), errors)
+    check_close("gross_margin_5y_stddev_pct", gm_std, d(report.get("gross_margin_5y_stddev_pct")), errors)
     checks += 4
 
     price = Decimal(fixture["price"]["price"])
@@ -346,11 +326,11 @@ def main() -> int:
     sb_imp = sb_target - sb_yield
     sb_ret = sb_yield + sb_growth
 
-    check_rounded("sandbox.fair_value", sb_fv, d(sandbox.get("fair_value")), DP2_QUANT, errors)
-    check_rounded("sandbox.distance_to_strike_pct", sb_dist, d(sandbox.get("distance_to_strike_pct")), DP4_QUANT, errors)
-    check_rounded("sandbox.strict_fcf_yield_pct", sb_yield, d(sandbox.get("strict_fcf_yield_pct")), DP4_QUANT, errors)
-    check_rounded("sandbox.implied_growth_for_target_pct", sb_imp, d(sandbox.get("implied_growth_for_target_pct")), DP4_QUANT, errors)
-    check_rounded("sandbox.expected_total_return_pct", sb_ret, d(sandbox.get("expected_total_return_pct")), DP4_QUANT, errors)
+    check_exact("sandbox.fair_value", sb_fv, d(sandbox.get("fair_value")), errors)
+    check_close("sandbox.distance_to_strike_pct", sb_dist, d(sandbox.get("distance_to_strike_pct")), errors)
+    check_close("sandbox.strict_fcf_yield_pct", sb_yield, d(sandbox.get("strict_fcf_yield_pct")), errors)
+    check_close("sandbox.implied_growth_for_target_pct", sb_imp, d(sandbox.get("implied_growth_for_target_pct")), errors)
+    check_close("sandbox.expected_total_return_pct", sb_ret, d(sandbox.get("expected_total_return_pct")), errors)
     checks += 5
 
     if errors:

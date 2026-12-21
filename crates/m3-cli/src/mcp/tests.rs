@@ -1382,12 +1382,23 @@ fn mcp_report_projections_and_structured_error_codes_work() {
         Some(0)
     );
 
-    // 4. CLI `m3 report MCO --summary` matches MCP summary contract.
+    // 4. CLI `m3 report MCO --summary` matches MCP summary contract and rounds derived ratios.
     let cli_summary =
         crate::run(&paths, &["report".into(), "MCO".into(), "--summary".into()]).unwrap();
     assert_eq!(cli_summary["ok"], true);
     assert_eq!(cli_summary["data"]["ticker"], "MCO");
     assert!(cli_summary["data"].get("annual_rows").is_none());
+    for field in [
+        "roic_5y_avg_pct",
+        "gross_margin_5y_avg_pct",
+        "net_debt_to_owner_earnings",
+    ] {
+        if let Some(val) = cli_summary["data"][field].as_str()
+            && let Some((_, frac)) = val.split_once('.')
+        {
+            assert!(frac.len() <= 4, "{field} not rounded to <=4dp: {val}");
+        }
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

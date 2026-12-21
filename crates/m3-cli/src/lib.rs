@@ -369,6 +369,7 @@ pub(crate) fn execute_report(
     }
     report.status = derive_report_status(&report, report.price.is_some());
     report.schema_version = 1;
+    report.round_for_display();
 
     if let Some(years) = opts.years
         && report.annual_rows.len() > years
