@@ -1116,6 +1116,18 @@ fn feynman_graduation_gate_blocks_core_and_paper_buy_until_verified() {
     assert!(direct_err.downcast_ref::<FeynmanGateError>().is_some());
     assert_eq!(load_watchlist(&paths).unwrap().companies.len(), 1);
 
+    // Moving an existing company into Core via `update_company_bucket` also fails closed.
+    let bucket_err = update_company_bucket(&paths, "CSU.TO", Bucket::Core)
+        .expect_err("unverified update_company_bucket to Core must be blocked");
+    let bucket_gate = bucket_err
+        .downcast_ref::<FeynmanGateError>()
+        .expect("update_company_bucket error must be typed FeynmanGateError");
+    assert_eq!(bucket_gate.code(), FEYNMAN_GATE_ERROR_CODE);
+    assert_eq!(
+        load_watchlist(&paths).unwrap().companies[0].bucket,
+        Bucket::Watch
+    );
+
     // Journal Wait succeeds, while PaperBuy fails closed without Feynman verification.
     let wait_entry = record_journal_entry(
         &paths,
@@ -1179,6 +1191,10 @@ fn feynman_graduation_gate_blocks_core_and_paper_buy_until_verified() {
     .unwrap();
     let promoted = add_or_update_company(&paths, "CSU.TO", Bucket::Core, None, None, None).unwrap();
     assert_eq!(promoted.bucket, Bucket::Core);
+    let moved_back = update_company_bucket(&paths, "CSU.TO", Bucket::Watch).unwrap();
+    assert_eq!(moved_back.bucket, Bucket::Watch);
+    let re_promoted = update_company_bucket(&paths, "CSU.TO", Bucket::Core).unwrap();
+    assert_eq!(re_promoted.bucket, Bucket::Core);
     let verified_buy = record_journal_entry(
         &paths,
         "CSU.TO",

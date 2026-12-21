@@ -188,11 +188,24 @@ pub fn update_company_bucket(
     ticker: &str,
     bucket: Bucket,
 ) -> Result<MungerReport> {
+    update_company_bucket_with_gate(paths, ticker, bucket, FeynmanGatePolicy::Enforce)
+}
+
+pub fn update_company_bucket_with_gate(
+    paths: &WorkspacePaths,
+    ticker: &str,
+    bucket: Bucket,
+    gate: FeynmanGatePolicy,
+) -> Result<MungerReport> {
+    let upper = ticker.trim().to_ascii_uppercase();
+    if bucket == Bucket::Core {
+        enforce_feynman_graduation_gate(paths, &upper, "watchlist_core", gate)?;
+    }
     let mut wl = load_watchlist(paths)?;
     let company = wl
         .companies
         .iter_mut()
-        .find(|c| c.ticker.eq_ignore_ascii_case(ticker))
+        .find(|c| c.ticker.eq_ignore_ascii_case(&upper))
         .with_context(|| format!("观察池中不存在 {ticker}"))?;
     company.bucket = bucket;
     save_watchlist(paths, &wl)?;

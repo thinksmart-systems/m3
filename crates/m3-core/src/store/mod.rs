@@ -502,5 +502,5 @@ pub use sync::{
     add_or_update_company_with_cik, add_or_update_company_with_cik_and_gate,
     load_or_compute_reports, load_or_recompute_ticker, recompute_ticker, record_journal_entry,
     record_journal_entry_with_gate, remove_company_from_watchlist, sync_all,
-    update_company_assumptions, update_company_bucket,
+    update_company_assumptions, update_company_bucket, update_company_bucket_with_gate,
 };
