@@ -433,3 +433,83 @@ async fn lake_query_only_policy_allows_queries_and_denies_draft_mutations() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn mnt_m3_exposes_p0_p8_artifacts_read_only_and_rejects_writes() {
+    let (dir, paths) = temp_workspace("p0_p8_roots");
+    std::fs::create_dir_all(crate::understanding::understanding_dir(&paths)).unwrap();
+    std::fs::write(
+        crate::understanding::understanding_dir(&paths).join("AAPL.json"),
+        r#"{"ticker":"AAPL","state":"confirmed"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(crate::valuation_plan::valuation_plans_dir(&paths)).unwrap();
+    std::fs::write(
+        crate::valuation_plan::valuation_plans_dir(&paths).join("AAPL.json"),
+        r#"{"ticker":"AAPL","current_version":1}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(crate::evidence_snapshot::evidence_snapshots_dir(&paths)).unwrap();
+    std::fs::write(
+        crate::evidence_snapshot::evidence_snapshots_dir(&paths).join("snap-1.json"),
+        r#"{"snapshot_id":"snap-1"}"#,
+    )
+    .unwrap();
+    let monitor_reports = paths
+        .workbench_dir
+        .join("operating_conditions")
+        .join("reports");
+    std::fs::create_dir_all(&monitor_reports).unwrap();
+    std::fs::write(
+        paths
+            .workbench_dir
+            .join("operating_conditions")
+            .join("AAPL.json"),
+        r#"[{"id":"c1"}]"#,
+    )
+    .unwrap();
+    std::fs::write(
+        monitor_reports.join("AAPL.json"),
+        r#"{"ticker":"AAPL","status":"ok"}"#,
+    )
+    .unwrap();
+    let reviews_path = crate::today_review::today_reviews_path(&paths);
+    if let Some(parent) = reviews_path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&reviews_path, r#"{"entries":[]}"#).unwrap();
+    let cov_path = crate::today_review::today_coverage_path(&paths);
+    if let Some(parent) = cov_path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&cov_path, r#"{"records":[]}"#).unwrap();
+
+    let fs = M3WorkbenchFs::new(paths);
+    for (idx, path) in [
+        vec!["understanding", "AAPL.json"],
+        vec!["valuation_plans", "AAPL.json"],
+        vec!["evidence_snapshots", "snap-1.json"],
+        vec!["monitor", "conditions", "AAPL.json"],
+        vec!["monitor", "reports", "AAPL.json"],
+        vec!["today", "reviews.json"],
+        vec!["today", "coverage.json"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let owned: Vec<String> = path.iter().map(|s| (*s).to_string()).collect();
+        let fid = Fid(700 + idx as u64);
+        fs.walk(Fid::ROOT, fid, &owned).await.unwrap();
+        assert_eq!(
+            fs.open(fid, OpenMode::ReadWrite).await,
+            Err(ErrorCode::NoAccess),
+            "expected ReadOnly NoAccess on {owned:?}"
+        );
+        fs.open(fid, OpenMode::Read).await.unwrap();
+        let bytes = fs.read(fid, 0, 4096).await.unwrap();
+        assert!(!bytes.is_empty(), "expected non-empty read on {owned:?}");
+        fs.clunk(fid).await.unwrap();
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
+}
