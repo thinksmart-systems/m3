@@ -45,7 +45,9 @@ Seed `$QA_WS` by copying read-only baseline fixtures (`COST.json` computed repor
 ```bash
 mkdir -p "$QA_WS/workbench/dossiers" "$QA_WS/workbench/memos" "$QA_WS/workbench/industries" "$QA_WS/data/munger/computed"
 
-cp "$REPO/data/munger/computed/COST.json" "$QA_WS/data/munger/computed/COST.json"
+# Copy cached computed report only if present in your local checkout (clean clones do not track `data/`);
+# otherwise generate it cleanly via `$M3_BIN --json report COST` after seeding `watchlist.json`.
+[ -f "$REPO/data/munger/computed/COST.json" ] && cp "$REPO/data/munger/computed/COST.json" "$QA_WS/data/munger/computed/COST.json" || true
 cp "$REPO/workbench/dossiers/COST.json" "$QA_WS/workbench/dossiers/COST.json"
 cp "$REPO/workbench/journal.json" "$QA_WS/workbench/journal.json"
 

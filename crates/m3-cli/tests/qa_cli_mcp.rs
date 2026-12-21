@@ -304,7 +304,7 @@ fn qa_step4_mcp_full_capability_and_read_only_contracts() -> Result<()> {
         .pointer("/result/tools")
         .and_then(Value::as_array)
         .context("missing tools/list result.tools")?;
-    assert_eq!(tools.len(), 40, "default MCP mode must expose 40 tools");
+    assert_eq!(tools.len(), 50, "default MCP mode must expose 50 tools");
 
     let readonly_count = tools
         .iter()
@@ -330,8 +330,8 @@ fn qa_step4_mcp_full_capability_and_read_only_contracts() -> Result<()> {
                 != Some(false)
         })
         .count();
-    assert_eq!(readonly_count, 24, "expected 24 readOnlyHint=true tools");
-    assert_eq!(action_count, 16, "expected 16 readOnlyHint=false tools");
+    assert_eq!(readonly_count, 32, "expected 32 readOnlyHint=true tools");
+    assert_eq!(action_count, 18, "expected 18 readOnlyHint=false tools");
     assert_eq!(
         destructive_count, 0,
         "all tools must have destructiveHint=false"
@@ -395,7 +395,7 @@ fn qa_step4_mcp_full_capability_and_read_only_contracts() -> Result<()> {
         .pointer("/result/tools")
         .and_then(Value::as_array)
         .context("missing read-only tools/list result.tools")?;
-    assert_eq!(ro_tools.len(), 24, "--read-only mode must expose 24 tools");
+    assert_eq!(ro_tools.len(), 32, "--read-only mode must expose 32 tools");
     assert!(
         ro_tools.iter().all(|t| {
             t.pointer("/annotations/readOnlyHint")

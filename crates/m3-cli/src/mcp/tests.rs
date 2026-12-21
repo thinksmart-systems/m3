@@ -378,12 +378,21 @@ fn mcp_initialize_ping_notification_and_tools_list() {
         "m3_events_list",
         "m3_research_status",
         "m3_app_state",
+        "m3_today",
+        "m3_evidence_list",
+        "m3_understanding_show",
+        "m3_valuation_show",
+        "m3_monitor_status",
+        "m3_compare",
+        "m3_app_snapshot",
+        "m3_app_query",
     ];
     let expected_actions = [
         "m3_alan_test",
         "m3_alan_ask",
         "m3_alan_session_clear",
         "m3_watchlist_add",
+        "m3_watchlist_remove",
         "m3_sync",
         "m3_inbox_triage",
         "m3_journal_record",
@@ -396,6 +405,7 @@ fn mcp_initialize_ping_notification_and_tools_list() {
         "m3_app_alan",
         "m3_app_action",
         "m3_app_screenshot",
+        "m3_app_act",
     ];
     assert_eq!(
         tools.len(),
@@ -432,8 +442,10 @@ fn mcp_initialize_ping_notification_and_tools_list() {
     }
     for blocked_name in [
         "m3_watchlist_add",
+        "m3_watchlist_remove",
         "m3_alan_ask",
         "m3_app_navigate",
+        "m3_app_act",
         "m3_journal_record",
     ] {
         let blocked = call_tool(&mut ro_server, 4, blocked_name, json!({}));
@@ -696,7 +708,7 @@ fn mcp_stdio_roundtrip_over_cursor_and_vec() {
 
     let r3: Value = serde_json::from_str(lines[2]).unwrap();
     assert_eq!(r3["id"], 3);
-    assert_eq!(r3["result"]["tools"].as_array().unwrap().len(), 40);
+    assert_eq!(r3["result"]["tools"].as_array().unwrap().len(), 50);
 
     let r4: Value = serde_json::from_str(lines[3]).unwrap();
     assert_eq!(r4["id"], 4);
@@ -1399,6 +1411,39 @@ fn mcp_report_projections_and_structured_error_codes_work() {
             assert!(frac.len() <= 4, "{field} not rounded to <=4dp: {val}");
         }
     }
+
+    // 5. P0-P8 read-only MCP tools & m3_watchlist_remove execute cleanly.
+    let (is_err, today) = parse_tool_payload(&call_tool(&mut server, 404, "m3_today", json!({})));
+    assert!(!is_err, "m3_today failed: {today}");
+    let (is_err, ev) = parse_tool_payload(&call_tool(
+        &mut server,
+        405,
+        "m3_evidence_list",
+        json!({"ticker": "MCO"}),
+    ));
+    assert!(!is_err, "m3_evidence_list failed: {ev}");
+    let (is_err, und) = parse_tool_payload(&call_tool(
+        &mut server,
+        406,
+        "m3_understanding_show",
+        json!({"ticker": "MCO"}),
+    ));
+    assert!(!is_err, "m3_understanding_show failed: {und}");
+    let (is_err, mon) = parse_tool_payload(&call_tool(
+        &mut server,
+        407,
+        "m3_monitor_status",
+        json!({"ticker": "MCO"}),
+    ));
+    assert!(!is_err, "m3_monitor_status failed: {mon}");
+    let (is_err, rem) = parse_tool_payload(&call_tool(
+        &mut server,
+        408,
+        "m3_watchlist_remove",
+        json!({"ticker": "MCO"}),
+    ));
+    assert!(!is_err, "m3_watchlist_remove failed: {rem}");
+    assert_eq!(rem["data"]["removed"], true);
 
     let _ = fs::remove_dir_all(&dir);
 }
