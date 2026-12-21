@@ -2,8 +2,8 @@ use crate::{
     DEFAULT_ALAN_TIMEOUT_SECS, MAX_ALAN_TIMEOUT_SECS, MAX_APP_TIMEOUT_SECS,
     MAX_BRIEFING_LIST_LIMIT, MAX_FILTER_METRIC, MAX_L1_LIST_LIMIT, MAX_MIN_YEARS, MAX_PEERS_LIMIT,
     MAX_RESEARCH_STATUS_LIMIT, MAX_SCREEN_LIMIT, MAX_SIMILAR_LIMIT, MAX_TRIAGE_LIMIT,
-    MIN_FILTER_METRIC, cmd_budget_status, cmd_doctor_for_workspace, cmd_dossier, cmd_report,
-    cmd_status, cmd_storage_with_updater, cmd_themes_list, cmd_universe_status, execute_alan_ask,
+    MIN_FILTER_METRIC, cmd_budget_status, cmd_doctor_for_workspace, cmd_dossier, cmd_status,
+    cmd_storage_with_updater, cmd_themes_list, cmd_universe_status, execute_alan_ask,
     execute_alan_session_clear, execute_alan_session_show, execute_alan_status, execute_alan_test,
     execute_app_control_at, execute_briefing_latest, execute_briefing_list, execute_briefing_run,
     execute_events_list, execute_falsification_update, execute_feynman_round, execute_inbox_list,
@@ -383,11 +383,19 @@ impl McpServer {
                 ))
             }
             "m3_report" => {
-                reject_unknown_keys(args, &["ticker"])?;
+                reject_unknown_keys(args, &["ticker", "summary", "years", "no_provenance"])?;
                 let ticker = require_non_empty_string(args, "ticker")?;
+                let summary = optional_bool(args, "summary")?.unwrap_or(false);
+                let years = optional_usize_range(args, "years", 1, 50)?;
+                let no_provenance = optional_bool(args, "no_provenance")?.unwrap_or(false);
+                let opts = crate::ReportOptions {
+                    summary,
+                    years,
+                    no_provenance,
+                };
                 Ok(self
                     .require_workspace()
-                    .and_then(|paths| cmd_report(paths, &[ticker])))
+                    .and_then(|paths| crate::execute_report(paths, &ticker, opts)))
             }
             "m3_dossier" => {
                 reject_unknown_keys(args, &["ticker"])?;

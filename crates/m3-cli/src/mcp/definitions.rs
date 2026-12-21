@@ -88,7 +88,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "m3_report",
-            "Compute and return the deterministic Charlie Calculator MungerReport (rust_decimal ROIC, Strict Owner Earnings = OCF - CapEx - SBC, reverse valuation, Strike Price, warnings, and XBRL provenance) for a watchlist ticker.",
+            "Compute and return the deterministic Charlie Calculator MungerReport (rust_decimal ROIC, Strict Owner Earnings = OCF - CapEx - SBC, reverse valuation, Strike Price, warnings, and XBRL provenance) for a watchlist ticker. Supports compact `summary`, `years`, and `no_provenance` projections.",
             json!({
                 "type": "object",
                 "properties": {
@@ -96,6 +96,22 @@ pub fn tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "minLength": 1,
                         "description": "Stock ticker symbol in the Circle watchlist (e.g. AAPL, MCO)."
+                    },
+                    "summary": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Return only compact valuation, 5Y averages, status, and warning codes."
+                    },
+                    "years": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
+                        "description": "Keep only the most recent N annual rows."
+                    },
+                    "no_provenance": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Omit XBRL provenance_summary rows to reduce response size."
                     }
                 },
                 "required": ["ticker"],
