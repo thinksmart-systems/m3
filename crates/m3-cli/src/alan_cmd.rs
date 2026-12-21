@@ -355,24 +355,29 @@ fn cmd_app_snapshot(args: &[String]) -> Result<serde_json::Value> {
 }
 
 fn cmd_app_query(args: &[String]) -> Result<serde_json::Value> {
+    let mut within: Option<String> = None;
+    let mut text: Option<String> = None;
     let mut role: Option<String> = None;
-    let mut id: Option<String> = None;
-    let mut label: Option<String> = None;
+    let mut section: Option<String> = None;
     let mut timeout_secs = app_control::DEFAULT_APP_CONTROL_TIMEOUT.as_secs();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--within" => {
+                i += 1;
+                within = Some(args.get(i).context("--within requires value")?.clone());
+            }
+            "--text" => {
+                i += 1;
+                text = Some(args.get(i).context("--text requires value")?.clone());
+            }
             "--role" => {
                 i += 1;
                 role = Some(args.get(i).context("--role requires value")?.clone());
             }
-            "--id" => {
+            "--section" => {
                 i += 1;
-                id = Some(args.get(i).context("--id requires value")?.clone());
-            }
-            "--label" => {
-                i += 1;
-                label = Some(args.get(i).context("--label requires value")?.clone());
+                section = Some(args.get(i).context("--section requires value")?.clone());
             }
             "--timeout" => {
                 timeout_secs =
@@ -383,30 +388,37 @@ fn cmd_app_query(args: &[String]) -> Result<serde_json::Value> {
         i += 1;
     }
     let mut params = serde_json::Map::new();
+    if let Some(w) = within {
+        params.insert("within".into(), json!(w));
+    }
+    if let Some(t) = text {
+        params.insert("text".into(), json!(t));
+    }
     if let Some(r) = role {
         params.insert("role".into(), json!(r));
     }
-    if let Some(control_id) = id {
-        params.insert("id".into(), json!(control_id));
-    }
-    if let Some(lbl) = label {
-        params.insert("label".into(), json!(lbl));
+    if let Some(s) = section {
+        params.insert("section".into(), json!(s));
     }
     execute_app_nsh_agent("query", serde_json::Value::Object(params), timeout_secs)
 }
 
 fn cmd_app_act(args: &[String]) -> Result<serde_json::Value> {
-    let mut id: Option<String> = None;
+    let mut target_ref: Option<String> = None;
     let mut action: Option<String> = None;
-    let mut action_params: Option<serde_json::Value> = None;
+    let mut step_args: Option<Vec<serde_json::Value>> = None;
     let mut confirm_token: Option<String> = None;
     let mut timeout_secs = app_control::DEFAULT_APP_CONTROL_TIMEOUT.as_secs();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--id" => {
+            "--ref" | "--id" => {
                 i += 1;
-                id = Some(args.get(i).context("--id requires control id")?.clone());
+                target_ref = Some(
+                    args.get(i)
+                        .context("--ref requires control id or label")?
+                        .clone(),
+                );
             }
             "--action" => {
                 i += 1;
@@ -416,13 +428,21 @@ fn cmd_app_act(args: &[String]) -> Result<serde_json::Value> {
                         .clone(),
                 );
             }
-            "--params" => {
+            "--args" => {
                 i += 1;
-                let raw = args.get(i).context("--params requires JSON value")?;
-                action_params = Some(
-                    serde_json::from_str(raw)
-                        .with_context(|| format!("invalid --params JSON: {raw}"))?,
-                );
+                let raw = args.get(i).context("--args requires JSON array")?;
+                let parsed: serde_json::Value = serde_json::from_str(raw)
+                    .with_context(|| format!("invalid --args JSON: {raw}"))?;
+                let arr = match parsed {
+                    serde_json::Value::Array(items) => items,
+                    other => vec![other],
+                };
+                step_args = Some(arr);
+            }
+            "--arg" => {
+                i += 1;
+                let val = args.get(i).context("--arg requires value")?.clone();
+                step_args.get_or_insert_with(Vec::new).push(json!(val));
             }
             "--confirm-token" => {
                 i += 1;
@@ -440,18 +460,26 @@ fn cmd_app_act(args: &[String]) -> Result<serde_json::Value> {
         }
         i += 1;
     }
-    let control_id = id.context("usage: m3 app act --id <CONTROL_ID> --action <ACTION> [--params '<JSON>'] [--confirm-token <TOK>]")?;
-    let action_name = action.context("usage: m3 app act --id <CONTROL_ID> --action <ACTION> [--params '<JSON>'] [--confirm-token <TOK>]")?;
-    let mut params = serde_json::Map::new();
-    params.insert("id".into(), json!(control_id));
-    params.insert("action".into(), json!(action_name));
-    if let Some(p) = action_params {
-        params.insert("params".into(), p);
+    let ref_val = target_ref.context(
+        "usage: m3 app act --ref <ID_OR_LABEL> --action <ACTION> [--args '<JSON_ARRAY>' | --arg <VAL>...] [--confirm-token <TOK>]",
+    )?;
+    let action_name = action.context(
+        "usage: m3 app act --ref <ID_OR_LABEL> --action <ACTION> [--args '<JSON_ARRAY>' | --arg <VAL>...] [--confirm-token <TOK>]",
+    )?;
+    let mut step = serde_json::Map::new();
+    step.insert("ref".into(), json!(ref_val));
+    step.insert("action".into(), json!(action_name));
+    if let Some(a) = step_args {
+        step.insert("args".into(), serde_json::Value::Array(a));
     }
     if let Some(tok) = confirm_token {
-        params.insert("confirmToken".into(), json!(tok));
+        step.insert("confirmToken".into(), json!(tok));
     }
-    execute_app_nsh_agent("act", serde_json::Value::Object(params), timeout_secs)
+    execute_app_nsh_agent(
+        "act",
+        json!({ "steps": [serde_json::Value::Object(step)] }),
+        timeout_secs,
+    )
 }
 
 fn execute_app_nsh_agent(
@@ -475,12 +503,19 @@ pub(crate) fn execute_app_nsh_agent_at(
         params,
         Duration::from_secs(timeout_secs),
     )?;
-    if let Some(err) = resp.get("error").filter(|v| !v.is_null()) {
-        let msg = err
-            .get("message")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| err.to_string());
+    let failed = resp.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
+        || resp.get("error").is_some_and(|v| !v.is_null());
+    if failed {
+        let msg = resp
+            .get("error")
+            .and_then(|err| {
+                err.get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| err.as_str().map(str::to_owned))
+                    .or_else(|| Some(err.to_string()))
+            })
+            .unwrap_or_else(|| resp.to_string());
         anyhow::bail!("nsh-agent {method} failed: {msg}");
     }
     Ok(json!({
@@ -1171,17 +1206,23 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
 
         let server = std::thread::spawn(move || {
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
                 let resp = match req["method"].as_str().unwrap() {
-                    "snapshot" => json!({"id": 1, "result": {"controls": [{"id": "nav-tabs"}]}}),
-                    "query" => json!({"id": 1, "result": {"matches": [req["params"]]}}),
-                    "act" => json!({"id": 1, "result": {"acted": req["params"]}}),
-                    other => json!({"id": 1, "error": {"message": format!("unexpected {other}")}}),
+                    "snapshot" => {
+                        json!({"id": 1, "ok": true, "result": {"components": [{"label": "Workspace Tabs"}]}})
+                    }
+                    "query" => json!({"id": 1, "ok": true, "result": {"query": req["params"]}}),
+                    "act" => {
+                        let steps = req["params"]["steps"].as_array().expect("steps array");
+                        json!({"id": 1, "ok": true, "result": {"results": [{"ok": true, "step": steps[0]}]}})
+                    }
+                    "fail" => json!({"id": 1, "ok": false, "error": "control not found"}),
+                    other => json!({"id": 1, "ok": false, "error": format!("unexpected {other}")}),
                 };
                 let mut out = serde_json::to_string(&resp).unwrap();
                 out.push('\n');
@@ -1191,20 +1232,38 @@ mod tests {
 
         let snap = execute_app_nsh_agent_at(&sock, "snapshot", json!({}), 5).unwrap();
         assert_eq!(snap["ok"], true);
-        assert_eq!(snap["data"]["controls"][0]["id"], "nav-tabs");
+        assert_eq!(snap["data"]["components"][0]["label"], "Workspace Tabs");
 
-        let query = execute_app_nsh_agent_at(&sock, "query", json!({"role": "button"}), 5).unwrap();
-        assert_eq!(query["data"]["matches"][0]["role"], "button");
+        let query = execute_app_nsh_agent_at(
+            &sock,
+            "query",
+            json!({"within": "Workspace Tabs", "text": "radar", "section": "Workspace"}),
+            5,
+        )
+        .unwrap();
+        assert_eq!(query["data"]["query"]["within"], "Workspace Tabs");
+        assert_eq!(query["data"]["query"]["text"], "radar");
 
         let act = execute_app_nsh_agent_at(
             &sock,
             "act",
-            json!({"id": "nav-tabs", "action": "select", "params": {"tab": "journal"}}),
+            json!({
+                "steps": [{
+                    "ref": "Workspace Tabs",
+                    "action": "select",
+                    "args": ["universe"],
+                    "confirmToken": "tok-1"
+                }]
+            }),
             5,
         )
         .unwrap();
-        assert_eq!(act["data"]["acted"]["id"], "nav-tabs");
-        assert_eq!(act["data"]["acted"]["params"]["tab"], "journal");
+        assert_eq!(act["data"]["results"][0]["step"]["ref"], "Workspace Tabs");
+        assert_eq!(act["data"]["results"][0]["step"]["args"][0], "universe");
+        assert_eq!(act["data"]["results"][0]["step"]["confirmToken"], "tok-1");
+
+        let fail = execute_app_nsh_agent_at(&sock, "fail", json!({}), 5).unwrap_err();
+        assert!(fail.to_string().contains("control not found"));
 
         server.join().unwrap();
         let _ = std::fs::remove_file(&sock);
