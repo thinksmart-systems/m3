@@ -635,6 +635,7 @@ fn cli_universe_status_screen_and_peers_on_synthetic_lake() {
             "PTC Inc.".into(),
             "--circle".into(),
             "CAD/PLM".into(),
+            "--allow-unverified-feynman".into(),
         ],
     )
     .unwrap();
