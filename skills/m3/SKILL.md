@@ -115,10 +115,10 @@ args = ["mcp"]
 | `m3_alan_test` | Probe an Alan LLM connection profile over HTTP and report status & latency | `profile_id` |
 | `m3_alan_ask` | Run a scoped Alan turn (`company:TICKER`, `industry:SLUG`, `briefing:latest`, `portfolio`), persist session, return prose, Turing Tape, and `InlineEvidenceCard`s | `scope` (req), `question` (req), `lang`, `timeout_secs` |
 | `m3_alan_session_clear` | Clear persisted Alan session file for a scope without touching dossiers or `human_judgment` | `scope` (req) |
-| `m3_watchlist_add` | Add or update a Circle company (`core` \| `in` \| `watch` \| `out` \| `too_hard`, circle, reason) | `ticker` (req), `bucket`, `name`, `circle`, `reason` |
+| `m3_watchlist_add` | Add or update a Circle company (`core` \| `in` \| `watch` \| `out` \| `too_hard`, circle, reason); `core`/`in` enforces human Feynman sign-off (`FEYNMAN_GATE_REQUIRED`) | `ticker` (req), `bucket`, `name`, `circle`, `reason` |
 | `m3_sync` | Sync SEC EDGAR XBRL financials and Yahoo daily prices for watchlist or one ticker | `ticker`, `prices_only` |
 | `m3_inbox_triage` | Update L1 signal status (`unread` \| `researching` \| `watch` \| `too_hard` \| `archived`) and optionally promote to `WATCH` | `signal_id` (req), `status` (req), `promote_watch` |
-| `m3_journal_record` | Append a pre-committed paper decision (`wait` \| `out` \| `too_hard` \| `paper_buy` \| `paper_sell`) | `ticker` (req), `action` (req), `note` (req), `shares`, `falsification` |
+| `m3_journal_record` | Append a pre-committed paper decision (`wait` \| `out` \| `too_hard` \| `paper_buy` \| `paper_sell`); `paper_buy` enforces human Feynman sign-off (`FEYNMAN_GATE_REQUIRED`) | `ticker` (req), `action` (req), `note` (req), `shares`, `falsification` |
 | `m3_falsification_update` | Add, remove, or replace `human_judgment.falsification_metrics` (`add` \| `remove` \| `replace`) | `ticker` (req), `action` (req), `metric`, `index`, `metrics` |
 | `m3_research_run` | Run budget-gated L2 4-lens Deep Research and write `workbench/memos/<TICKER>.md` (preserving `## Human Notes`) | `ticker` (req), `focus`, `trigger` |
 | `m3_briefing_run` | Generate and persist a `daily` or `weekly` Circle briefing (`no_llm: true` for 0 tokens) | `period`, `no_llm` |

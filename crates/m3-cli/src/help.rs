@@ -250,13 +250,14 @@ EXAMPLES:
 
 USAGE:
   m3 add <TICKER> [--bucket core|in|watch|out|too_hard] [--name <TEXT>]
-                  [--circle <TEXT>] [--reason <TEXT>]
+                  [--circle <TEXT>] [--reason <TEXT>] [--allow-unverified-feynman]
 
 OPTIONS:
-  --bucket <BUCKET>   Circle bucket: core (alias: in), watch, out, too_hard (default: watch)
-  --name <TEXT>       Override company display name
-  --circle <TEXT>     Circle / thesis label
-  --reason <TEXT>     Note or Too Hard rationale
+  --bucket <BUCKET>             Circle bucket: core (alias: in), watch, out, too_hard (default: watch)
+  --name <TEXT>                 Override company display name
+  --circle <TEXT>               Circle / thesis label
+  --reason <TEXT>               Note or Too Hard rationale
+  --allow-unverified-feynman    Explicit human CLI override to enter `core` before Feynman sign-off
 
 EXAMPLES:
   m3 add MCO --bucket core --circle \"Credit Ratings & Analytics\"
@@ -285,17 +286,19 @@ USAGE:
   m3 journal [list]
   m3 journal record --ticker <SYM> --action <ACTION> --note <TEXT>
                     [--shares <DECIMAL>] [--falsification <TEXT>]
+                    [--allow-unverified-feynman]
 
 SUBCOMMANDS:
-  list                Show recorded decision journal entries and positions (default)
-  record              Append a pre-committed paper research journal entry
+  list                          Show recorded decision journal entries and positions (default)
+  record                        Append a pre-committed paper research journal entry
 
 OPTIONS (record):
-  --ticker <SYM>      Ticker symbol
-  --action <ACTION>   wait | out | too_hard | paper_buy | paper_sell
-  --note <TEXT>       Pre-commitment thesis or wait rationale
-  --shares <DECIMAL>  Share count for paper_buy / paper_sell
-  --falsification     Observable metric or condition that falsifies the thesis
+  --ticker <SYM>                Ticker symbol
+  --action <ACTION>             wait | out | too_hard | paper_buy | paper_sell
+  --note <TEXT>                 Pre-commitment thesis or wait rationale
+  --shares <DECIMAL>            Share count for paper_buy / paper_sell
+  --falsification               Observable metric or condition that falsifies the thesis
+  --allow-unverified-feynman    Explicit human CLI override to record `paper_buy` before Feynman sign-off
 
 EXAMPLES:
   m3 journal list

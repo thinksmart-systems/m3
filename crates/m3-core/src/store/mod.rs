@@ -498,7 +498,9 @@ mod tests;
 
 pub use report_cache::load_cached_facts;
 pub use sync::{
-    add_or_update_company, add_or_update_company_with_cik, load_or_compute_reports,
-    load_or_recompute_ticker, recompute_ticker, record_journal_entry,
-    remove_company_from_watchlist, sync_all, update_company_assumptions, update_company_bucket,
+    FEYNMAN_GATE_ERROR_CODE, FeynmanGateError, FeynmanGatePolicy, add_or_update_company,
+    add_or_update_company_with_cik, add_or_update_company_with_cik_and_gate,
+    load_or_compute_reports, load_or_recompute_ticker, recompute_ticker, record_journal_entry,
+    record_journal_entry_with_gate, remove_company_from_watchlist, sync_all,
+    update_company_assumptions, update_company_bucket,
 };

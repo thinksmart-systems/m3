@@ -1251,3 +1251,82 @@ fn mcp_full_capability_read_action_and_app_tools_work_and_preserve_sovereignty()
     let _ = fs::remove_file(&sock_path);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mcp_watchlist_add_core_and_journal_paper_buy_cannot_bypass_feynman_gate() {
+    let dir = temp_workspace_dir("mcp_feynman_gate");
+    let paths = seed_synthetic_workspace(&dir);
+    let mut server = McpServer::from_env(Some(dir.clone())).unwrap();
+
+    // Unverified ticker cannot enter `core` via MCP.
+    let (is_err, core_payload) = parse_tool_payload(&call_tool(
+        &mut server,
+        301,
+        "m3_watchlist_add",
+        json!({"ticker": "CSU.TO", "bucket": "core", "name": "Constellation Software"}),
+    ));
+    assert!(is_err);
+    assert_eq!(core_payload["ok"], false);
+    assert_eq!(core_payload["error_code"], store::FEYNMAN_GATE_ERROR_CODE);
+    assert!(core_payload["remediation"].as_str().is_some());
+
+    // MCP rejects any attempt to pass an override parameter.
+    assert_eq!(
+        call_tool(
+            &mut server,
+            302,
+            "m3_watchlist_add",
+            json!({"ticker": "CSU.TO", "bucket": "core", "allow_unverified_feynman": true})
+        )["error"]["code"],
+        JSONRPC_INVALID_PARAMS
+    );
+
+    // Unverified ticker cannot record `paper_buy` via MCP.
+    let (is_err, buy_payload) = parse_tool_payload(&call_tool(
+        &mut server,
+        303,
+        "m3_journal_record",
+        json!({"ticker": "CSU.TO", "action": "paper_buy", "shares": 5, "note": "Unverified buy"}),
+    ));
+    assert!(is_err);
+    assert_eq!(buy_payload["ok"], false);
+    assert_eq!(buy_payload["error_code"], store::FEYNMAN_GATE_ERROR_CODE);
+    assert!(buy_payload["remediation"].as_str().is_some());
+
+    assert_eq!(
+        call_tool(
+            &mut server,
+            304,
+            "m3_journal_record",
+            json!({"ticker": "CSU.TO", "action": "paper_buy", "note": "Bypass", "allow_unverified_feynman": true})
+        )["error"]["code"],
+        JSONRPC_INVALID_PARAMS
+    );
+
+    // Verified ticker (MCO in seed workspace has feynman_checked_at + pending_human_review=false) succeeds.
+    let (is_err, verified_core) = parse_tool_payload(&call_tool(
+        &mut server,
+        305,
+        "m3_watchlist_add",
+        json!({"ticker": "MCO", "bucket": "core"}),
+    ));
+    assert!(!is_err);
+    assert_eq!(verified_core["data"]["bucket"], "core");
+
+    let (is_err, verified_buy) = parse_tool_payload(&call_tool(
+        &mut server,
+        306,
+        "m3_journal_record",
+        json!({"ticker": "MCO", "action": "paper_buy", "shares": 2, "note": "Verified buy"}),
+    ));
+    assert!(!is_err);
+    assert_eq!(verified_buy["data"]["action"], "PAPER_BUY");
+
+    // Verify unverified CSU.TO was never written to watchlist or journal.
+    let wl = store::load_watchlist(&paths).unwrap();
+    assert!(!wl.companies.iter().any(|c| c.ticker == "CSU.TO"));
+    let journal = store::load_journal(&paths).unwrap();
+    assert!(!journal.entries.iter().any(|e| e.ticker == "CSU.TO"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

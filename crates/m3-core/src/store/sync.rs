@@ -1,5 +1,94 @@
 use super::report_cache::*;
 use super::*;
+use std::fmt;
+
+/// Stable machine-readable error code emitted when a write attempts to bypass
+/// the human Feynman graduation gate.
+pub const FEYNMAN_GATE_ERROR_CODE: &str = "FEYNMAN_GATE_REQUIRED";
+
+/// Policy controlling whether `feynman::needs_feynman_graduation_gate` is
+/// enforced on high-conviction writes (`Bucket::Core` and `JournalAction::PaperBuy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeynmanGatePolicy {
+    /// Enforce human Feynman verification (default for core, MCP, and built-in Alan).
+    Enforce,
+    /// Explicit human override (CLI `--allow-unverified-feynman` only).
+    HumanOverride,
+}
+
+/// Structured error returned when a write to `Bucket::Core` or `JournalAction::PaperBuy`
+/// is attempted before human Feynman verification is complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeynmanGateError {
+    pub ticker: String,
+    pub operation: &'static str,
+    pub message: String,
+    pub remediation: String,
+}
+
+impl FeynmanGateError {
+    /// Stable error code (`FEYNMAN_GATE_REQUIRED`).
+    pub const fn code(&self) -> &'static str {
+        FEYNMAN_GATE_ERROR_CODE
+    }
+}
+
+impl fmt::Display for FeynmanGateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}: {} Remediation: {}",
+            self.code(),
+            self.message,
+            self.remediation
+        )
+    }
+}
+
+impl std::error::Error for FeynmanGateError {}
+
+fn enforce_feynman_graduation_gate(
+    paths: &WorkspacePaths,
+    ticker: &str,
+    operation: &'static str,
+    gate: FeynmanGatePolicy,
+) -> Result<()> {
+    if gate == FeynmanGatePolicy::HumanOverride {
+        return Ok(());
+    }
+    let upper = ticker.trim().to_ascii_uppercase();
+    let dossier = load_dossier(paths, &upper)
+        .ok()
+        .flatten()
+        .or_else(|| load_dossier(paths, ticker.trim()).ok().flatten());
+    if crate::feynman::needs_feynman_graduation_gate(dossier.as_ref()) {
+        let (message, remediation) = match operation {
+            "watchlist_core" => (
+                format!(
+                    "Cannot move {upper} into `core` bucket before completing human Feynman verification (`feynman_checked_at` missing or `pending_human_review = true`)."
+                ),
+                format!(
+                    "Complete the 3-round Feynman defense and human sign-off for {upper} first, or keep it in `--bucket watch` while researching. Humans may explicitly override on CLI with `--allow-unverified-feynman`."
+                ),
+            ),
+            _ => (
+                format!(
+                    "Cannot record `paper_buy` for {upper} before completing human Feynman verification (`feynman_checked_at` missing or `pending_human_review = true`)."
+                ),
+                format!(
+                    "Complete the 3-round Feynman defense and human sign-off for {upper} first, or record `--action wait` while researching. Humans may explicitly override on CLI with `--allow-unverified-feynman`."
+                ),
+            ),
+        };
+        return Err(anyhow::Error::new(FeynmanGateError {
+            ticker: upper,
+            operation,
+            message,
+            remediation,
+        }));
+    }
+    Ok(())
+}
 
 pub fn load_or_recompute_ticker(paths: &WorkspacePaths, ticker: &str) -> Result<MungerReport> {
     let wl = load_watchlist(paths)?;
@@ -338,7 +427,16 @@ pub fn add_or_update_company(
     circle: Option<&str>,
     reason: Option<&str>,
 ) -> Result<CompanyEntry> {
-    add_or_update_company_with_cik(paths, ticker, bucket, name, None, circle, reason)
+    add_or_update_company_with_cik_and_gate(
+        paths,
+        ticker,
+        bucket,
+        name,
+        None,
+        circle,
+        reason,
+        FeynmanGatePolicy::Enforce,
+    )
 }
 
 pub fn add_or_update_company_with_cik(
@@ -350,8 +448,34 @@ pub fn add_or_update_company_with_cik(
     circle: Option<&str>,
     reason: Option<&str>,
 ) -> Result<CompanyEntry> {
-    let mut wl = load_watchlist(paths)?;
+    add_or_update_company_with_cik_and_gate(
+        paths,
+        ticker,
+        bucket,
+        name,
+        cik_override,
+        circle,
+        reason,
+        FeynmanGatePolicy::Enforce,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn add_or_update_company_with_cik_and_gate(
+    paths: &WorkspacePaths,
+    ticker: &str,
+    bucket: Bucket,
+    name: Option<&str>,
+    cik_override: Option<&str>,
+    circle: Option<&str>,
+    reason: Option<&str>,
+    gate: FeynmanGatePolicy,
+) -> Result<CompanyEntry> {
     let upper = ticker.trim().to_ascii_uppercase();
+    if bucket == Bucket::Core {
+        enforce_feynman_graduation_gate(paths, &upper, "watchlist_core", gate)?;
+    }
+    let mut wl = load_watchlist(paths)?;
 
     if let Some(existing) = wl
         .companies
@@ -453,9 +577,32 @@ pub fn record_journal_entry(
     shares: Option<Decimal>,
     falsification: Option<&str>,
 ) -> Result<JournalEntry> {
+    record_journal_entry_with_gate(
+        paths,
+        ticker,
+        action,
+        note,
+        shares,
+        falsification,
+        FeynmanGatePolicy::Enforce,
+    )
+}
+
+pub fn record_journal_entry_with_gate(
+    paths: &WorkspacePaths,
+    ticker: &str,
+    action: JournalAction,
+    note: &str,
+    shares: Option<Decimal>,
+    falsification: Option<&str>,
+    gate: FeynmanGatePolicy,
+) -> Result<JournalEntry> {
+    let upper = ticker.trim().to_ascii_uppercase();
+    if action == JournalAction::PaperBuy {
+        enforce_feynman_graduation_gate(paths, &upper, "journal_paper_buy", gate)?;
+    }
     let mut journal = load_journal(paths)?;
     let wl = load_watchlist(paths)?;
-    let upper = ticker.trim().to_ascii_uppercase();
 
     let now = now_ms();
     let bench_snap = load_cached_price(paths, &wl.benchmark_symbol)
