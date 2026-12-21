@@ -5,6 +5,7 @@ mod backup_cmd;
 mod companion_cmd;
 mod compare_cmd;
 mod discovery_cmd;
+mod error_codes;
 mod evidence_cmd;
 mod help;
 mod lake_cmd;
@@ -142,22 +143,7 @@ pub fn run_cli_args(args: &[String]) -> Result<i32> {
     Ok(print_cli_result(run(&paths, &forwarded), format))
 }
 
-pub(crate) fn error_payload(err: &anyhow::Error) -> serde_json::Value {
-    if let Some(gate_err) = err.downcast_ref::<store::FeynmanGateError>() {
-        return json!({
-            "schema_version": 1,
-            "ok": false,
-            "error_code": gate_err.code(),
-            "error": gate_err.message,
-            "remediation": gate_err.remediation,
-        });
-    }
-    json!({
-        "schema_version": 1,
-        "ok": false,
-        "error": format!("{err:#}"),
-    })
-}
+pub(crate) use error_codes::error_payload;
 
 fn print_cli_result(result: Result<serde_json::Value>, format: OutputFormat) -> i32 {
     let (value, code) = match result {
@@ -338,15 +324,95 @@ pub(crate) fn execute_sync(
     }))
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ReportOptions {
+    pub summary: bool,
+    pub years: Option<usize>,
+    pub no_provenance: bool,
+}
+
 pub(crate) fn cmd_report(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value> {
-    let sym = args.first().context("usage: m3 report <TICKER>")?;
-    let mut report = store::recompute_ticker(paths, sym)?;
+    let sym = args
+        .first()
+        .context("usage: m3 report <TICKER> [--summary] [--years <N>] [--no-provenance]")?;
+    let mut opts = ReportOptions::default();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--summary" => opts.summary = true,
+            "--no-provenance" => opts.no_provenance = true,
+            "--years" => {
+                i += 1;
+                let raw = args.get(i).context("--years requires a positive integer")?;
+                let parsed: usize = raw
+                    .parse()
+                    .map_err(|e| anyhow::anyhow!("invalid --years integer value: {e}"))?;
+                ensure!(parsed >= 1, "--years must be >= 1, got {parsed}");
+                opts.years = Some(parsed);
+            }
+            other => anyhow::bail!("unknown report flag: {other}"),
+        }
+        i += 1;
+    }
+    execute_report(paths, sym, opts)
+}
+
+pub(crate) fn execute_report(
+    paths: &WorkspacePaths,
+    ticker: &str,
+    opts: ReportOptions,
+) -> Result<serde_json::Value> {
+    let mut report = store::recompute_ticker(paths, ticker)?;
     let now = store::now_ms();
     if valid_report_price(&report, now).is_none() {
         report.price = None;
     }
     report.status = derive_report_status(&report, report.price.is_some());
     report.schema_version = 1;
+    report.round_for_display();
+
+    if let Some(years) = opts.years
+        && report.annual_rows.len() > years
+    {
+        let drop_count = report.annual_rows.len() - years;
+        report.annual_rows.drain(0..drop_count);
+    }
+    if opts.no_provenance {
+        report.provenance_summary.clear();
+    }
+
+    if opts.summary {
+        let active_val = report
+            .ttm_valuation
+            .as_ref()
+            .or(report.fy_valuation.as_ref());
+        let warning_codes: Vec<&str> = report.warnings.iter().map(|w| w.code.as_str()).collect();
+        return Ok(json!({
+            "schema_version": 1,
+            "ok": true,
+            "data": {
+                "ticker": report.ticker,
+                "name": report.name,
+                "bucket": report.bucket,
+                "currency": report.currency,
+                "status": report.status,
+                "latest_filing_end": report.latest_filing_end,
+                "price": report.price.as_ref().map(|p| json!({
+                    "price": p.price.normalize().to_string(),
+                    "currency": p.currency,
+                    "market_time_ms": p.market_time_ms,
+                })),
+                "roic_5y_avg_pct": report.roic_5y_avg_pct.map(|v| v.round_dp(4).normalize().to_string()),
+                "gross_margin_5y_avg_pct": report.gross_margin_5y_avg_pct.map(|v| v.round_dp(4).normalize().to_string()),
+                "net_debt_to_owner_earnings": report.net_debt_to_owner_earnings.map(|v| v.round_dp(4).normalize().to_string()),
+                "valuation": active_val,
+                "annual_years_count": report.annual_rows.len(),
+                "warnings_count": report.warnings.len(),
+                "warning_codes": warning_codes,
+            }
+        }));
+    }
+
     Ok(json!({
         "schema_version": 1,
         "ok": true,
@@ -463,14 +529,19 @@ fn execute_watchlist_add_with_gate(
     reason: Option<&str>,
     gate: store::FeynmanGatePolicy,
 ) -> Result<serde_json::Value> {
+    let lake_db = if paths.lake_db_path().exists() {
+        Some(LakeDb::open(paths).context(
+            "failed to open m3.duckdb before updating watchlist; watchlist.json was not modified",
+        )?)
+    } else {
+        None
+    };
+
     let entry = store::add_or_update_company_with_cik_and_gate(
         paths, ticker, bucket, name, None, circle, reason, gate,
     )?;
 
-    if paths.lake_db_path().exists() {
-        let db = LakeDb::open(paths).context(
-            "watchlist updated, but failed to open m3.duckdb to refresh watchlist flags",
-        )?;
+    if let Some(db) = lake_db {
         db.refresh_watchlist_flags(paths)
             .context("watchlist updated, but failed to refresh m3.duckdb watchlist flags")?;
     }

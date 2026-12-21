@@ -1330,3 +1330,75 @@ fn mcp_watchlist_add_core_and_journal_paper_buy_cannot_bypass_feynman_gate() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mcp_report_projections_and_structured_error_codes_work() {
+    let dir = temp_workspace_dir("mcp_report_projections");
+    let paths = seed_synthetic_workspace(&dir);
+    let mut server = McpServer::from_env(Some(dir.clone())).unwrap();
+
+    // 1. Missing ticker returns structured TICKER_NOT_IN_WATCHLIST + remediation.
+    let (is_err, missing) = parse_tool_payload(&call_tool(
+        &mut server,
+        401,
+        "m3_report",
+        json!({"ticker": "NOPE"}),
+    ));
+    assert!(is_err);
+    assert_eq!(missing["ok"], false);
+    assert_eq!(missing["error_code"], "TICKER_NOT_IN_WATCHLIST");
+    assert!(missing["remediation"].as_str().is_some());
+
+    // 2. `--summary` returns compact summary object without annual_rows/provenance_summary.
+    let (is_err, summary) = parse_tool_payload(&call_tool(
+        &mut server,
+        402,
+        "m3_report",
+        json!({"ticker": "MCO", "summary": true}),
+    ));
+    assert!(!is_err);
+    assert_eq!(summary["data"]["ticker"], "MCO");
+    assert!(summary["data"].get("annual_rows").is_none());
+    assert!(summary["data"].get("provenance_summary").is_none());
+    assert!(summary["data"].get("warnings_count").is_some());
+
+    // 3. `years` + `no_provenance` trims annual rows and clears provenance_summary.
+    let (is_err, trimmed) = parse_tool_payload(&call_tool(
+        &mut server,
+        403,
+        "m3_report",
+        json!({"ticker": "MCO", "years": 1, "no_provenance": true}),
+    ));
+    assert!(!is_err);
+    assert!(
+        trimmed["data"]["annual_rows"]
+            .as_array()
+            .is_some_and(|rows| rows.len() <= 1)
+    );
+    assert_eq!(
+        trimmed["data"]["provenance_summary"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+
+    // 4. CLI `m3 report MCO --summary` matches MCP summary contract and rounds derived ratios.
+    let cli_summary =
+        crate::run(&paths, &["report".into(), "MCO".into(), "--summary".into()]).unwrap();
+    assert_eq!(cli_summary["ok"], true);
+    assert_eq!(cli_summary["data"]["ticker"], "MCO");
+    assert!(cli_summary["data"].get("annual_rows").is_none());
+    for field in [
+        "roic_5y_avg_pct",
+        "gross_margin_5y_avg_pct",
+        "net_debt_to_owner_earnings",
+    ] {
+        if let Some(val) = cli_summary["data"][field].as_str()
+            && let Some((_, frac)) = val.split_once('.')
+        {
+            assert!(frac.len() <= 4, "{field} not rounded to <=4dp: {val}");
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

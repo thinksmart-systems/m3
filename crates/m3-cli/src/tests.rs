@@ -668,6 +668,12 @@ fn cli_universe_status_screen_and_peers_on_synthetic_lake() {
         add_db_err.to_string().contains("m3.duckdb"),
         "unexpected add error: {add_db_err:#}"
     );
+    // Opening DuckDB before mutating watchlist.json guarantees no partial write on lock/open failure.
+    let wl_after_db_err = store::load_watchlist(&paths).unwrap();
+    assert!(
+        !wl_after_db_err.companies.iter().any(|c| c.ticker == "NVDA"),
+        "NVDA must not be partially written to watchlist.json when m3.duckdb fails to open"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

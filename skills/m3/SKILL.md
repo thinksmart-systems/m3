@@ -155,12 +155,20 @@ When the user has `M3.app` open (`m3 app ping` succeeds over `control.sock`), yo
 
 ---
 
-## 6. CLI Equivalents (`m3 --json ...`)
+## 6. Structured Error Codes & CLI Equivalents (`m3 --json ...`)
+
+CLI (`--json`/`--compact`) and MCP tool failures emit `{ "schema_version": 1, "ok": false, "error_code": "<CODE>", "error": "...", "remediation"?: "..." }`:
+- `FEYNMAN_GATE_REQUIRED`: Human Feynman sign-off required before `core`/`in` or `paper_buy` (CLI humans may override with `--allow-unverified-feynman`).
+- `DUCKDB_LOCKED`: `m3.duckdb` write lock held by another process (e.g. `M3.app` or `m3 universe sync`) after bounded retries.
+- `TICKER_NOT_IN_WATCHLIST` / `DOSSIER_NOT_FOUND` / `LAKE_NOT_SYNCED` / `WORKSPACE_NOT_FOUND`
+- `INVALID_BUCKET` / `INVALID_ACTION` / `INVALID_ARGUMENT` / `BUDGET_EXCEEDED` / `INTERNAL_ERROR`
 
 All MCP capabilities are also exposed directly by the `m3` CLI (`--compact` / `--json` when piped):
 
 ```bash
 m3 --json doctor
+m3 --json report COST --summary
+m3 --json report COST --years 3 --no-provenance
 m3 --json alan status
 m3 --json alan test
 m3 --json alan ask --scope company:COST "Verify Costco moat & bucket [report:COST]" --lang en

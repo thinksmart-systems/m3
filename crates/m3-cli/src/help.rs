@@ -110,6 +110,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--alt-b",
     "--benchmark",
     "--inputs",
+    "--years",
 ];
 
 /// Returns true when the CLI flag at `flag_idx` consumes the immediately following token as a value.
@@ -228,11 +229,17 @@ EXAMPLES:
             "m3 report — Deterministic Charlie Calculator report for a ticker
 
 USAGE:
-  m3 report <TICKER>
+  m3 report <TICKER> [--summary] [--years <N>] [--no-provenance]
+
+OPTIONS:
+  --summary         Return compact summary (valuation, 5Y averages, status, warning codes)
+  --years <N>       Keep only the most recent N annual rows
+  --no-provenance   Omit XBRL provenance_summary to reduce token footprint
 
 EXAMPLES:
   m3 report AAPL
-  m3 report COST --pretty
+  m3 report COST --summary --json
+  m3 report COST --years 3 --no-provenance
 "
         }
         "dossier" => {

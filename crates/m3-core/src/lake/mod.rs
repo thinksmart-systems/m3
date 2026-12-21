@@ -129,6 +129,87 @@ pub(crate) const UNIVERSE_SELECT_COLS: &str = "
     warnings_count, warnings_json, raw_sha256, exact_decimals_json
 ";
 
+/// Stable error code emitted when `m3.duckdb` cannot be opened due to a cross-process write lock.
+pub const DUCKDB_LOCKED_ERROR_CODE: &str = "DUCKDB_LOCKED";
+
+const DUCKDB_LOCK_RETRY_BACKOFF_MS: [u64; 4] = [50, 150, 300, 500];
+
+/// Structured error returned when `m3.duckdb` remains locked after bounded backoff retries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuckDbLockError {
+    pub path: std::path::PathBuf,
+    pub detail: String,
+}
+
+impl DuckDbLockError {
+    /// Stable error code (`DUCKDB_LOCKED`).
+    pub const fn code(&self) -> &'static str {
+        DUCKDB_LOCKED_ERROR_CODE
+    }
+
+    /// Actionable remediation for CLI / MCP callers encountering DuckDB write-lock contention.
+    pub fn remediation(&self) -> String {
+        "Another process (such as M3.app or an active `m3 universe sync`) holds the exclusive DuckDB write lock on m3.duckdb. Retry shortly or wait for the concurrent writer to finish.".to_owned()
+    }
+}
+
+impl std::fmt::Display for DuckDbLockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: m3.duckdb at {} is locked by another process ({}). Remediation: {}",
+            self.code(),
+            self.path.display(),
+            self.detail,
+            self.remediation()
+        )
+    }
+}
+
+impl std::error::Error for DuckDbLockError {}
+
+/// Returns `true` when a DuckDB open error string indicates cross-process file lock contention.
+pub fn is_duckdb_lock_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("conflicting lock is held")
+        || lower.contains("could not set lock on file")
+        || lower.contains("io error: could not set lock")
+}
+
+fn open_connection_with_lock_retry(
+    db_path: &std::path::Path,
+    read_only: bool,
+) -> Result<Connection> {
+    let mut attempt = 0usize;
+    loop {
+        let mut cfg = Config::default().with("threads", "2")?;
+        if read_only {
+            cfg = cfg.access_mode(AccessMode::ReadOnly)?;
+        }
+        match Connection::open_with_flags(db_path, cfg) {
+            Ok(conn) => return Ok(conn),
+            Err(err) => {
+                let detail = err.to_string();
+                if is_duckdb_lock_error(&detail) {
+                    if let Some(&delay_ms) = DUCKDB_LOCK_RETRY_BACKOFF_MS.get(attempt) {
+                        attempt += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                        continue;
+                    }
+                    return Err(anyhow::Error::new(DuckDbLockError {
+                        path: db_path.to_path_buf(),
+                        detail,
+                    }));
+                }
+                let mode = if read_only { " read-only" } else { "" };
+                return Err(err).with_context(|| {
+                    format!("failed to open DuckDB{mode} at {}", db_path.display())
+                });
+            }
+        }
+    }
+}
+
 impl LakeDb {
     #[tracing::instrument(skip(paths))]
     pub fn open(paths: &WorkspacePaths) -> Result<Self> {
@@ -145,9 +226,7 @@ impl LakeDb {
         fs::create_dir_all(paths.lake_dir())?;
         fs::create_dir_all(paths.lake_parquet_dir())?;
         fs::create_dir_all(paths.lake_raw_sec_dir())?;
-        let cfg = Config::default().with("threads", "2")?;
-        let conn = Connection::open_with_flags(&db_path, cfg)
-            .with_context(|| format!("failed to open DuckDB at {}", db_path.display()))?;
+        let conn = open_connection_with_lock_retry(&db_path, false)?;
         let db = Self {
             conn,
             paths: paths.clone(),
@@ -174,11 +253,7 @@ impl LakeDb {
                     .with_context(|| format!("failed to inspect DuckDB at {}", db_path.display()));
             }
         }
-        let cfg = Config::default()
-            .access_mode(AccessMode::ReadOnly)?
-            .with("threads", "2")?;
-        let conn = Connection::open_with_flags(&db_path, cfg)
-            .with_context(|| format!("failed to open DuckDB read-only at {}", db_path.display()))?;
+        let conn = open_connection_with_lock_retry(&db_path, true)?;
         Ok(Some(Self {
             conn,
             paths: paths.clone(),

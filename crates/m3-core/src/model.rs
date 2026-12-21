@@ -726,6 +726,55 @@ impl MungerReport {
         let currency = self.typed_currency()?;
         Ok(self.net_debt.map(|d| Money::new(d, currency)))
     }
+
+    /// Rounds derived display ratios (to 4 dp) and derived currency / per-share outputs (to 2 dp)
+    /// in place for CLI/MCP response projections without mutating cached `computed/*.json`
+    /// precision or raw XBRL amounts.
+    pub fn round_for_display(&mut self) {
+        let round_opt = |v: &mut Option<Decimal>, dp: u32| {
+            if let Some(d) = v {
+                *d = d.round_dp(dp).normalize();
+            }
+        };
+        let round_row = |row: &mut AnnualMetricRow| {
+            round_opt(&mut row.gross_margin_pct, 4);
+            round_opt(&mut row.nopat, 2);
+            round_opt(&mut row.roic_pct, 4);
+            round_opt(&mut row.roic_total_capital_pct, 4);
+            round_opt(&mut row.sbc_to_ocf_pct, 4);
+        };
+        for row in &mut self.annual_rows {
+            round_row(row);
+        }
+        if let Some(ttm) = &mut self.ttm_row {
+            round_row(ttm);
+        }
+        round_opt(&mut self.roic_5y_avg_pct, 4);
+        round_opt(&mut self.roic_5y_stddev_pct, 4);
+        round_opt(&mut self.gross_margin_5y_avg_pct, 4);
+        round_opt(&mut self.gross_margin_5y_stddev_pct, 4);
+        round_opt(&mut self.share_change_3y_pct, 4);
+        round_opt(&mut self.share_change_5y_pct, 4);
+        round_opt(&mut self.net_debt_to_owner_earnings, 4);
+
+        let round_val = |val: &mut ValuationSnapshot| {
+            round_opt(&mut val.owner_earnings_per_share, 2);
+            round_opt(&mut val.strict_fcf_yield_mcap_pct, 4);
+            round_opt(&mut val.strict_fcf_yield_ev_pct, 4);
+            round_opt(&mut val.fair_value_low, 2);
+            round_opt(&mut val.fair_value_high, 2);
+            round_opt(&mut val.strike_price, 2);
+            round_opt(&mut val.distance_to_strike_pct, 4);
+            round_opt(&mut val.implied_growth_for_target_pct, 4);
+            round_opt(&mut val.expected_total_return_pct, 4);
+        };
+        if let Some(fy) = &mut self.fy_valuation {
+            round_val(fy);
+        }
+        if let Some(ttm) = &mut self.ttm_valuation {
+            round_val(ttm);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
