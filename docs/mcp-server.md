@@ -115,10 +115,18 @@ All 24 read-only tools set `annotations.readOnlyHint = true`, `destructiveHint =
 | `m3_events_list` | List ingested L1 SEC filing / news events from DuckDB | — | `ticker`, `event_type`, `unprocessed_only`, `limit` |
 | `m3_research_status` | List L2 Deep Research audit runs and monthly budget status (opportunistically reclaims stale `>= 15m` running rows when RW DuckDB is free) | — | `ticker`, `limit` |
 | `m3_app_state` | Snapshot the live state of the running `M3.app` desktop window over `control.sock` | — | `timeout_secs` |
+| `m3_today` | Inspect the deterministic daily review queue (operating changes first, honest quiet state) | — | — |
+| `m3_evidence_list` | List immutable `EvidenceSnapshot` records in the workspace | — | `ticker` |
+| `m3_understanding_show` | Inspect a company's versioned owner understanding record and eligibility state | `ticker` | `version` |
+| `m3_valuation_show` | Show deterministic valuation scenarios, willing price, and waiting plan status | `ticker` | `price` |
+| `m3_monitor_status` | List operating monitor conditions and latest evaluation status for a ticker | `ticker` | — |
+| `m3_compare` | Compare a fixed-USD waiting plan against an alternative ticker and benchmark | `amount`, `start`, `end`, `plan_a`, `alt_b`, `inputs` | `plan_a_version`, `benchmark` |
+| `m3_app_snapshot` | Capture the `nsh-agent/0.3` semantic control snapshot (24 controls) over `control.sock` | — | `timeout_secs` |
+| `m3_app_query` | Query registered `nsh-agent/0.3` semantic controls by `within`, `text`, `role`, or `section` | — | `within`, `text`, `role`, `section`, `timeout_secs` |
 
-### Controlled Action, Alan & Desktop Control Tools (`16`)
+### Controlled Action, Alan & Desktop Control Tools (`18`)
 
-All 16 action tools set `annotations.readOnlyHint = false` and `destructiveHint = false`. Calling any of them when `m3 mcp` was launched with `--read-only` returns JSON-RPC `-32602` (`tool ... is disabled in --read-only MCP mode`).
+All 18 action tools set `annotations.readOnlyHint = false` and `destructiveHint = false`. Calling any of them when `m3 mcp` was launched with `--read-only` returns JSON-RPC `-32602` (`tool ... is disabled in --read-only MCP mode`).
 
 | Tool | Description | Required Params | Optional Params | Annotations (`idempotent` / `openWorld`) |
 | :--- | :--- | :--- | :--- | :--- |
@@ -126,6 +134,7 @@ All 16 action tools set `annotations.readOnlyHint = false` and `destructiveHint 
 | `m3_alan_ask` | Run a scoped Alan interrogation turn (`company:TICKER`, `industry:SLUG`, `briefing:latest`, `portfolio`), persist the bounded session, and return prose, Turing Tape, and `InlineEvidenceCard`s | `scope`, `question` | `lang` (`zh` \| `en`), `timeout_secs` (`1..=600`, default `120`) | `false` / `true` |
 | `m3_alan_session_clear` | Clear the persisted Alan session file for a scope without touching dossiers or `human_judgment` | `scope` | — | `true` / `false` |
 | `m3_watchlist_add` | Add or update a company's Circle bucket (`core` \| `in` \| `watch` \| `out` \| `too_hard`), circle label, or Too Hard rationale in `watchlist.json` and DuckDB | `ticker` | `bucket` (default `watch`), `name`, `circle`, `reason` | `true` / `false` |
+| `m3_watchlist_remove` | Remove a ticker from `watchlist.json` and refresh DuckDB flags without deleting dossiers, memos, or journal | `ticker` | — | `true` / `false` |
 | `m3_sync` | Sync SEC EDGAR XBRL financials and Yahoo daily prices for the Circle watchlist or one ticker | — | `ticker`, `prices_only` | `true` / `true` |
 | `m3_inbox_triage` | Update an L1 signal status (`unread` \| `researching` \| `watch` \| `too_hard` \| `archived`) and optionally promote `primary_ticker` to `WATCH` | `signal_id`, `status` | `promote_watch` | `true` / `false` |
 | `m3_journal_record` | Append a pre-committed paper decision journal entry (`wait` \| `out` \| `too_hard` \| `paper_buy` \| `paper_sell`) | `ticker`, `action`, `note` | `shares`, `falsification` | `false` / `false` |
@@ -138,6 +147,7 @@ All 16 action tools set `annotations.readOnlyHint = false` and `destructiveHint 
 | `m3_app_alan` | Configure the unified Alan Canvas (`closed` \| `split` \| `immersive`, `interrogate` \| `feynman`, `scope`, `pin`, `anchor_label`, `prompt`, `submit`) in the running `M3.app` window | — | `mode`, `tab`, `scope`, `pin`, `anchor_label`, `prompt`, `submit`, `timeout_secs` (`1..=120`, default `5`) | `false` / `false` |
 | `m3_app_action` | Trigger a named UI action (`toggle_sidebar`, `open_palette`, `close_palette`, `close_company`, `sync`, `refresh_briefing`, `reset_alan`, `deep_research`) in the running `M3.app` window | `action` | `ticker`, `timeout_secs` (`1..=120`, default `5`) | `false` / `false` |
 | `m3_app_screenshot` | Capture a PNG screenshot of the running `M3.app` desktop window to `output_path` via local control IPC | `output_path` | `timeout_secs` (`1..=120`, default `5`) | `true` / `false` |
+| `m3_app_act` | Invoke an `nsh-agent/0.3` semantic control action on running `M3.app` (`steps: [{ref, action, args?, confirmToken?}]`) | `ref`, `action` | `args`, `confirm_token`, `timeout_secs` (`1..=120`, default `5`) | `false` / `false` |
 
 ## Live Desktop Control (`m3_app_*`)
 

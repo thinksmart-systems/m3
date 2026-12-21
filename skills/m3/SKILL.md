@@ -107,8 +107,16 @@ args = ["mcp"]
 | `m3_events_list` | List ingested L1 SEC filing / news events from DuckDB | `ticker`, `event_type`, `unprocessed_only`, `limit` |
 | `m3_research_status` | List L2 Deep Research audit runs & budget (reclaims `>= 15m` stale running rows if RW DuckDB is free) | `ticker`, `limit` |
 | `m3_app_state` | Snapshot live state of the running `M3.app` desktop window via `control.sock` | `timeout_secs` |
+| `m3_today` | Daily review queue (operating changes first, honest quiet state) | — |
+| `m3_evidence_list` | List immutable `EvidenceSnapshot` records | `ticker` |
+| `m3_understanding_show` | Inspect versioned owner understanding record & eligibility | `ticker` (req), `version` |
+| `m3_valuation_show` | Show deterministic valuation scenarios, willing price, and waiting plan | `ticker` (req), `price` |
+| `m3_monitor_status` | List operating monitor conditions & latest evaluation status | `ticker` (req) |
+| `m3_compare` | Compare fixed-USD waiting plan against alternative & benchmark | `amount`, `start`, `end`, `plan_a`, `alt_b`, `inputs` (req), `plan_a_version`, `benchmark` |
+| `m3_app_snapshot` | Capture `nsh-agent/0.3` semantic control snapshot (24 controls) | `timeout_secs` |
+| `m3_app_query` | Query `nsh-agent/0.3` semantic controls (`within`/`text`/`role`/`section`) | `within`, `text`, `role`, `section`, `timeout_secs` |
 
-### Controlled Action, Alan & Desktop Control Tools (`16`, `readOnlyHint: false`, `destructiveHint: false`)
+### Controlled Action, Alan & Desktop Control Tools (`18`, `readOnlyHint: false`, `destructiveHint: false`)
 
 | Tool | Purpose | Key Arguments |
 | :--- | :--- | :--- |
@@ -116,6 +124,7 @@ args = ["mcp"]
 | `m3_alan_ask` | Run a scoped Alan turn (`company:TICKER`, `industry:SLUG`, `briefing:latest`, `portfolio`), persist session, return prose, Turing Tape, and `InlineEvidenceCard`s | `scope` (req), `question` (req), `lang`, `timeout_secs` |
 | `m3_alan_session_clear` | Clear persisted Alan session file for a scope without touching dossiers or `human_judgment` | `scope` (req) |
 | `m3_watchlist_add` | Add or update a Circle company (`core` \| `in` \| `watch` \| `out` \| `too_hard`, circle, reason); `core`/`in` enforces human Feynman sign-off (`FEYNMAN_GATE_REQUIRED`) | `ticker` (req), `bucket`, `name`, `circle`, `reason` |
+| `m3_watchlist_remove` | Remove a ticker from `watchlist.json` without deleting dossiers, memos, or journal | `ticker` (req) |
 | `m3_sync` | Sync SEC EDGAR XBRL financials and Yahoo daily prices for watchlist or one ticker | `ticker`, `prices_only` |
 | `m3_inbox_triage` | Update L1 signal status (`unread` \| `researching` \| `watch` \| `too_hard` \| `archived`) and optionally promote to `WATCH` | `signal_id` (req), `status` (req), `promote_watch` |
 | `m3_journal_record` | Append a pre-committed paper decision (`wait` \| `out` \| `too_hard` \| `paper_buy` \| `paper_sell`); `paper_buy` enforces human Feynman sign-off (`FEYNMAN_GATE_REQUIRED`) | `ticker` (req), `action` (req), `note` (req), `shares`, `falsification` |
@@ -128,6 +137,7 @@ args = ["mcp"]
 | `m3_app_alan` | Configure unified Alan Canvas (`closed`\|`split`\|`immersive`, `interrogate`\|`feynman`, `scope`, `pin`, `anchor_label`, `prompt`, `submit`) | `mode`, `tab`, `scope`, `pin`, `anchor_label`, `prompt`, `submit`, `timeout_secs` |
 | `m3_app_action` | Trigger UI action (`toggle_sidebar`, `open_palette`, `close_palette`, `close_company`, `sync`, `refresh_briefing`, `reset_alan`, `deep_research`) | `action` (req), `ticker`, `timeout_secs` |
 | `m3_app_screenshot` | Capture a PNG screenshot of the running `M3.app` window to `output_path` | `output_path` (req), `timeout_secs` |
+| `m3_app_act` | Invoke `nsh-agent/0.3` semantic control action (`steps: [{ref, action, args?, confirmToken?}]`) | `ref` (req), `action` (req), `args`, `confirm_token`, `timeout_secs` |
 
 ---
 

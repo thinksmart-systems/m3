@@ -1002,6 +1002,222 @@ impl McpServer {
                     timeout_secs,
                 ))
             }
+            "m3_today" => {
+                reject_unknown_keys(args, &[])?;
+                Ok(self.require_workspace().and_then(|paths| {
+                    let queue = m3_core::today_review::build_today_review_from_workspace_read_only(
+                        paths,
+                        m3_core::store::now_ms(),
+                    )?;
+                    Ok(json!({
+                        "schema_version": 1,
+                        "ok": true,
+                        "data": queue,
+                    }))
+                }))
+            }
+            "m3_evidence_list" => {
+                reject_unknown_keys(args, &["ticker"])?;
+                let ticker = optional_trimmed_string(args, "ticker")?;
+                let mut cli_args = vec!["list".to_owned()];
+                if let Some(t) = ticker {
+                    cli_args.push(t);
+                }
+                Ok(self
+                    .require_workspace()
+                    .and_then(|paths| crate::evidence_cmd::cmd_evidence(paths, &cli_args)))
+            }
+            "m3_understanding_show" => {
+                reject_unknown_keys(args, &["ticker", "version"])?;
+                let ticker = require_non_empty_string(args, "ticker")?;
+                let version = optional_usize_range(args, "version", 1, usize::MAX)?;
+                let mut cli_args = vec!["show".to_owned(), ticker];
+                if let Some(v) = version {
+                    cli_args.push("--version".to_owned());
+                    cli_args.push(v.to_string());
+                }
+                Ok(self.require_workspace().and_then(|paths| {
+                    crate::understanding_cmd::cmd_understanding(paths, &cli_args)
+                }))
+            }
+            "m3_valuation_show" => {
+                reject_unknown_keys(args, &["ticker", "price"])?;
+                let ticker = require_non_empty_string(args, "ticker")?;
+                let price = optional_decimal_any(args, "price")?;
+                let mut cli_args = vec!["show".to_owned(), ticker];
+                if let Some(p) = price {
+                    cli_args.push("--price".to_owned());
+                    cli_args.push(p.normalize().to_string());
+                }
+                Ok(self
+                    .require_workspace()
+                    .and_then(|paths| crate::valuation_plan_cmd::cmd_valuation(paths, &cli_args)))
+            }
+            "m3_monitor_status" => {
+                reject_unknown_keys(args, &["ticker"])?;
+                let ticker = require_non_empty_string(args, "ticker")?;
+                Ok(self.require_workspace().and_then(|paths| {
+                    let parsed = m3_core::Ticker::parse(&ticker)?.into_inner();
+                    let conditions =
+                        m3_core::operating_monitor::list_operating_conditions(paths, &parsed)?;
+                    let latest_report =
+                        m3_core::operating_monitor::load_latest_operating_report(paths, &parsed)?;
+                    let evaluation_state = match latest_report.as_ref() {
+                        None => "unevaluated",
+                        Some(report)
+                            if !report.active_challenges.is_empty()
+                                || report.results.iter().any(|r| {
+                                    matches!(
+                                        r.verdict,
+                                        m3_core::operating_monitor::OperatingConditionVerdict::PremiseChallenged { .. }
+                                    )
+                                }) =>
+                        {
+                            "premise_challenged"
+                        }
+                        Some(report)
+                            if report.results.iter().any(|r| {
+                                matches!(
+                                    r.verdict,
+                                    m3_core::operating_monitor::OperatingConditionVerdict::NeedsManualVerification { .. }
+                                )
+                            }) =>
+                        {
+                            "needs_manual_verification"
+                        }
+                        Some(report) if report.results.is_empty() => "unevaluated",
+                        Some(_) => "intact",
+                    };
+                    Ok(json!({
+                        "schema_version": 1,
+                        "ok": true,
+                        "data": {
+                            "ticker": parsed,
+                            "conditions": conditions,
+                            "evaluation_state": evaluation_state,
+                            "latest_report": latest_report,
+                        }
+                    }))
+                }))
+            }
+            "m3_compare" => {
+                reject_unknown_keys(
+                    args,
+                    &[
+                        "amount",
+                        "start",
+                        "end",
+                        "plan_a",
+                        "plan_a_version",
+                        "alt_b",
+                        "benchmark",
+                        "inputs",
+                    ],
+                )?;
+                let amount = optional_decimal_any(args, "amount")?
+                    .ok_or_else(|| JsonRpcError::invalid_params("argument `amount` is required"))?;
+                let start = require_non_empty_string(args, "start")?;
+                let end = require_non_empty_string(args, "end")?;
+                let plan_a = require_non_empty_string(args, "plan_a")?;
+                let alt_b = require_non_empty_string(args, "alt_b")?;
+                let inputs = require_non_empty_string(args, "inputs")?;
+                let plan_a_version = optional_usize_range(args, "plan_a_version", 1, usize::MAX)?;
+                let benchmark = optional_trimmed_string(args, "benchmark")?;
+                let mut cli_args = vec![
+                    "capital".to_owned(),
+                    "--amount".to_owned(),
+                    amount.normalize().to_string(),
+                    "--start".to_owned(),
+                    start,
+                    "--end".to_owned(),
+                    end,
+                    "--plan-a".to_owned(),
+                    plan_a,
+                    "--alt-b".to_owned(),
+                    alt_b,
+                    "--inputs".to_owned(),
+                    inputs,
+                ];
+                if let Some(v) = plan_a_version {
+                    cli_args.push("--plan-a-version".to_owned());
+                    cli_args.push(v.to_string());
+                }
+                if let Some(b) = benchmark {
+                    cli_args.push("--benchmark".to_owned());
+                    cli_args.push(b);
+                }
+                Ok(self
+                    .require_workspace()
+                    .and_then(|paths| crate::compare_cmd::cmd_compare(paths, &cli_args)))
+            }
+            "m3_app_snapshot" => {
+                reject_unknown_keys(args, &["timeout_secs"])?;
+                let timeout_secs = optional_app_timeout_secs(args)?;
+                Ok(crate::alan_cmd::execute_app_nsh_agent_opt(
+                    self.app_control_socket.as_deref(),
+                    "snapshot",
+                    json!({}),
+                    timeout_secs,
+                ))
+            }
+            "m3_app_query" => {
+                reject_unknown_keys(args, &["within", "text", "role", "section", "timeout_secs"])?;
+                let mut params = Map::new();
+                for key in ["within", "text", "role", "section"] {
+                    if let Some(val) = optional_trimmed_string(args, key)? {
+                        params.insert(key.to_owned(), json!(val));
+                    }
+                }
+                let timeout_secs = optional_app_timeout_secs(args)?;
+                Ok(crate::alan_cmd::execute_app_nsh_agent_opt(
+                    self.app_control_socket.as_deref(),
+                    "query",
+                    Value::Object(params),
+                    timeout_secs,
+                ))
+            }
+            "m3_app_act" => {
+                reject_unknown_keys(
+                    args,
+                    &["ref", "action", "args", "confirm_token", "timeout_secs"],
+                )?;
+                let target_ref = require_non_empty_string(args, "ref")?;
+                let action = require_non_empty_string(args, "action")?;
+                let step_args = match args.get("args") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Array(items)) => Some(items.clone()),
+                    Some(_) => {
+                        return Err(JsonRpcError::invalid_params(
+                            "argument `args` must be a JSON array",
+                        ));
+                    }
+                };
+                let confirm_token = optional_trimmed_string(args, "confirm_token")?;
+                let timeout_secs = optional_app_timeout_secs(args)?;
+                let mut step = Map::new();
+                step.insert("ref".to_owned(), json!(target_ref));
+                step.insert("action".to_owned(), json!(action));
+                if let Some(items) = step_args {
+                    step.insert("args".to_owned(), Value::Array(items));
+                }
+                if let Some(tok) = confirm_token {
+                    step.insert("confirmToken".to_owned(), json!(tok));
+                }
+                Ok(crate::alan_cmd::execute_app_nsh_agent_opt(
+                    self.app_control_socket.as_deref(),
+                    "act",
+                    json!({ "steps": [Value::Object(step)] }),
+                    timeout_secs,
+                ))
+            }
+            "m3_watchlist_remove" => {
+                reject_unknown_keys(args, &["ticker"])?;
+                let ticker = require_non_empty_string(args, "ticker")?;
+                let cli_args = vec!["remove".to_owned(), ticker];
+                Ok(self
+                    .require_workspace()
+                    .and_then(|paths| crate::alan_cmd::cmd_watchlist(paths, &cli_args)))
+            }
             unknown => Err(JsonRpcError::invalid_params(format!(
                 "unknown tool `{unknown}`"
             ))),

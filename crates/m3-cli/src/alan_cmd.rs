@@ -487,8 +487,24 @@ fn execute_app_nsh_agent(
     params: serde_json::Value,
     timeout_secs: u64,
 ) -> Result<serde_json::Value> {
-    let sock = app_control::control_socket_path()?;
-    execute_app_nsh_agent_at(&sock, method, params, timeout_secs)
+    execute_app_nsh_agent_opt(None, method, params, timeout_secs)
+}
+
+pub(crate) fn execute_app_nsh_agent_opt(
+    socket_override: Option<&Path>,
+    method: &str,
+    params: serde_json::Value,
+    timeout_secs: u64,
+) -> Result<serde_json::Value> {
+    let default_sock;
+    let sock = match socket_override {
+        Some(path) => path,
+        None => {
+            default_sock = app_control::control_socket_path()?;
+            default_sock.as_path()
+        }
+    };
+    execute_app_nsh_agent_at(sock, method, params, timeout_secs)
 }
 
 pub(crate) fn execute_app_nsh_agent_at(
@@ -565,7 +581,7 @@ pub(super) fn cmd_memo(paths: &WorkspacePaths, args: &[String]) -> Result<serde_
     }
 }
 
-pub(super) fn cmd_watchlist(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value> {
+pub(crate) fn cmd_watchlist(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value> {
     let sub = args.first().map(String::as_str).unwrap_or("");
     match sub {
         "remove" => {

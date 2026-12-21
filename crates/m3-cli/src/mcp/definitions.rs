@@ -1015,5 +1015,136 @@ pub fn tool_definitions() -> Vec<Value> {
             true,
             false,
         ),
+        tool_def(
+            "m3_today",
+            "Inspect the deterministic daily review queue (operating changes first, deduplicated, honest quiet state).",
+            empty_object_schema(),
+        ),
+        tool_def(
+            "m3_evidence_list",
+            "List immutable EvidenceSnapshots in the workspace (optionally filtered by ticker).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "ticker": { "type": "string", "description": "Optional stock ticker filter." }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        tool_def(
+            "m3_understanding_show",
+            "Inspect a company's versioned owner understanding record and eligibility state (read-only).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "ticker": { "type": "string", "minLength": 1, "description": "Stock ticker symbol." },
+                    "version": { "type": "integer", "minimum": 1, "description": "Optional specific judgment version." }
+                },
+                "required": ["ticker"],
+                "additionalProperties": false
+            }),
+        ),
+        tool_def(
+            "m3_valuation_show",
+            "Show deterministic valuation scenarios, willing price, and waiting plan status for a ticker.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "ticker": { "type": "string", "minLength": 1, "description": "Stock ticker symbol." },
+                    "price": { "type": ["number", "string"], "description": "Optional what-if price override." }
+                },
+                "required": ["ticker"],
+                "additionalProperties": false
+            }),
+        ),
+        tool_def(
+            "m3_monitor_status",
+            "List defined operating monitor conditions and latest evaluation status for a ticker.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "ticker": { "type": "string", "minLength": 1, "description": "Stock ticker symbol." }
+                },
+                "required": ["ticker"],
+                "additionalProperties": false
+            }),
+        ),
+        tool_def(
+            "m3_compare",
+            "Compare a fixed-USD valuation waiting plan against an alternative ticker and benchmark over a historical window (read-only).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "amount": { "type": ["number", "string"], "description": "Capital amount in USD." },
+                    "start": { "type": "string", "minLength": 1, "description": "Start date YYYY-MM-DD." },
+                    "end": { "type": "string", "minLength": 1, "description": "End date YYYY-MM-DD." },
+                    "plan_a": { "type": "string", "minLength": 1, "description": "Plan A ticker." },
+                    "plan_a_version": { "type": "integer", "minimum": 1, "description": "Optional Plan A version." },
+                    "alt_b": { "type": "string", "minLength": 1, "description": "Alternative B ticker." },
+                    "benchmark": { "type": "string", "description": "Optional benchmark ticker (default: SPY)." },
+                    "inputs": { "type": "string", "minLength": 1, "description": "Path to local comparison inputs JSON." }
+                },
+                "required": ["amount", "start", "end", "plan_a", "alt_b", "inputs"],
+                "additionalProperties": false
+            }),
+        ),
+        tool_def(
+            "m3_app_snapshot",
+            "Capture the `nsh-agent/0.3` semantic control snapshot (all 24 registered controls) from running M3.app over `control.sock`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 120, "default": 5 }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        tool_def(
+            "m3_app_query",
+            "Query registered `nsh-agent/0.3` semantic controls in running M3.app by `within`, `text`, `role`, or `section`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "within": { "type": "string" },
+                    "text": { "type": "string" },
+                    "role": { "type": "string" },
+                    "section": { "type": "string" },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 120, "default": 5 }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        action_tool_def(
+            "m3_app_act",
+            "Invoke an `nsh-agent/0.3` semantic control action on running M3.app (`steps: [{ref, action, args?, confirmToken?}]`). Respects `--read-only` and two-phase `confirmToken`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "ref": { "type": "string", "minLength": 1, "description": "Control ID or label." },
+                    "action": { "type": "string", "minLength": 1, "description": "Action name (e.g. select, open, setValue)." },
+                    "args": { "type": "array", "description": "Optional JSON argument list for the action." },
+                    "confirm_token": { "type": "string", "description": "Optional two-phase confirmToken returned by a gated step." },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 120, "default": 5 }
+                },
+                "required": ["ref", "action"],
+                "additionalProperties": false
+            }),
+            false,
+            false,
+        ),
+        action_tool_def(
+            "m3_watchlist_remove",
+            "Remove a ticker from `workbench/watchlist.json` and refresh DuckDB flags without deleting dossiers, memos, or journal entries.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "ticker": { "type": "string", "minLength": 1, "description": "Stock ticker symbol to remove." }
+                },
+                "required": ["ticker"],
+                "additionalProperties": false
+            }),
+            true,
+            false,
+        ),
     ]
 }
