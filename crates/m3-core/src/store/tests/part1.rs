@@ -583,13 +583,14 @@ fn migration_metadata_separation_quote_alignment_and_journal_valuation_freeze_wo
         ..p1
     };
     write_json_atomic(&paths.price_path("GEN2"), &p2).unwrap();
-    let entry = record_journal_entry(
+    let entry = record_journal_entry_with_gate(
         &paths,
         "GEN2",
         JournalAction::PaperBuy,
         "Aligned test",
         None,
         None,
+        FeynmanGatePolicy::HumanOverride,
     )
     .unwrap();
     assert_eq!(entry.price, Some(Decimal::from(200)));
@@ -718,13 +719,14 @@ fn migration_metadata_separation_quote_alignment_and_journal_valuation_freeze_wo
         stamp_before
     );
 
-    let w_entry = record_journal_entry(
+    let w_entry = record_journal_entry_with_gate(
         &paths,
         "SBCWW",
         JournalAction::PaperBuy,
         "Warrant check",
         None,
         None,
+        FeynmanGatePolicy::HumanOverride,
     )
     .unwrap();
     assert_eq!(w_entry.price, Some(Decimal::from(5)));
@@ -937,13 +939,14 @@ fn round10_journal_rejects_expired_quotes_and_suppresses_class_mismatch_yield() 
             .unwrap()
             .strict_fcf_yield_mcap_pct = Some(Decimal::from(15));
         write_json_atomic(&paths.computed_report_path(ticker), &prev).unwrap();
-        let entry = record_journal_entry(
+        let entry = record_journal_entry_with_gate(
             &paths,
             ticker,
             JournalAction::PaperBuy,
             "Expired check",
             None,
             None,
+            FeynmanGatePolicy::HumanOverride,
         )
         .unwrap();
         assert_eq!(entry.price, None);
@@ -1004,13 +1007,14 @@ fn round10_journal_rejects_expired_quotes_and_suppresses_class_mismatch_yield() 
         .unwrap()
         .strict_fcf_yield_mcap_pct = Some(Decimal::from(5));
     write_json_atomic(&paths.computed_report_path("BRK-B"), &brk_prev).unwrap();
-    let brk_entry = record_journal_entry(
+    let brk_entry = record_journal_entry_with_gate(
         &paths,
         "BRK-B",
         JournalAction::PaperBuy,
         "Share class guard",
         None,
         None,
+        FeynmanGatePolicy::HumanOverride,
     )
     .unwrap();
     assert_eq!(brk_entry.price, Some(Decimal::from(451)));

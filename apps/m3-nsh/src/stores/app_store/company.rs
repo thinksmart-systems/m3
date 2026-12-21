@@ -108,9 +108,18 @@ impl AppStore {
     }
 
     pub fn move_company_bucket(self, ticker: &str, target: Bucket) {
+        self.move_company_bucket_with_gate(ticker, target, store::FeynmanGatePolicy::Enforce);
+    }
+
+    fn move_company_bucket_with_gate(
+        self,
+        ticker: &str,
+        target: Bucket,
+        gate: store::FeynmanGatePolicy,
+    ) {
         let paths = self.paths.get_untracked();
         let l = self.lang.get_untracked();
-        match store::update_company_bucket(&paths, ticker, target) {
+        match store::update_company_bucket_with_gate(&paths, ticker, target, gate) {
             Ok(_) => {
                 self.reload_from_disk();
                 self.set_info_notice(match l {
@@ -155,7 +164,11 @@ impl AppStore {
         let norm_ticker = ticker.trim().to_ascii_uppercase();
         self.pending_graduation_ticker.set(None);
         if !norm_ticker.is_empty() {
-            self.set_company_bucket(&norm_ticker, Bucket::Core);
+            self.move_company_bucket_with_gate(
+                &norm_ticker,
+                Bucket::Core,
+                store::FeynmanGatePolicy::HumanOverride,
+            );
         }
     }
 

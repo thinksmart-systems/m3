@@ -1045,3 +1045,166 @@ fn dossier_human_judgment_helpers_save_deduplicate_and_sign_off_atomically() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn feynman_graduation_gate_blocks_core_and_paper_buy_until_verified() {
+    let dir =
+        std::env::temp_dir().join(format!("m3-store-feynman-gate-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let paths = WorkspacePaths::from_root(dir.clone());
+    save_watchlist(
+        &paths,
+        &WatchlistFile {
+            schema_version: 1,
+            benchmark_symbol: "^GSPC".into(),
+            default_target_return_pct: Decimal::from(10),
+            companies: Vec::new(),
+        },
+    )
+    .unwrap();
+    save_journal(
+        &paths,
+        &DecisionJournal {
+            schema_version: 1,
+            account_note: "test".into(),
+            currency: "USD".into(),
+            starting_cash: Decimal::from(100_000),
+            cash_balance: Decimal::from(100_000),
+            benchmark_symbol: "^GSPC".into(),
+            benchmark_start_price: None,
+            positions: Vec::new(),
+            entries: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    // Watch bucket does not require Feynman verification.
+    let added = add_or_update_company(
+        &paths,
+        "CSU.TO",
+        Bucket::Watch,
+        Some("Constellation Software"),
+        Some("VMS"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(added.bucket, Bucket::Watch);
+
+    // Upgrading to Core or adding directly to Core without Feynman sign-off fails closed.
+    let core_err = add_or_update_company(&paths, "CSU.TO", Bucket::Core, None, None, None)
+        .expect_err("unverified Core upgrade must be blocked");
+    let gate_err = core_err
+        .downcast_ref::<FeynmanGateError>()
+        .expect("error must be typed FeynmanGateError");
+    assert_eq!(gate_err.code(), FEYNMAN_GATE_ERROR_CODE);
+    assert!(gate_err.remediation.contains("--allow-unverified-feynman"));
+    assert_eq!(
+        load_watchlist(&paths).unwrap().companies[0].bucket,
+        Bucket::Watch
+    );
+
+    let direct_err = add_or_update_company_with_cik(
+        &paths,
+        "LVMH.PA",
+        Bucket::Core,
+        Some("LVMH"),
+        None,
+        None,
+        None,
+    )
+    .expect_err("direct unverified Core add must be blocked");
+    assert!(direct_err.downcast_ref::<FeynmanGateError>().is_some());
+    assert_eq!(load_watchlist(&paths).unwrap().companies.len(), 1);
+
+    // Moving an existing company into Core via `update_company_bucket` also fails closed.
+    let bucket_err = update_company_bucket(&paths, "CSU.TO", Bucket::Core)
+        .expect_err("unverified update_company_bucket to Core must be blocked");
+    let bucket_gate = bucket_err
+        .downcast_ref::<FeynmanGateError>()
+        .expect("update_company_bucket error must be typed FeynmanGateError");
+    assert_eq!(bucket_gate.code(), FEYNMAN_GATE_ERROR_CODE);
+    assert_eq!(
+        load_watchlist(&paths).unwrap().companies[0].bucket,
+        Bucket::Watch
+    );
+
+    // Journal Wait succeeds, while PaperBuy fails closed without Feynman verification.
+    let wait_entry = record_journal_entry(
+        &paths,
+        "CSU.TO",
+        JournalAction::Wait,
+        "Studying decentralization",
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(wait_entry.action, JournalAction::Wait);
+
+    let buy_err = record_journal_entry(
+        &paths,
+        "CSU.TO",
+        JournalAction::PaperBuy,
+        "Premature buy",
+        Some(Decimal::from(5)),
+        None,
+    )
+    .expect_err("unverified paper_buy must be blocked");
+    let buy_gate = buy_err
+        .downcast_ref::<FeynmanGateError>()
+        .expect("paper_buy error must be typed FeynmanGateError");
+    assert_eq!(buy_gate.code(), FEYNMAN_GATE_ERROR_CODE);
+    assert_eq!(load_journal(&paths).unwrap().entries.len(), 1);
+
+    // Explicit HumanOverride succeeds on an unverified ticker.
+    let overridden_core = add_or_update_company_with_cik_and_gate(
+        &paths,
+        "LVMH.PA",
+        Bucket::Core,
+        Some("LVMH"),
+        None,
+        None,
+        None,
+        FeynmanGatePolicy::HumanOverride,
+    )
+    .unwrap();
+    assert_eq!(overridden_core.bucket, Bucket::Core);
+    let overridden_buy = record_journal_entry_with_gate(
+        &paths,
+        "LVMH.PA",
+        JournalAction::PaperBuy,
+        "Explicit human override",
+        Some(Decimal::from(2)),
+        None,
+        FeynmanGatePolicy::HumanOverride,
+    )
+    .unwrap();
+    assert_eq!(overridden_buy.action, JournalAction::PaperBuy);
+
+    // Completing human Feynman sign-off unblocks both Core and PaperBuy under Enforce.
+    apply_feynman_sign_off(
+        &paths,
+        "CSU.TO",
+        "Serial acquirer of sticky VMS".into(),
+        vec!["Organic maintenance attrition > 5%".into()],
+        "2026-12-21T00:00:00Z".into(),
+    )
+    .unwrap();
+    let promoted = add_or_update_company(&paths, "CSU.TO", Bucket::Core, None, None, None).unwrap();
+    assert_eq!(promoted.bucket, Bucket::Core);
+    let moved_back = update_company_bucket(&paths, "CSU.TO", Bucket::Watch).unwrap();
+    assert_eq!(moved_back.bucket, Bucket::Watch);
+    let re_promoted = update_company_bucket(&paths, "CSU.TO", Bucket::Core).unwrap();
+    assert_eq!(re_promoted.bucket, Bucket::Core);
+    let verified_buy = record_journal_entry(
+        &paths,
+        "CSU.TO",
+        JournalAction::PaperBuy,
+        "Verified thesis",
+        Some(Decimal::from(5)),
+        Some("Organic maintenance attrition > 5%"),
+    )
+    .unwrap();
+    assert_eq!(verified_buy.action, JournalAction::PaperBuy);
+
+    let _ = fs::remove_dir_all(&dir);
+}

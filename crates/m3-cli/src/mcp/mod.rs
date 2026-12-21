@@ -1062,11 +1062,7 @@ fn tool_call_result(domain_result: Result<Value>) -> Value {
             })
         }
         Err(err) => {
-            let payload = json!({
-                "schema_version": 1,
-                "ok": false,
-                "error": format!("{err:#}"),
-            });
+            let payload = crate::error_payload(&err);
             let text = serde_json::to_string(&payload).unwrap_or_else(|_| payload.to_string());
             json!({
                 "content": [{

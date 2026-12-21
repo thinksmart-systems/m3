@@ -635,6 +635,7 @@ fn cli_universe_status_screen_and_peers_on_synthetic_lake() {
             "PTC Inc.".into(),
             "--circle".into(),
             "CAD/PLM".into(),
+            "--allow-unverified-feynman".into(),
         ],
     )
     .unwrap();
@@ -1320,6 +1321,121 @@ fn cli_l1_events_inbox_and_universe_similar_validation_and_queries() {
     .unwrap();
     assert_eq!(sim_with_fin["ok"], true);
     assert_eq!(sim_with_fin["data"]["hits"][0]["company"]["ticker"], "BAC");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_add_core_and_journal_paper_buy_enforce_feynman_gate_with_explicit_override() {
+    let dir = std::env::temp_dir().join(format!("m3-cli-feynman-gate-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let paths = WorkspacePaths::from_root(dir.clone());
+    store::save_watchlist(
+        &paths,
+        &WatchlistFile {
+            schema_version: 1,
+            benchmark_symbol: "^GSPC".into(),
+            default_target_return_pct: Decimal::from(10),
+            companies: Vec::new(),
+        },
+    )
+    .unwrap();
+    store::save_journal(
+        &paths,
+        &DecisionJournal {
+            schema_version: 1,
+            account_note: "test".into(),
+            currency: "USD".into(),
+            starting_cash: Decimal::from(100_000),
+            cash_balance: Decimal::from(100_000),
+            benchmark_symbol: "^GSPC".into(),
+            benchmark_start_price: None,
+            positions: Vec::new(),
+            entries: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    // 1. `m3 add --bucket core` fails closed with structured FEYNMAN_GATE_REQUIRED payload.
+    let add_err = run(
+        &paths,
+        &[
+            "add".into(),
+            "CSU.TO".into(),
+            "--bucket".into(),
+            "core".into(),
+            "--name".into(),
+            "Constellation Software".into(),
+        ],
+    )
+    .expect_err("unverified m3 add --bucket core must fail");
+    let add_payload = error_payload(&add_err);
+    assert_eq!(add_payload["ok"], false);
+    assert_eq!(add_payload["error_code"], store::FEYNMAN_GATE_ERROR_CODE);
+    assert!(
+        add_payload["remediation"]
+            .as_str()
+            .is_some_and(|s| s.contains("--allow-unverified-feynman"))
+    );
+
+    // 2. `m3 journal record --action paper_buy` fails closed with FEYNMAN_GATE_REQUIRED.
+    let buy_err = run(
+        &paths,
+        &[
+            "journal".into(),
+            "record".into(),
+            "--ticker".into(),
+            "CSU.TO".into(),
+            "--action".into(),
+            "paper_buy".into(),
+            "--shares".into(),
+            "3".into(),
+            "--note".into(),
+            "Attempt bypass".into(),
+        ],
+    )
+    .expect_err("unverified m3 journal record paper_buy must fail");
+    let buy_payload = error_payload(&buy_err);
+    assert_eq!(buy_payload["ok"], false);
+    assert_eq!(buy_payload["error_code"], store::FEYNMAN_GATE_ERROR_CODE);
+    assert!(buy_payload["remediation"].as_str().is_some());
+
+    // 3. Explicit human CLI override succeeds for both commands.
+    let add_ok = run(
+        &paths,
+        &[
+            "add".into(),
+            "CSU.TO".into(),
+            "--bucket".into(),
+            "core".into(),
+            "--name".into(),
+            "Constellation Software".into(),
+            "--allow-unverified-feynman".into(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(add_ok["ok"], true);
+    assert_eq!(add_ok["data"]["bucket"], "core");
+
+    let buy_ok = run(
+        &paths,
+        &[
+            "journal".into(),
+            "record".into(),
+            "--ticker".into(),
+            "CSU.TO".into(),
+            "--action".into(),
+            "paper_buy".into(),
+            "--shares".into(),
+            "3".into(),
+            "--note".into(),
+            "Human CLI override".into(),
+            "--allow-unverified-feynman".into(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(buy_ok["ok"], true);
+    assert_eq!(buy_ok["data"]["action"], "PAPER_BUY");
 
     let _ = fs::remove_dir_all(&dir);
 }

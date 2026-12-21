@@ -65,6 +65,14 @@ fn journal_intent_preserves_balances_and_only_fresh_quotes_restore_totals() {
         });
     }
     store::save_journal(&paths, &journal).unwrap();
+    store::apply_feynman_sign_off(
+        &paths,
+        "MISS",
+        "Verified thesis".into(),
+        vec!["Operating margin < 10%".into()],
+        "2026-12-21".into(),
+    )
+    .unwrap();
     let now = now_ms();
     let save_quote = |ticker: &str, time| {
         store::write_json_atomic(

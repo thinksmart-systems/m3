@@ -593,7 +593,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         action_tool_def(
             "m3_watchlist_add",
-            "Add or update a company's Circle bucket (`core|in|watch|out|too_hard`), circle label, or Too Hard rationale in watchlist.json and DuckDB.",
+            "Add or update a company's Circle bucket (`core|in|watch|out|too_hard`), circle label, or Too Hard rationale in watchlist.json and DuckDB. Moving into `core`/`in` requires completed human Feynman verification (`FEYNMAN_GATE_REQUIRED`).",
             json!({
                 "type": "object",
                 "properties": {
@@ -678,7 +678,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         action_tool_def(
             "m3_journal_record",
-            "Append a pre-committed paper decision journal entry (`wait|out|too_hard|paper_buy|paper_sell`). Never mutates human_judgment.",
+            "Append a pre-committed paper decision journal entry (`wait|out|too_hard|paper_buy|paper_sell`). `paper_buy` requires completed human Feynman verification (`FEYNMAN_GATE_REQUIRED`). Never mutates human_judgment.",
             json!({
                 "type": "object",
                 "properties": {

@@ -142,20 +142,30 @@ pub fn run_cli_args(args: &[String]) -> Result<i32> {
     Ok(print_cli_result(run(&paths, &forwarded), format))
 }
 
+pub(crate) fn error_payload(err: &anyhow::Error) -> serde_json::Value {
+    if let Some(gate_err) = err.downcast_ref::<store::FeynmanGateError>() {
+        return json!({
+            "schema_version": 1,
+            "ok": false,
+            "error_code": gate_err.code(),
+            "error": gate_err.message,
+            "remediation": gate_err.remediation,
+        });
+    }
+    json!({
+        "schema_version": 1,
+        "ok": false,
+        "error": format!("{err:#}"),
+    })
+}
+
 fn print_cli_result(result: Result<serde_json::Value>, format: OutputFormat) -> i32 {
     let (value, code) = match result {
         Ok(val) => {
             let code = if val["ok"] == false { 1 } else { 0 };
             (val, code)
         }
-        Err(err) => (
-            json!({
-                "schema_version": 1,
-                "ok": false,
-                "error": format!("{err:#}")
-            }),
-            1,
-        ),
+        Err(err) => (error_payload(&err), 1),
     };
     let use_pretty = match format {
         OutputFormat::Pretty => true,
@@ -384,6 +394,7 @@ fn cmd_add(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value>
     let mut name: Option<String> = None;
     let mut circle: Option<String> = None;
     let mut reason: Option<String> = None;
+    let mut gate = store::FeynmanGatePolicy::Enforce;
 
     let mut i = 1;
     while i < args.len() {
@@ -405,18 +416,22 @@ fn cmd_add(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value>
                 i += 1;
                 reason = Some(args.get(i).context("--reason requires value")?.clone());
             }
+            "--allow-unverified-feynman" => {
+                gate = store::FeynmanGatePolicy::HumanOverride;
+            }
             other => anyhow::bail!("unknown add flag: {other}"),
         }
         i += 1;
     }
 
-    execute_watchlist_add(
+    execute_watchlist_add_with_gate(
         paths,
         sym,
         bucket,
         name.as_deref(),
         circle.as_deref(),
         reason.as_deref(),
+        gate,
     )
 }
 
@@ -428,7 +443,29 @@ pub(crate) fn execute_watchlist_add(
     circle: Option<&str>,
     reason: Option<&str>,
 ) -> Result<serde_json::Value> {
-    let entry = store::add_or_update_company(paths, ticker, bucket, name, circle, reason)?;
+    execute_watchlist_add_with_gate(
+        paths,
+        ticker,
+        bucket,
+        name,
+        circle,
+        reason,
+        store::FeynmanGatePolicy::Enforce,
+    )
+}
+
+fn execute_watchlist_add_with_gate(
+    paths: &WorkspacePaths,
+    ticker: &str,
+    bucket: Bucket,
+    name: Option<&str>,
+    circle: Option<&str>,
+    reason: Option<&str>,
+    gate: store::FeynmanGatePolicy,
+) -> Result<serde_json::Value> {
+    let entry = store::add_or_update_company_with_cik_and_gate(
+        paths, ticker, bucket, name, None, circle, reason, gate,
+    )?;
 
     if paths.lake_db_path().exists() {
         let db = LakeDb::open(paths).context(
@@ -455,6 +492,7 @@ fn cmd_journal(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Va
             let mut note: Option<String> = None;
             let mut shares: Option<Decimal> = None;
             let mut falsification: Option<String> = None;
+            let mut gate = store::FeynmanGatePolicy::Enforce;
 
             let mut i = 1;
             while i < args.len() {
@@ -487,18 +525,22 @@ fn cmd_journal(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Va
                                 .clone(),
                         );
                     }
+                    "--allow-unverified-feynman" => {
+                        gate = store::FeynmanGatePolicy::HumanOverride;
+                    }
                     other => anyhow::bail!("unknown journal record flag: {other}"),
                 }
                 i += 1;
             }
 
-            execute_journal_record(
+            execute_journal_record_with_gate(
                 paths,
                 ticker.as_deref().context("--ticker is required")?,
                 action.context("--action is required")?,
                 note.as_deref().context("--note is required")?,
                 shares,
                 falsification.as_deref(),
+                gate,
             )
         }
         _ => anyhow::bail!(
@@ -524,7 +566,35 @@ pub(crate) fn execute_journal_record(
     shares: Option<Decimal>,
     falsification: Option<&str>,
 ) -> Result<serde_json::Value> {
-    let entry = store::record_journal_entry(paths, ticker, action, note, shares, falsification)?;
+    execute_journal_record_with_gate(
+        paths,
+        ticker,
+        action,
+        note,
+        shares,
+        falsification,
+        store::FeynmanGatePolicy::Enforce,
+    )
+}
+
+fn execute_journal_record_with_gate(
+    paths: &WorkspacePaths,
+    ticker: &str,
+    action: JournalAction,
+    note: &str,
+    shares: Option<Decimal>,
+    falsification: Option<&str>,
+    gate: store::FeynmanGatePolicy,
+) -> Result<serde_json::Value> {
+    let entry = store::record_journal_entry_with_gate(
+        paths,
+        ticker,
+        action,
+        note,
+        shares,
+        falsification,
+        gate,
+    )?;
     Ok(json!({
         "schema_version": 1,
         "ok": true,
