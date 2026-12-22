@@ -9,7 +9,6 @@ use m3_core::{
     lake::{LakeDb, UniverseFilter, UniverseSortBy, UniverseSummary},
     lake_l1::{SignalKind, SignalStatus, SimilarSearchFilter},
     lake_l2::{self, DEFAULT_STALE_RESEARCH_RUN_MS},
-    model::Bucket,
     proactive::{self, BriefingPeriod, TriageVerdict},
     research::{self, DeepResearchRequest},
     store::{self, WorkspacePaths},
@@ -305,14 +304,21 @@ fn cmd_events_catchup(paths: &WorkspacePaths, args: &[String]) -> Result<serde_j
         i += 1;
     }
 
-    let report = events::catchup_events_with_progress(paths, &opts, |msg| {
+    match events::catchup_events_with_progress(paths, &opts, |msg| {
         eprintln!("[m3 events catchup] {msg}");
-    })?;
-    Ok(json!({
-        "schema_version": 1,
-        "ok": true,
-        "data": report
-    }))
+    }) {
+        Ok(report) => Ok(json!({
+            "schema_version": 1,
+            "ok": true,
+            "data": report
+        })),
+        Err(err) if crate::lake_proxy::is_duckdb_lock_anyhow(&err) => {
+            let op = m3_core::app_control::LakeWriteOp::EventsCatchup { options: opts };
+            let timeout = crate::lake_proxy::proxy_timeout_for(&op);
+            crate::lake_proxy::proxy_lake_write_on_lock(paths, None, &op, timeout, err)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn cmd_events_list(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value> {
@@ -512,72 +518,23 @@ pub(crate) fn execute_inbox_triage(
     target_status: SignalStatus,
     promote_watch: bool,
 ) -> Result<serde_json::Value> {
-    ensure!(
-        m3_core::durable_research::inbox_triage_path(paths).exists()
-            || LakeDb::open_read_only_if_exists(paths)?.is_some(),
-        "universe lake has not been synced yet; run `m3 universe sync` first"
-    );
-    let db = LakeDb::open(paths)?;
-    let updated = db.triage_signal(signal_id, target_status, store::now_ms())?;
-    ensure!(updated, "signal '{signal_id}' not found in signal_inbox");
+    execute_inbox_triage_with_socket(paths, None, signal_id, target_status, promote_watch)
+}
 
-    let signal = db
-        .list_inbox_signals(None, None, 10_000)?
-        .into_iter()
-        .find(|s| s.signal_id == signal_id)
-        .context("triaged signal disappeared from signal_inbox")?;
-
-    let promoted = if promote_watch {
-        let ticker = signal.primary_ticker.trim().to_ascii_uppercase();
-        let u_row = db
-            .screen_universe(&UniverseFilter {
-                exclude_financials: false,
-                query: Some(ticker.clone()),
-                limit: 20,
-                ..Default::default()
-            })
-            .ok()
-            .and_then(|rows| {
-                rows.into_iter()
-                    .find(|r| r.ticker.eq_ignore_ascii_case(&ticker))
-            });
-        let (name_opt, cik_opt, circle_opt) = if let Some(row) = &u_row {
-            let circle = match (row.sic, row.sic_description.as_deref()) {
-                (Some(sic), Some(desc)) if !desc.trim().is_empty() => {
-                    Some(format!("{} / SIC {sic}", desc.trim()))
-                }
-                (None, Some(desc)) if !desc.trim().is_empty() => Some(desc.trim().to_owned()),
-                (Some(sic), _) => Some(format!("SIC {sic}")),
-                _ => None,
-            };
-            let cik = (!row.cik.trim().is_empty()).then_some(row.cik.as_str());
-            (Some(row.name.as_str()), cik, circle)
-        } else {
-            (None, None, None)
-        };
-        let entry = store::add_or_update_company_with_cik(
-            paths,
-            &ticker,
-            Bucket::Watch,
-            name_opt,
-            cik_opt,
-            circle_opt.as_deref(),
-            None,
-        )?;
-        db.refresh_watchlist_flags(paths)?;
-        Some(entry)
-    } else {
-        None
+pub(crate) fn execute_inbox_triage_with_socket(
+    paths: &WorkspacePaths,
+    socket_override: Option<&std::path::Path>,
+    signal_id: &str,
+    target_status: SignalStatus,
+    promote_watch: bool,
+) -> Result<serde_json::Value> {
+    let op = m3_core::app_control::LakeWriteOp::InboxTriage {
+        signal_id: signal_id.to_owned(),
+        status: target_status.as_str().to_owned(),
+        promote_watch,
     };
-
-    Ok(json!({
-        "schema_version": 1,
-        "ok": true,
-        "data": {
-            "signal": signal,
-            "promoted_to_watch": promoted,
-        }
-    }))
+    let timeout = crate::lake_proxy::proxy_timeout_for(&op);
+    crate::lake_proxy::execute_lake_write_with_proxy(paths, socket_override, &op, timeout)
 }
 
 pub(crate) const MAX_RESEARCH_STATUS_LIMIT: usize = 500;
@@ -867,18 +824,21 @@ pub(crate) fn execute_briefing_run(
     period: BriefingPeriod,
     no_llm: bool,
 ) -> Result<serde_json::Value> {
-    let db = LakeDb::open(paths)?;
-    let lang = app_config::read_ui_language();
-    let briefing =
-        proactive::generate_and_save_briefing_blocking(paths, &db, period, lang, !no_llm)?;
-    Ok(json!({
-        "schema_version": 1,
-        "ok": true,
-        "data": {
-            "source": "generated",
-            "briefing": briefing,
-        }
-    }))
+    execute_briefing_run_with_socket(paths, None, period, no_llm)
+}
+
+pub(crate) fn execute_briefing_run_with_socket(
+    paths: &WorkspacePaths,
+    socket_override: Option<&std::path::Path>,
+    period: BriefingPeriod,
+    no_llm: bool,
+) -> Result<serde_json::Value> {
+    let op = m3_core::app_control::LakeWriteOp::BriefingRun {
+        period: period.as_str().to_owned(),
+        no_llm,
+    };
+    let timeout = crate::lake_proxy::proxy_timeout_for(&op);
+    crate::lake_proxy::execute_lake_write_with_proxy(paths, socket_override, &op, timeout)
 }
 
 fn cmd_briefing_list(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value> {
@@ -996,13 +956,18 @@ pub(crate) fn execute_triage_run(
     limit: usize,
     dry_run: bool,
 ) -> Result<serde_json::Value> {
-    let db = LakeDb::open(paths)?;
-    let summary = proactive::run_l15_circle_triage_blocking(paths, &db, limit, dry_run)?;
-    Ok(json!({
-        "schema_version": 1,
-        "ok": true,
-        "data": summary,
-    }))
+    execute_triage_run_with_socket(paths, None, limit, dry_run)
+}
+
+pub(crate) fn execute_triage_run_with_socket(
+    paths: &WorkspacePaths,
+    socket_override: Option<&std::path::Path>,
+    limit: usize,
+    dry_run: bool,
+) -> Result<serde_json::Value> {
+    let op = m3_core::app_control::LakeWriteOp::TriageRun { limit, dry_run };
+    let timeout = crate::lake_proxy::proxy_timeout_for(&op);
+    crate::lake_proxy::execute_lake_write_with_proxy(paths, socket_override, &op, timeout)
 }
 
 pub(crate) fn execute_triage_list(

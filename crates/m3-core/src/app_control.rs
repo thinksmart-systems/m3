@@ -33,6 +33,38 @@ pub fn control_socket_path() -> Result<PathBuf> {
     Ok(paths.config_dir.join("control.sock"))
 }
 
+/// DuckDB lake write operation proxied through `M3.app` over `control.sock`
+/// when `M3.app` holds the exclusive cross-process write lock on `m3.duckdb`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum LakeWriteOp {
+    /// Refresh `in_watchlist` / `bucket` flags in `m3.duckdb` from `workbench/watchlist.json`.
+    RefreshWatchlistFlags,
+    /// Triage an L1 `signal_inbox` item and optionally promote its ticker to `WATCH`.
+    InboxTriage {
+        signal_id: String,
+        status: String,
+        #[serde(default)]
+        promote_watch: bool,
+    },
+    /// Generate and persist a `daily` or `weekly` Circle briefing.
+    BriefingRun {
+        period: String,
+        #[serde(default)]
+        no_llm: bool,
+    },
+    /// Run L1.5 Circle Filing Watchdog triage.
+    TriageRun {
+        limit: usize,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    /// Run L1 events catchup (`m3 events catchup`).
+    EventsCatchup {
+        options: crate::events::EventCatchupOptions,
+    },
+}
+
 /// Request sent to the running M3 desktop application over the control socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,6 +103,11 @@ pub enum AppControlRequest {
     Screenshot {
         output_path: String,
     },
+    /// Proxy a DuckDB lake write through `M3.app` when it holds the write lock on `m3.duckdb`.
+    LakeWrite {
+        workspace_root: String,
+        op: LakeWriteOp,
+    },
 }
 
 /// Snapshot of the running M3 desktop application UI & Alan stage state.
@@ -93,7 +130,7 @@ pub struct AppControlState {
 }
 
 /// Response returned by the M3 desktop application control server.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct AppControlResponse {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -102,6 +139,8 @@ pub struct AppControlResponse {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screenshot_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -229,6 +268,18 @@ mod tests {
             AppControlRequest::Screenshot {
                 output_path: "/tmp/m3-shot.png".to_owned(),
             },
+            AppControlRequest::LakeWrite {
+                workspace_root: "/tmp/ws".to_owned(),
+                op: LakeWriteOp::RefreshWatchlistFlags,
+            },
+            AppControlRequest::LakeWrite {
+                workspace_root: "/tmp/ws".to_owned(),
+                op: LakeWriteOp::InboxTriage {
+                    signal_id: "sig-1".to_owned(),
+                    status: "watch".to_owned(),
+                    promote_watch: true,
+                },
+            },
         ];
 
         for req in requests {
@@ -257,6 +308,7 @@ mod tests {
             }),
             message: Some("pong".to_owned()),
             screenshot_path: None,
+            data: Some(serde_json::json!({"ok": true})),
             error: None,
         };
         let raw = serde_json::to_string(&resp).unwrap();
@@ -304,6 +356,7 @@ mod tests {
                         }),
                         message: Some("pong".to_owned()),
                         screenshot_path: None,
+                        data: None,
                         error: None,
                     },
                     AppControlRequest::Navigate { tab, ticker, .. } => AppControlResponse {
@@ -316,6 +369,7 @@ mod tests {
                         }),
                         message: Some("navigated".to_owned()),
                         screenshot_path: None,
+                        data: None,
                         error: None,
                     },
                     other => AppControlResponse {
@@ -323,6 +377,7 @@ mod tests {
                         state: None,
                         message: None,
                         screenshot_path: None,
+                        data: None,
                         error: Some(format!("unexpected {other:?}")),
                     },
                 };

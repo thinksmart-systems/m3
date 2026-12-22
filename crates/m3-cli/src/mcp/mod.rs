@@ -5,12 +5,13 @@ use crate::{
     MIN_FILTER_METRIC, cmd_budget_status, cmd_doctor_for_workspace, cmd_dossier, cmd_status,
     cmd_storage_with_updater, cmd_themes_list, cmd_universe_status, execute_alan_ask,
     execute_alan_session_clear, execute_alan_session_show, execute_alan_status, execute_alan_test,
-    execute_app_control_at, execute_briefing_latest, execute_briefing_list, execute_briefing_run,
-    execute_events_list, execute_falsification_update, execute_feynman_round, execute_inbox_list,
-    execute_inbox_triage, execute_industry_list, execute_industry_show, execute_journal_list,
-    execute_journal_record, execute_memo_read, execute_research_run, execute_research_status,
-    execute_sync, execute_triage_list, execute_triage_run, execute_universe_peers,
-    execute_universe_screen, execute_universe_similar, execute_watchlist_add,
+    execute_app_control_at, execute_briefing_latest, execute_briefing_list,
+    execute_briefing_run_with_socket, execute_events_list, execute_falsification_update,
+    execute_feynman_round, execute_inbox_list, execute_inbox_triage_with_socket,
+    execute_industry_list, execute_industry_show, execute_journal_list, execute_journal_record,
+    execute_memo_read, execute_research_run, execute_research_status, execute_sync,
+    execute_triage_list, execute_triage_run_with_socket, execute_universe_peers,
+    execute_universe_screen, execute_universe_similar, execute_watchlist_add_with_socket,
     format_alan_scope_token, parse_alan_canvas_tab, parse_alan_scope, parse_alan_stage_mode,
     parse_bucket_token, parse_journal_action_token, parse_ui_lang, parse_workspace_tab,
 };
@@ -715,8 +716,9 @@ impl McpServer {
                 let circle = optional_trimmed_string(args, "circle")?;
                 let reason = optional_trimmed_string(args, "reason")?;
                 Ok(self.require_workspace().and_then(|paths| {
-                    execute_watchlist_add(
+                    execute_watchlist_add_with_socket(
                         paths,
+                        self.app_control_socket.as_deref(),
                         &ticker,
                         bucket,
                         name.as_deref(),
@@ -742,7 +744,13 @@ impl McpServer {
                 })?;
                 let promote_watch = optional_bool(args, "promote_watch")?.unwrap_or(false);
                 Ok(self.require_workspace().and_then(|paths| {
-                    execute_inbox_triage(paths, &signal_id, target_status, promote_watch)
+                    execute_inbox_triage_with_socket(
+                        paths,
+                        self.app_control_socket.as_deref(),
+                        &signal_id,
+                        target_status,
+                        promote_watch,
+                    )
                 }))
             }
             "m3_journal_record" => {
@@ -844,17 +852,27 @@ impl McpServer {
                 let period =
                     optional_briefing_period(args, "period")?.unwrap_or(BriefingPeriod::Daily);
                 let no_llm = optional_bool(args, "no_llm")?.unwrap_or(false);
-                Ok(self
-                    .require_workspace()
-                    .and_then(|paths| execute_briefing_run(paths, period, no_llm)))
+                Ok(self.require_workspace().and_then(|paths| {
+                    execute_briefing_run_with_socket(
+                        paths,
+                        self.app_control_socket.as_deref(),
+                        period,
+                        no_llm,
+                    )
+                }))
             }
             "m3_triage_run" => {
                 reject_unknown_keys(args, &["limit", "dry_run"])?;
                 let limit = optional_usize_range(args, "limit", 1, MAX_TRIAGE_LIMIT)?.unwrap_or(10);
                 let dry_run = optional_bool(args, "dry_run")?.unwrap_or(false);
-                Ok(self
-                    .require_workspace()
-                    .and_then(|paths| execute_triage_run(paths, limit, dry_run)))
+                Ok(self.require_workspace().and_then(|paths| {
+                    execute_triage_run_with_socket(
+                        paths,
+                        self.app_control_socket.as_deref(),
+                        limit,
+                        dry_run,
+                    )
+                }))
             }
             "m3_feynman_round" => {
                 reject_unknown_keys(args, &["scope", "round", "answer", "lang", "draft_metrics"])?;
@@ -1232,10 +1250,13 @@ impl McpServer {
             "m3_watchlist_remove" => {
                 reject_unknown_keys(args, &["ticker"])?;
                 let ticker = require_non_empty_string(args, "ticker")?;
-                let cli_args = vec!["remove".to_owned(), ticker];
-                Ok(self
-                    .require_workspace()
-                    .and_then(|paths| crate::alan_cmd::cmd_watchlist(paths, &cli_args)))
+                Ok(self.require_workspace().and_then(|paths| {
+                    crate::alan_cmd::execute_watchlist_remove_with_socket(
+                        paths,
+                        self.app_control_socket.as_deref(),
+                        &ticker,
+                    )
+                }))
             }
             unknown => Err(JsonRpcError::invalid_params(format!(
                 "unknown tool `{unknown}`"

@@ -626,28 +626,34 @@ pub(crate) fn cmd_watchlist(paths: &WorkspacePaths, args: &[String]) -> Result<s
         "remove" => {
             let ticker = args.get(1).context("usage: m3 watchlist remove <TICKER>")?;
             ensure!(args.len() == 2, "usage: m3 watchlist remove <TICKER>");
-            let lake_db = if paths.lake_db_path().exists() {
-                Some(m3_core::lake::LakeDb::open(paths).context(
-                    "failed to open m3.duckdb before removing from watchlist; watchlist.json was not modified",
-                )?)
-            } else {
-                None
-            };
-            let removed = store::remove_company_from_watchlist(paths, ticker)?;
-            if let Some(db) = lake_db {
-                db.refresh_watchlist_flags(paths)?;
-            }
-            Ok(json!({
-                "schema_version": 1,
-                "ok": true,
-                "data": {
-                    "ticker": ticker.trim().to_ascii_uppercase(),
-                    "removed": removed,
-                }
-            }))
+            execute_watchlist_remove_with_socket(paths, None, ticker)
         }
         _ => anyhow::bail!("usage: m3 watchlist remove <TICKER>"),
     }
+}
+
+pub(crate) fn execute_watchlist_remove_with_socket(
+    paths: &WorkspacePaths,
+    socket_override: Option<&Path>,
+    ticker: &str,
+) -> Result<serde_json::Value> {
+    let lake_handle = crate::lake_proxy::prepare_watchlist_lake_write(
+        paths,
+        socket_override,
+        "failed to open m3.duckdb before removing from watchlist; watchlist.json was not modified",
+    )?;
+    let removed = store::remove_company_from_watchlist(paths, ticker)?;
+    if let Some(handle) = lake_handle {
+        handle.refresh_watchlist_flags(paths)?;
+    }
+    Ok(json!({
+        "schema_version": 1,
+        "ok": true,
+        "data": {
+            "ticker": ticker.trim().to_ascii_uppercase(),
+            "removed": removed,
+        }
+    }))
 }
 
 pub(super) fn cmd_feynman(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value> {

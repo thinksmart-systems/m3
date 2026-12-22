@@ -51,7 +51,7 @@ pub struct CompanyProfileFetchReport {
     pub from_cache: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventCatchupOptions {
     pub bootstrap: bool,
     pub skip_sec: bool,
