@@ -268,3 +268,57 @@ fn lake_write_proxy_preserves_duckdb_locked_when_unreachable_or_wrong_workspace(
     let _ = std::fs::remove_dir_all(&other_dir);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn lake_write_proxy_uses_per_op_timeouts_and_does_not_mask_in_flight_timeout_as_locked() {
+    assert!(
+        proxy_timeout_for(&LakeWriteOp::TriageRun {
+            limit: 5,
+            dry_run: false,
+        }) > Duration::from_secs(60)
+    );
+    assert!(
+        proxy_timeout_for(&LakeWriteOp::EventsCatchup {
+            options: m3_core::events::EventCatchupOptions::default(),
+        }) > Duration::from_secs(60)
+    );
+    assert_eq!(
+        proxy_timeout_for(&LakeWriteOp::RefreshWatchlistFlags),
+        Duration::from_secs(15)
+    );
+
+    let (dir, paths) = seed_workspace_with_lake("proxy-timeout");
+    let sock = PathBuf::from(format!(
+        "/tmp/m3-lp-to-{}-{}.sock",
+        std::process::id(),
+        store::now_ms()
+    ));
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        let (_stream, _) = listener.accept().unwrap();
+        // Hold connection open without replying so the client hits a post-connect read timeout.
+        std::thread::sleep(Duration::from_millis(1500));
+    });
+
+    let fake_lock = anyhow::Error::new(DuckDbLockError {
+        path: paths.lake_db_path(),
+        detail: "Conflicting lock is held".into(),
+    });
+    let err = proxy_lake_write_on_lock(
+        &paths,
+        Some(&sock),
+        &LakeWriteOp::RefreshWatchlistFlags,
+        Duration::from_secs(1),
+        fake_lock,
+    )
+    .unwrap_err();
+    assert!(!is_duckdb_lock_anyhow(&err));
+    assert_ne!(crate::error_payload(&err)["error_code"], "DUCKDB_LOCKED");
+    assert!(err.to_string().contains("inspect state before retrying"));
+
+    server.join().unwrap();
+    let _ = std::fs::remove_file(&sock);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -313,13 +313,9 @@ fn cmd_events_catchup(paths: &WorkspacePaths, args: &[String]) -> Result<serde_j
             "data": report
         })),
         Err(err) if crate::lake_proxy::is_duckdb_lock_anyhow(&err) => {
-            crate::lake_proxy::proxy_lake_write_on_lock(
-                paths,
-                None,
-                &m3_core::app_control::LakeWriteOp::EventsCatchup { options: opts },
-                crate::lake_proxy::PROXY_LAKE_WRITE_TIMEOUT,
-                err,
-            )
+            let op = m3_core::app_control::LakeWriteOp::EventsCatchup { options: opts };
+            let timeout = crate::lake_proxy::proxy_timeout_for(&op);
+            crate::lake_proxy::proxy_lake_write_on_lock(paths, None, &op, timeout, err)
         }
         Err(err) => Err(err),
     }
@@ -537,12 +533,8 @@ pub(crate) fn execute_inbox_triage_with_socket(
         status: target_status.as_str().to_owned(),
         promote_watch,
     };
-    crate::lake_proxy::execute_lake_write_with_proxy(
-        paths,
-        socket_override,
-        &op,
-        crate::lake_proxy::PROXY_LAKE_WRITE_TIMEOUT,
-    )
+    let timeout = crate::lake_proxy::proxy_timeout_for(&op);
+    crate::lake_proxy::execute_lake_write_with_proxy(paths, socket_override, &op, timeout)
 }
 
 pub(crate) const MAX_RESEARCH_STATUS_LIMIT: usize = 500;
@@ -845,12 +837,8 @@ pub(crate) fn execute_briefing_run_with_socket(
         period: period.as_str().to_owned(),
         no_llm,
     };
-    crate::lake_proxy::execute_lake_write_with_proxy(
-        paths,
-        socket_override,
-        &op,
-        crate::lake_proxy::PROXY_LAKE_WRITE_TIMEOUT,
-    )
+    let timeout = crate::lake_proxy::proxy_timeout_for(&op);
+    crate::lake_proxy::execute_lake_write_with_proxy(paths, socket_override, &op, timeout)
 }
 
 fn cmd_briefing_list(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value> {
@@ -978,12 +966,8 @@ pub(crate) fn execute_triage_run_with_socket(
     dry_run: bool,
 ) -> Result<serde_json::Value> {
     let op = m3_core::app_control::LakeWriteOp::TriageRun { limit, dry_run };
-    crate::lake_proxy::execute_lake_write_with_proxy(
-        paths,
-        socket_override,
-        &op,
-        crate::lake_proxy::PROXY_LAKE_WRITE_TIMEOUT,
-    )
+    let timeout = crate::lake_proxy::proxy_timeout_for(&op);
+    crate::lake_proxy::execute_lake_write_with_proxy(paths, socket_override, &op, timeout)
 }
 
 pub(crate) fn execute_triage_list(

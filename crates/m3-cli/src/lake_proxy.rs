@@ -29,7 +29,50 @@ use std::{
 pub const WORKSPACE_MISMATCH_PREFIX: &str = "workspace_mismatch:";
 
 const PROXY_PING_TIMEOUT: Duration = Duration::from_secs(2);
-pub(crate) const PROXY_LAKE_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+const PROXY_FAST_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const PROXY_BRIEFING_LLM_TIMEOUT: Duration = Duration::from_secs(120);
+const PROXY_EVENTS_CATCHUP_TIMEOUT: Duration = Duration::from_secs(300);
+const PROXY_MAX_BATCH_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Returns an operation-appropriate IPC timeout for a proxied [`LakeWriteOp`].
+pub(crate) fn proxy_timeout_for(op: &LakeWriteOp) -> Duration {
+    match op {
+        LakeWriteOp::RefreshWatchlistFlags | LakeWriteOp::InboxTriage { .. } => {
+            PROXY_FAST_WRITE_TIMEOUT
+        }
+        LakeWriteOp::BriefingRun { no_llm: true, .. } => PROXY_FAST_WRITE_TIMEOUT,
+        LakeWriteOp::BriefingRun { no_llm: false, .. } => PROXY_BRIEFING_LLM_TIMEOUT,
+        LakeWriteOp::TriageRun { dry_run: true, .. } => Duration::from_secs(30),
+        LakeWriteOp::TriageRun {
+            limit,
+            dry_run: false,
+        } => {
+            let secs = ((*limit).clamp(1, 10) as u64)
+                .saturating_mul(60)
+                .saturating_add(30);
+            Duration::from_secs(secs).min(PROXY_MAX_BATCH_TIMEOUT)
+        }
+        LakeWriteOp::EventsCatchup { .. } => PROXY_EVENTS_CATCHUP_TIMEOUT,
+    }
+}
+
+/// Returns `true` when an IPC client error means `control.sock` was unreachable before any
+/// request was accepted by `M3.app` (safe to fall back to `DUCKDB_LOCKED`).
+fn is_socket_unreachable(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
+            && matches!(
+                io_err.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::PermissionDenied
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
 
 /// Returns `true` when `err` represents DuckDB cross-process file lock contention.
 pub fn is_duckdb_lock_anyhow(err: &anyhow::Error) -> bool {
@@ -223,7 +266,7 @@ impl WatchlistLakeHandle {
                 let resp = send_control_opt(
                     socket_override.as_deref(),
                     &req,
-                    PROXY_LAKE_WRITE_TIMEOUT,
+                    proxy_timeout_for(&LakeWriteOp::RefreshWatchlistFlags),
                 )
                 .context(
                     "watchlist updated, but failed to proxy refresh_watchlist_flags via control.sock",
@@ -299,8 +342,14 @@ pub(crate) fn proxy_lake_write_on_lock(
         workspace_root: paths.repo_root.display().to_string(),
         op: op.clone(),
     };
-    let Ok(resp) = send_control_opt(socket_override, &req, timeout) else {
-        return Err(lock_err);
+    let resp = match send_control_opt(socket_override, &req, timeout) {
+        Ok(resp) => resp,
+        Err(ipc_err) if is_socket_unreachable(&ipc_err) => return Err(lock_err),
+        Err(ipc_err) => {
+            return Err(ipc_err.context(
+                "proxied DuckDB lake write over control.sock did not receive a reply before timeout/disconnect; M3.app may still be executing the operation — inspect state before retrying",
+            ));
+        }
     };
     if !resp.ok {
         let msg = resp
