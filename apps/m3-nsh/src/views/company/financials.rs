@@ -272,13 +272,12 @@ pub(super) fn deterministic_kpi_section(
                 .py(px(6.0))
                 .rounded_sm()
                 .bg(rgb(BG_WELL))
-                .border_1()
-                .border_color(rgb(BORDER_HAIRLINE))
                 .child(
                     text(note)
                         .font_family(FONT_MONO_TERM)
                         .text_size(px(TEXT_XS))
                         .text_color(rgb(INK_SECONDARY))
+                        .tabular_nums()
                         .truncate()
                         .number_of_lines(1),
                 ),
@@ -387,20 +386,24 @@ pub(super) fn render_multi_year_table(rep: &MungerReport, l: UiLang) -> View {
                 .border_b_1()
                 .border_color(rgb(BORDER_HAIRLINE))
                 .children(fin_cols.iter().map(|(lbl, w, right)| {
-                    let mut cell = view().px(px(4.0));
+                    let mut cell = view()
+                        .px(px(if *right { 6.0 } else { 4.0 }))
+                        .flex()
+                        .flex_row()
+                        .items_center();
+                    if *right {
+                        cell = cell.justify_end();
+                    }
                     if *w > 0.0 {
                         cell = cell.w(px(*w)).flex_shrink_0();
                     } else {
                         cell = cell.flex_1().min_w(px(0.0));
                     }
-                    let mut t = text((*lbl).to_owned())
+                    let t = text((*lbl).to_owned())
                         .font_family(FONT_UI)
                         .text_size(px(TEXT_XS))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(INK_MUTED));
-                    if *right {
-                        t = t.text_right();
-                    }
                     cell.child(t)
                 })),
         )
@@ -426,14 +429,15 @@ pub(super) fn render_multi_year_table(rep: &MungerReport, l: UiLang) -> View {
                 .child(
                     view().w(px(116.0)).flex_shrink_0().px(px(4.0)).child(
                         text(r.label.clone())
-                            .font_family(FONT_MONO_NUM)
-                            .text_size(px(TEXT_XS))
+                            .font_family(FONT_MONO_TERM)
+                            .text_size(px(TEXT_SM))
                             .font_weight(if is_ttm {
                                 FontWeight::BOLD
                             } else {
                                 FontWeight::NORMAL
                             })
                             .text_color(rgb(if is_ttm { EMERALD_FG } else { INK_PRIMARY }))
+                            .tabular_nums()
                             .truncate()
                             .number_of_lines(1),
                     ),
@@ -499,13 +503,22 @@ pub(super) fn render_multi_year_table(rep: &MungerReport, l: UiLang) -> View {
                     },
                 ))
                 .child(
-                    view().flex_1().min_w(px(0.0)).px(px(4.0)).child(
-                        text(fmt_shares_compact(r.diluted_shares))
-                            .font_family(FONT_MONO_NUM)
-                            .text_size(px(TEXT_XS))
-                            .text_color(rgb(INK_SECONDARY))
-                            .text_right(),
-                    ),
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .px(px(6.0))
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .child(
+                            text(fmt_shares_compact(r.diluted_shares))
+                                .font_family(FONT_MONO_TERM)
+                                .text_size(px(TEXT_SM))
+                                .text_color(rgb(INK_SECONDARY))
+                                .tabular_nums()
+                                .truncate()
+                                .number_of_lines(1),
+                        ),
                 )
         }));
 

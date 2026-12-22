@@ -133,10 +133,8 @@ pub(super) fn empty_company_state(store: AppStore, l: UiLang) -> View {
         card = card.child(
             view()
                 .p(px(12.0))
-                .rounded_md()
-                .bg(rgb(BG_SURFACE))
-                .border_1()
-                .border_color(rgb(BORDER_HAIRLINE))
+                .rounded_sm()
+                .bg(rgb(BG_VIEWPORT))
                 .flex()
                 .flex_row()
                 .flex_wrap()
@@ -166,10 +164,8 @@ pub(super) fn empty_company_state(store: AppStore, l: UiLang) -> View {
         card = card.child(
             view()
                 .p(px(12.0))
-                .rounded_md()
-                .bg(rgb(BG_SURFACE))
-                .border_1()
-                .border_color(rgb(BORDER_HAIRLINE))
+                .rounded_sm()
+                .bg(rgb(BG_VIEWPORT))
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
@@ -353,24 +349,32 @@ pub(super) fn rich_top_bar(store: AppStore) -> View {
 
                 left_group = left_group
                     .child(
-                        text(rep.ticker.clone())
-                            .font_family(FONT_MONO_NUM)
-                            .text_size(px(TEXT_LG))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(INK_HERO)),
-                    )
-                    .child(
-                        text(rep.name.clone())
-                            .font_family(FONT_UI)
-                            .text_size(px(TEXT_SM))
-                            .text_color(rgb(INK_SECONDARY)),
-                    )
-                    .child(
-                        text(fmt_price(cur_price, &rep.currency))
-                            .font_family(FONT_MONO_NUM)
-                            .text_size(px(TEXT_MD))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(INK_PRIMARY)),
+                        view()
+                            .flex()
+                            .flex_row()
+                            .items_baseline()
+                            .gap(px(8.0))
+                            .child(
+                                text(rep.ticker.clone())
+                                    .font_family(FONT_MONO_TERM)
+                                    .text_size(px(TEXT_LG))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(INK_HERO)),
+                            )
+                            .child(
+                                text(rep.name.clone())
+                                    .font_family(FONT_UI)
+                                    .text_size(px(TEXT_SM))
+                                    .text_color(rgb(INK_SECONDARY)),
+                            )
+                            .child(
+                                text(fmt_price(cur_price, &rep.currency))
+                                    .font_family(FONT_MONO_TERM)
+                                    .text_size(px(TEXT_MD))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(INK_PRIMARY))
+                                    .tabular_nums(),
+                            ),
                     )
                     .child(badge_pill(mos_label, st_fg, st_bg, st_br))
                     .child(v_divider())

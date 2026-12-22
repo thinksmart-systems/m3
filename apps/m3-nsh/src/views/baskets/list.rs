@@ -118,24 +118,32 @@ pub(super) fn render_baskets_list(
         hdr_left = hdr_left
             .child(view().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(fg)))
             .child(
-                text(bucket.code())
-                    .font_family(FONT_MONO_TERM)
-                    .text_size(px(TEXT_SM))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(fg)),
-            )
-            .child(
-                text(bucket.short_label_for(l))
-                    .font_family(FONT_UI)
-                    .text_size(px(TEXT_BASE))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(INK_HERO)),
-            )
-            .child(
-                text(format!("{row_cnt}"))
-                    .font_family(FONT_MONO_NUM)
-                    .text_size(px(TEXT_SM))
-                    .text_color(rgb(INK_MUTED)),
+                view()
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .gap(px(10.0))
+                    .child(
+                        text(bucket.code())
+                            .font_family(FONT_MONO_TERM)
+                            .text_size(px(TEXT_SM))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(fg)),
+                    )
+                    .child(
+                        text(bucket.short_label_for(l))
+                            .font_family(FONT_UI)
+                            .text_size(px(TEXT_BASE))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(INK_HERO)),
+                    )
+                    .child(
+                        text(format!("{row_cnt}"))
+                            .font_family(FONT_MONO_TERM)
+                            .text_size(px(TEXT_SM))
+                            .text_color(rgb(INK_MUTED))
+                            .tabular_nums(),
+                    ),
             );
 
         let mut hdr = view()
@@ -224,7 +232,7 @@ pub(super) fn render_baskets_list(
                             ""
                         };
                         let mut cell = view()
-                            .px(px(4.0))
+                            .px(px(if *right { 6.0 } else { 4.0 }))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -532,20 +540,28 @@ fn render_specimen_row(
                             show_company_context_menu(store, ticker_ctx.clone(), e.page_position);
                         })
                         .child(
-                            text(rep.ticker.clone())
-                                .font_family(FONT_MONO_NUM)
-                                .text_size(px(TEXT_BASE))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(INK_HERO)),
-                        )
-                        .child(
-                            text(rep.name.clone())
-                                .font_family(FONT_UI)
-                                .text_size(px(TEXT_SM))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(INK_PRIMARY))
-                                .truncate()
-                                .number_of_lines(1),
+                            view()
+                                .flex()
+                                .flex_row()
+                                .items_baseline()
+                                .gap(px(8.0))
+                                .min_w(px(0.0))
+                                .child(
+                                    text(rep.ticker.clone())
+                                        .font_family(FONT_MONO_TERM)
+                                        .text_size(px(TEXT_BASE))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(INK_HERO)),
+                                )
+                                .child(
+                                    text(rep.name.clone())
+                                        .font_family(FONT_UI)
+                                        .text_size(px(TEXT_SM))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(INK_PRIMARY))
+                                        .truncate()
+                                        .number_of_lines(1),
+                                ),
                         )
                         .child(circle_tag_button(tag, tag_active, false, None, move || {
                             store.toggle_circle_filter(&tag_click)
@@ -564,9 +580,10 @@ fn render_specimen_row(
                                 l.t("现价", "Price"),
                                 l.t("严苛 OE", "Strict OE"),
                             ))
-                            .font_family(FONT_MONO_NUM)
+                            .font_family(FONT_MONO_TERM)
                             .text_size(px(TEXT_SM))
-                            .text_color(rgb(INK_SECONDARY)),
+                            .text_color(rgb(INK_SECONDARY))
+                            .tabular_nums(),
                         )
                         .child(quick_move_strip(store, &rep.ticker, rep.bucket)),
                 ),

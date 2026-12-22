@@ -79,7 +79,12 @@ pub fn view_filter_strip() -> View {
         .gap(px(12.0))
 }
 
-/// Segmented control container.
+/// Computes a concentric inner corner radius (`max(outer - padding, 2.0)`) per Kubai 004.
+pub fn concentric_radius(outer_px: f32, padding_px: f32) -> f32 {
+    (outer_px - padding_px).max(2.0)
+}
+
+/// Segmented control container (`rounded_md` = 6px outer, `p` = 2px -> `rounded_sm` = 4px inner).
 pub fn seg_group() -> View {
     view()
         .p(px(2.0))
@@ -94,6 +99,10 @@ pub fn seg_group() -> View {
 }
 
 /// Segmented tab button without a pre-bound `on_press` handler (for Headless Parts binding).
+///
+/// Uses a constant `FontWeight::MEDIUM` across active/inactive states so toggling tabs never
+/// causes horizontal layout shift (Kubai 028), and `concentric_radius(6.0, 2.0)` (4px) for
+/// concentric corners inside [`seg_group`] (Kubai 004).
 pub fn seg_tab_view(label: &str, active: bool, accent_bg: Option<(u32, u32)>, mono: bool) -> View {
     let family = if mono { FONT_MONO_TERM } else { FONT_UI };
     let (bg_col, fg_col) = match (active, accent_bg) {
@@ -104,18 +113,14 @@ pub fn seg_tab_view(label: &str, active: bool, accent_bg: Option<(u32, u32)>, mo
     let mut el = view()
         .px(px(10.0))
         .py(px(4.0))
-        .rounded_sm()
+        .rounded(px(concentric_radius(6.0, 2.0)))
         .cursor_pointer()
         .bg(bg_col)
         .child(
             text(label.to_owned())
                 .font_family(family)
                 .text_size(px(TEXT_SM))
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(fg_col)),
         );
     if !active {
@@ -524,7 +529,10 @@ pub fn circle_tag_button<M>(
             .hover(|s| s.bg(rgb(BG_HOVER)));
         SKY_FG
     } else if quiet_when_inactive {
-        el = el.hover(|s| s.bg(rgb(BG_HOVER)));
+        el = el
+            .border_1()
+            .border_color(rgba(0x00000000))
+            .hover(|s| s.bg(rgb(BG_HOVER)));
         INK_MUTED
     } else {
         el = el
@@ -626,12 +634,19 @@ pub fn ratio_bar(
         )
         .child(track)
         .child(
-            view().flex_1().min_w(px(0.0)).child(
-                text(right_label)
-                    .font_family(FONT_MONO_NUM)
-                    .text_size(px(TEXT_SM))
-                    .text_color(rgb(value_color)),
-            ),
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .justify_end()
+                .child(
+                    text(right_label)
+                        .font_family(FONT_MONO_TERM)
+                        .text_size(px(TEXT_SM))
+                        .text_color(rgb(value_color))
+                        .tabular_nums(),
+                ),
         )
 }
 
@@ -832,19 +847,21 @@ pub fn journal_stat(label: &str, value: impl IntoReactive<SharedString>, color: 
         )
         .child(
             text(value)
-                .font_family(FONT_MONO_NUM)
+                .font_family(FONT_MONO_TERM)
                 .text_size(px(TEXT_SM))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(color)),
+                .text_color(rgb(color))
+                .tabular_nums(),
         )
 }
 
 pub fn mono_left(content: impl IntoReactive<SharedString>, width: f32, color: u32) -> View {
     view().w(px(width)).flex_shrink_0().px(px(4.0)).child(
         text(content)
-            .font_family(FONT_MONO_NUM)
+            .font_family(FONT_MONO_TERM)
             .text_size(px(TEXT_SM))
             .text_color(rgb(color))
+            .tabular_nums()
             .truncate()
             .number_of_lines(1),
     )
@@ -860,9 +877,10 @@ pub fn mono_right(content: impl IntoReactive<SharedString>, width: f32, color: u
         .justify_end()
         .child(
             text(content)
-                .font_family(FONT_MONO_NUM)
+                .font_family(FONT_MONO_TERM)
                 .text_size(px(TEXT_SM))
                 .text_color(rgb(color))
+                .tabular_nums()
                 .truncate()
                 .number_of_lines(1),
         )
@@ -897,8 +915,9 @@ pub fn kv_line(key: &str, value: impl IntoReactive<SharedString>, color: u32) ->
     view()
         .flex()
         .flex_row()
-        .items_center()
+        .items_baseline()
         .justify_between()
+        .gap(px(8.0))
         .mt(px(6.0))
         .child(
             text(key.to_owned())
@@ -908,10 +927,12 @@ pub fn kv_line(key: &str, value: impl IntoReactive<SharedString>, color: u32) ->
         )
         .child(
             text(value)
-                .font_family(FONT_MONO_NUM)
+                .font_family(FONT_MONO_TERM)
                 .text_size(px(TEXT_SM))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(color)),
+                .text_color(rgb(color))
+                .text_right()
+                .tabular_nums(),
         )
 }
 
@@ -1005,4 +1026,16 @@ pub fn render_warning_panel_for(warnings: &[WarningFlag], lang: UiLang) -> View 
                         .text_color(rgb(INK_PRIMARY)),
                 )
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::concentric_radius;
+
+    #[test]
+    fn concentric_radius_subtracts_padding_with_2px_floor() {
+        assert_eq!(concentric_radius(6.0, 2.0), 4.0);
+        assert_eq!(concentric_radius(8.0, 4.0), 4.0);
+        assert_eq!(concentric_radius(4.0, 6.0), 2.0);
+    }
 }

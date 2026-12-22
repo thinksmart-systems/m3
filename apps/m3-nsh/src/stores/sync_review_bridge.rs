@@ -136,7 +136,11 @@ pub(crate) fn apply_sync_completion(
                 store.universe_syncing.get_untracked(),
                 store.inbox_catching_up.get_untracked(),
             );
-            store.set_error_notice(format!("{}: {err}", l.t("同步失败", "Sync failed")));
+            store.set_error_notice(format!(
+                "{}: {}",
+                l.t("同步失败", "Sync failed"),
+                crate::format::format_data_source_error(&err, l)
+            ));
         }
     }
 }

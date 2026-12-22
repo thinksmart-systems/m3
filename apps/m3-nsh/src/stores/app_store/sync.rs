@@ -238,8 +238,9 @@ impl AppStore {
                         }
                         Err(err) => {
                             self.set_error_notice(format!(
-                                "{}: {err}",
-                                l.t("L1 事件流追平失败", "L1 catch-up failed")
+                                "{}: {}",
+                                l.t("L1 事件流追平失败", "L1 catch-up failed"),
+                                crate::format::format_data_source_error(&err, l)
                             ));
                         }
                     }
@@ -324,9 +325,10 @@ impl AppStore {
                         });
                     }
                     Err(err) => {
+                        let detail = crate::format::format_data_source_error(&err, l);
                         self.set_error_notice(match l {
-                            UiLang::Zh => format!("拉取 10-K 业务简介失败：{err}"),
-                            UiLang::En => format!("Failed to fetch 10-K profile: {err}"),
+                            UiLang::Zh => format!("拉取 10-K 业务简介失败：{detail}"),
+                            UiLang::En => format!("Failed to fetch 10-K profile: {detail}"),
                         });
                     }
                 }

@@ -161,10 +161,11 @@ fn summary_stat(
         )
         .child(
             text(value)
-                .font_family(FONT_MONO_NUM)
+                .font_family(FONT_MONO_TERM)
                 .text_size(px(TEXT_XS))
                 .font_weight(FontWeight::BOLD)
                 .text_color(move || rgb(color()))
+                .tabular_nums()
                 .number_of_lines(1),
         )
 }
@@ -242,12 +243,15 @@ pub(super) fn render_universe_error_banner(store: AppStore) -> View {
         .justify_between()
         .gap(px(12.0))
         .child(
-            text(move || store.universe_error.get().unwrap_or_default())
-                .font_family(FONT_UI)
-                .text_size(px(TEXT_XS))
-                .text_color(rgb(CORAL_FG))
-                .flex_1()
-                .min_w(px(0.0)),
+            text(move || {
+                let raw = store.universe_error.get().unwrap_or_default();
+                crate::format::format_data_source_error(&raw, store.lang.get())
+            })
+            .font_family(FONT_UI)
+            .text_size(px(TEXT_XS))
+            .text_color(rgb(CORAL_FG))
+            .flex_1()
+            .min_w(px(0.0)),
         )
         .child(action_button(
             move || store.lang.get().t("重试", "Retry").to_owned(),

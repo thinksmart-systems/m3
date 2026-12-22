@@ -14,10 +14,44 @@ use nsh_core::FontVariant;
 use nsh_core::canvas::{CanvasTextAlign, CanvasTextBaseline};
 use nsh_core::prelude::*;
 use rust_decimal::Decimal;
+use std::cell::Cell;
 use std::f32::consts::TAU;
+use std::rc::Rc;
 
 const CHART_HEIGHT: f32 = 228.0;
 const PAD_X: f32 = 10.0;
+const HUD_MARGIN_PX: f32 = 8.0;
+const HUD_CURSOR_GAP_PX: f32 = 12.0;
+
+/// Horizontal hysteresis deadband (24px) around the right-edge HUD flip threshold so the
+/// floating OHLCV readout never flickers when hovering near the boundary (Kubai 026).
+pub const HUD_FLIP_HYSTERESIS_PX: f32 = 24.0;
+
+/// Computes `(box_x, next_on_left)` for the floating OHLCV HUD card near the cursor.
+///
+/// Places the readout to the right of the cursor (`cursor_x + 12px`) by default, flips to the
+/// left of the cursor when approaching the right edge, and requires the cursor to retreat by
+/// [`HUD_FLIP_HYSTERESIS_PX`] (`24px`) before flipping back right so boundary hovers never flicker.
+pub fn resolve_kline_hud_x(
+    cursor_x: f32,
+    canvas_w: f32,
+    box_w: f32,
+    was_on_left: bool,
+) -> (f32, bool) {
+    let max_x = (canvas_w - box_w - HUD_MARGIN_PX).max(HUD_MARGIN_PX);
+    let flip_x = (canvas_w - HUD_MARGIN_PX - HUD_CURSOR_GAP_PX - box_w).max(HUD_MARGIN_PX);
+    let on_left = if was_on_left {
+        cursor_x >= flip_x - HUD_FLIP_HYSTERESIS_PX
+    } else {
+        cursor_x > flip_x
+    };
+    let raw_x = if on_left {
+        cursor_x - HUD_CURSOR_GAP_PX - box_w
+    } else {
+        cursor_x + HUD_CURSOR_GAP_PX
+    };
+    (raw_x.clamp(HUD_MARGIN_PX, max_x), on_left)
+}
 
 /// Live valuation overlay computed from the selected company and Charlie Sandbox assumptions.
 #[derive(Debug, Clone, PartialEq)]
@@ -438,6 +472,10 @@ fn render_kline_canvas_block(
         kline_state.with(|st| build_kline_hover_hud(st, idx, l))
     });
 
+    let hud_on_left = Rc::new(Cell::new(false));
+    let hud_on_left_paint = Rc::clone(&hud_on_left);
+    let hud_on_left_leave = Rc::clone(&hud_on_left);
+
     view()
         .flex()
         .flex_col()
@@ -453,7 +491,7 @@ fn render_kline_canvas_block(
                         .flex_1()
                         .min_w(px(0.0))
                         .h(px(CHART_HEIGHT))
-                        .rounded_md()
+                        .rounded_sm()
                         .bg(rgb(BG_VIEWPORT))
                         .border_1()
                         .border_color(rgb(BORDER_HAIRLINE))
@@ -483,7 +521,13 @@ fn render_kline_canvas_block(
                                 let sz = chart_size.get();
                                 kline_state.with(|st| {
                                     hover_hud.with(|hud| {
-                                        paint_kline_hover_overlay(st, sz, hud.as_ref(), y_px as f32)
+                                        paint_kline_hover_overlay(
+                                            st,
+                                            sz,
+                                            hud.as_ref(),
+                                            y_px as f32,
+                                            &hud_on_left_paint,
+                                        )
                                     })
                                 })
                             })
@@ -500,6 +544,7 @@ fn render_kline_canvas_block(
                                 }
                             })
                             .on_mouse_leave(move |_: &MouseEvent| {
+                                hud_on_left_leave.set(false);
                                 if hover_state.get_untracked().is_some() {
                                     hover_state.set(None);
                                 }
@@ -782,6 +827,7 @@ fn paint_kline_hover_overlay(
     sz: Size<Points>,
     hud: Option<&KlineHoverHud>,
     cursor_y: f32,
+    hud_on_left: &Cell<bool>,
 ) -> Painter {
     let mut p = Painter::new();
     let w = sz.width.0;
@@ -827,15 +873,12 @@ fn paint_kline_hover_overlay(
             .fill();
     }
 
-    // Floating OHLCV + Date + % vs Strike HUD card (auto-flips left/right)
+    // Floating OHLCV + Date + % vs Strike HUD card (cursor-tip avoidance + 24px hysteresis)
     let max_chars = hud.line1.chars().count().max(hud.line2.chars().count()) as f32;
     let box_w = (max_chars * 6.1 + 20.0).min(w - 16.0).max(210.0);
     let box_h = 38.0f32;
-    let box_x = if cx_p > w * 0.5 {
-        8.0
-    } else {
-        (w - box_w - 8.0).max(8.0)
-    };
+    let (box_x, next_on_left) = resolve_kline_hud_x(cx_p, w, box_w, hud_on_left.get());
+    hud_on_left.set(next_on_left);
     let box_y = 8.0f32;
     let box_rect = bounds(point(px(box_x), px(box_y)), size(px(box_w), px(box_h)));
 
@@ -882,5 +925,28 @@ mod tests {
             quantize_kline_hover(point(px(100.0), px(80.0)), sz, 0),
             None
         );
+    }
+
+    #[test]
+    fn resolve_kline_hud_x_applies_24px_hysteresis_near_right_edge() {
+        assert_eq!(HUD_FLIP_HYSTERESIS_PX, 24.0);
+        // Canvas width 600, HUD width 260, margin 8, gap 12 => flip_x = 320.
+        let (x_right, on_left) = resolve_kline_hud_x(200.0, 600.0, 260.0, false);
+        assert!(!on_left);
+        assert_eq!(x_right, 212.0);
+
+        // Crossing right-edge threshold (325 > 320) flips HUD to left without clipping.
+        let (x_flipped, on_left) = resolve_kline_hud_x(325.0, 600.0, 260.0, false);
+        assert!(on_left);
+        assert!(x_flipped >= 8.0 && x_flipped + 260.0 <= 592.0);
+
+        // Retreating 10px inside the 24px hysteresis band (310 >= 320 - 24) stays on left.
+        let (_, still_left) = resolve_kline_hud_x(310.0, 600.0, 260.0, true);
+        assert!(still_left);
+
+        // Retreating past the 24px hysteresis band (290 < 296) flips cleanly back to right.
+        let (x_back_right, back_on_left) = resolve_kline_hud_x(290.0, 600.0, 260.0, true);
+        assert!(!back_on_left);
+        assert_eq!(x_back_right, 302.0);
     }
 }

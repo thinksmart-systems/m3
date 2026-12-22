@@ -10,6 +10,103 @@ use crate::theme::{
 use m3_core::i18n::UiLang;
 use m3_core::update::PassiveUpdateNotice;
 
+/// Translates raw SEC EDGAR / Yahoo Finance / network sync errors into concise,
+/// actionable UI copy that explicitly reassures the user local cached data is preserved
+/// (Kubai 022).
+pub fn format_data_source_error(raw: &str, lang: UiLang) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let is_sec = lower.contains("sec.gov") || lower.contains("edgar") || lower.contains("xbrl");
+    let is_yahoo = lower.contains("yahoo") || lower.contains("quote") || lower.contains("chart");
+    let source = match (is_sec, is_yahoo) {
+        (true, false) => "SEC EDGAR",
+        (false, true) => "Yahoo Finance",
+        _ => lang.t(
+            "外部数据源（SEC EDGAR / Yahoo Finance）",
+            "Data source (SEC EDGAR / Yahoo Finance)",
+        ),
+    };
+
+    let reason = if lower.contains("429")
+        || lower.contains("too many requests")
+        || lower.contains("rate limit")
+    {
+        match lang {
+            UiLang::Zh => format!("{source} 请求频率受限（HTTP 429）"),
+            UiLang::En => format!("{source} rate limit reached (HTTP 429)"),
+        }
+    } else if lower.contains("403") || lower.contains("forbidden") || lower.contains("user-agent") {
+        match lang {
+            UiLang::Zh => {
+                format!(
+                    "{source} 拒绝访问（HTTP 403，请检查 SEC Fair Access User-Agent 或稍后重试）"
+                )
+            }
+            UiLang::En => {
+                format!(
+                    "{source} access denied (HTTP 403; check SEC Fair Access User-Agent or retry later)"
+                )
+            }
+        }
+    } else if lower.contains("451") || lower.contains("legal") {
+        match lang {
+            UiLang::Zh => format!("{source} 当前地区访问受限（HTTP 451）"),
+            UiLang::En => format!("{source} unavailable in current region (HTTP 451)"),
+        }
+    } else if lower.contains("404") || lower.contains("not found") {
+        match lang {
+            UiLang::Zh => format!("{source} 未找到对应标的或财报文件（HTTP 404）"),
+            UiLang::En => format!("{source} filing or quote endpoint not found (HTTP 404)"),
+        }
+    } else if lower.contains("timed out") || lower.contains("timeout") || lower.contains("deadline")
+    {
+        match lang {
+            UiLang::Zh => format!("{source} 请求超时"),
+            UiLang::En => format!("{source} request timed out"),
+        }
+    } else if lower.contains("dns")
+        || lower.contains("connect")
+        || lower.contains("network")
+        || lower.contains("error sending request")
+        || lower.contains("offline")
+        || lower.contains("reset by peer")
+    {
+        match lang {
+            UiLang::Zh => format!("无法连接 {source}（请检查网络连接）"),
+            UiLang::En => format!("Unable to reach {source} (check network connection)"),
+        }
+    } else {
+        let first_line = trimmed.lines().next().unwrap_or(trimmed);
+        let brief = if first_line.chars().count() > 140 {
+            let cut: String = first_line.chars().take(140).collect();
+            format!("{cut}…")
+        } else {
+            first_line.to_owned()
+        };
+        if brief.is_empty() {
+            match lang {
+                UiLang::Zh => format!("{source} 同步发生未知异常"),
+                UiLang::En => format!("Unexpected error syncing {source}"),
+            }
+        } else {
+            brief
+        }
+    };
+
+    let preserved = lang.t(
+        "已保留本地历史缓存，可稍后重试。",
+        "Local cached data is preserved; retry shortly.",
+    );
+    if reason.contains("已保留") || reason.to_ascii_lowercase().contains("preserved") {
+        reason
+    } else {
+        match lang {
+            UiLang::Zh => format!("{reason}。{preserved}"),
+            UiLang::En => format!("{reason}. {preserved}"),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_sidebar_dock_notice_for(
     banner: Option<&(String, bool)>,
@@ -445,4 +542,33 @@ pub fn build_topbar_messages(inputs: &TopbarMessageInputs<'_>) -> Vec<TopbarMess
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_data_source_error;
+    use m3_core::i18n::UiLang;
+
+    #[test]
+    fn format_data_source_error_translates_and_preserves_cache_notice() {
+        let sec_403_zh = format_data_source_error(
+            "HTTP 403 Forbidden from https://data.sec.gov/api/xbrl/companyfacts/CIK0000320193.json",
+            UiLang::Zh,
+        );
+        assert!(sec_403_zh.contains("SEC EDGAR"));
+        assert!(sec_403_zh.contains("403"));
+        assert!(sec_403_zh.contains("已保留本地历史缓存"));
+
+        let yahoo_429_en = format_data_source_error(
+            "https://query1.finance.yahoo.com/v8/finance/chart/AAPL: 429 Too Many Requests",
+            UiLang::En,
+        );
+        assert!(yahoo_429_en.contains("Yahoo Finance"));
+        assert!(yahoo_429_en.contains("429"));
+        assert!(yahoo_429_en.contains("Local cached data is preserved"));
+
+        let timeout_en = format_data_source_error("operation timed out", UiLang::En);
+        assert!(timeout_en.contains("timed out"));
+        assert!(timeout_en.contains("Local cached data is preserved"));
+    }
 }

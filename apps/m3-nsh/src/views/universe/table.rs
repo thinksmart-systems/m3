@@ -567,7 +567,7 @@ fn render_universe_virtual_row(store: AppStore, pos: Position) -> View {
                 store.universe_rows.with(|r| {
                     r.get(idx)
                         .and_then(|x| x.net_debt_to_oe)
-                        .map(|v| format!("{v:.1}x"))
+                        .map(|v| format!("{v:.2}x"))
                         .unwrap_or_else(|| "—".to_owned())
                 })
             },
@@ -697,9 +697,10 @@ fn virtual_num_cell(
         .justify_end()
         .child(
             text(content)
-                .font_family(FONT_MONO_NUM)
+                .font_family(FONT_MONO_TERM)
                 .text_size(px(TEXT_XS))
                 .text_color(move || rgb(color()))
+                .tabular_nums()
                 .truncate()
                 .number_of_lines(1),
         )

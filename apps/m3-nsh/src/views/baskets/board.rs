@@ -39,21 +39,15 @@ pub(super) fn render_baskets_board(store: AppStore, reports: &[MungerReport], l:
             );
             let cnt = rows.len();
 
-            let mut body = view().p(px(10.0)).flex().flex_col().gap(px(8.0));
+            let mut body = view().p(px(8.0)).flex().flex_col().gap(px(8.0));
             if rows.is_empty() {
                 body = body.child(
-                    view()
-                        .p(px(12.0))
-                        .rounded_md()
-                        .bg(rgb(BG_VIEWPORT))
-                        .border_1()
-                        .border_color(rgb(BORDER_HAIRLINE))
-                        .child(
-                            text(l.t("暂无标的", "Empty").to_owned())
-                                .font_family(FONT_UI)
-                                .text_size(px(TEXT_XS))
-                                .text_color(rgb(INK_MUTED)),
-                        ),
+                    view().p(px(12.0)).rounded_sm().bg(rgb(BG_VIEWPORT)).child(
+                        text(l.t("暂无标的", "Empty").to_owned())
+                            .font_family(FONT_UI)
+                            .text_size(px(TEXT_XS))
+                            .text_color(rgb(INK_MUTED)),
+                    ),
                 );
             } else {
                 for rep in rows {
@@ -85,9 +79,10 @@ pub(super) fn render_baskets_board(store: AppStore, reports: &[MungerReport], l:
                                         "{} {dist_txt} · ROIC {roic_txt}",
                                         l.t("边际", "Diff")
                                     ))
-                                    .font_family(FONT_MONO_NUM)
+                                    .font_family(FONT_MONO_TERM)
                                     .text_size(px(TEXT_2XS))
                                     .text_color(rgb(INK_MUTED))
+                                    .tabular_nums()
                                     .truncate()
                                     .number_of_lines(1),
                                 ),
@@ -147,9 +142,10 @@ pub(super) fn render_baskets_board(store: AppStore, reports: &[MungerReport], l:
                                 )
                                 .child(
                                     text(price_txt)
-                                        .font_family(FONT_MONO_NUM)
+                                        .font_family(FONT_MONO_TERM)
                                         .text_size(px(TEXT_SM))
-                                        .text_color(rgb(INK_PRIMARY)),
+                                        .text_color(rgb(INK_PRIMARY))
+                                        .tabular_nums(),
                                 ),
                         )
                         .child(
@@ -182,7 +178,7 @@ pub(super) fn render_baskets_board(store: AppStore, reports: &[MungerReport], l:
                     body = body.child(
                         view()
                             .p(px(10.0))
-                            .rounded_md()
+                            .rounded_sm()
                             .bg(move || cursor_rgb(store, global_idx, BG_SELECTED_ROW, BG_SURFACE))
                             .border_1()
                             .border_color(move || {

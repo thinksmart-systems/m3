@@ -96,8 +96,6 @@ pub(super) fn human_judgment_card(
                             .py(px(6.0))
                             .rounded_sm()
                             .bg(rgb(BG_VIEWPORT))
-                            .border_1()
-                            .border_color(rgb(BORDER_HAIRLINE))
                             .flex()
                             .flex_row()
                             .items_center()
