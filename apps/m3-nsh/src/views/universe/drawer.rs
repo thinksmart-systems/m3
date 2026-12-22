@@ -596,8 +596,6 @@ fn render_universe_annuals_table(annuals: &[LakeAnnualRow], target_cik: &str, l:
     let mut box_view = view()
         .rounded_sm()
         .bg(rgb(BG_VIEWPORT))
-        .border_1()
-        .border_color(rgb(BORDER_HAIRLINE))
         .px(px(8.0))
         .py(px(4.0))
         .flex()
@@ -607,11 +605,11 @@ fn render_universe_annuals_table(annuals: &[LakeAnnualRow], target_cik: &str, l:
     for (idx, a) in recent.into_iter().enumerate() {
         let gm = a
             .gross_margin_pct
-            .map(|v| format!("{v:.0}%"))
+            .map(|v| format!("{v:.1}%"))
             .unwrap_or_else(|| "—".to_owned());
         let roic = a
             .roic_pct
-            .map(|v| format!("{v:.0}%"))
+            .map(|v| format!("{v:.1}%"))
             .unwrap_or_else(|| "—".to_owned());
         let roic_col = match a.roic_pct {
             Some(v) if v >= Decimal::from(15) => EMERALD_FG,
@@ -638,9 +636,10 @@ fn render_universe_annuals_table(annuals: &[LakeAnnualRow], target_cik: &str, l:
                 .child(
                     view().w(px(46.0)).flex_shrink_0().child(
                         text(a.label.clone())
-                            .font_family(FONT_MONO_NUM)
+                            .font_family(FONT_MONO_TERM)
                             .text_size(px(TEXT_2XS))
-                            .text_color(rgb(INK_PRIMARY)),
+                            .text_color(rgb(INK_PRIMARY))
+                            .tabular_nums(),
                     ),
                 )
                 .child(
@@ -651,9 +650,10 @@ fn render_universe_annuals_table(annuals: &[LakeAnnualRow], target_cik: &str, l:
                         .justify_end()
                         .child(
                             text(fmt_money_compact(a.revenue, "USD"))
-                                .font_family(FONT_MONO_NUM)
+                                .font_family(FONT_MONO_TERM)
                                 .text_size(px(TEXT_2XS))
-                                .text_color(rgb(INK_SECONDARY)),
+                                .text_color(rgb(INK_SECONDARY))
+                                .tabular_nums(),
                         ),
                 )
                 .child(
@@ -664,9 +664,10 @@ fn render_universe_annuals_table(annuals: &[LakeAnnualRow], target_cik: &str, l:
                         .justify_end()
                         .child(
                             text(gm)
-                                .font_family(FONT_MONO_NUM)
+                                .font_family(FONT_MONO_TERM)
                                 .text_size(px(TEXT_2XS))
-                                .text_color(rgb(INK_SECONDARY)),
+                                .text_color(rgb(INK_SECONDARY))
+                                .tabular_nums(),
                         ),
                 )
                 .child(
@@ -677,17 +678,19 @@ fn render_universe_annuals_table(annuals: &[LakeAnnualRow], target_cik: &str, l:
                         .justify_end()
                         .child(
                             text(roic)
-                                .font_family(FONT_MONO_NUM)
+                                .font_family(FONT_MONO_TERM)
                                 .text_size(px(TEXT_2XS))
-                                .text_color(rgb(roic_col)),
+                                .text_color(rgb(roic_col))
+                                .tabular_nums(),
                         ),
                 )
                 .child(
                     view().flex_1().min_w(px(0.0)).flex().justify_end().child(
                         text(oe_str)
-                            .font_family(FONT_MONO_NUM)
+                            .font_family(FONT_MONO_TERM)
                             .text_size(px(TEXT_2XS))
-                            .text_color(rgb(oe_col)),
+                            .text_color(rgb(oe_col))
+                            .tabular_nums(),
                     ),
                 ),
         );

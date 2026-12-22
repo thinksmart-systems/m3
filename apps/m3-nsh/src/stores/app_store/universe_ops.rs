@@ -405,9 +405,10 @@ impl AppStore {
                                 .set(Some(Self::format_universe_sync_banner(&report, l)));
                         }
                         Err(err) => {
+                            let detail = crate::format::format_data_source_error(&err, l);
                             self.set_error_notice(match l {
-                                UiLang::Zh => format!("全美股 L0 同步失败：{err}"),
-                                UiLang::En => format!("US Universe L0 sync failed: {err}"),
+                                UiLang::Zh => format!("全美股 L0 同步失败：{detail}"),
+                                UiLang::En => format!("US Universe L0 sync failed: {detail}"),
                             });
                         }
                     }

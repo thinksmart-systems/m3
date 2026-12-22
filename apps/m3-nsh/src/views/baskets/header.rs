@@ -274,6 +274,12 @@ pub(super) fn render_filter_bar(store: AppStore) -> View {
                 .px(px(8.0))
                 .py(px(2.0))
                 .rounded_xs()
+                .border_1()
+                .border_color(if all_active {
+                    rgb(BORDER_PILL)
+                } else {
+                    rgba(0x00000000)
+                })
                 .cursor_pointer()
                 .flex()
                 .flex_row()
@@ -284,24 +290,18 @@ pub(super) fn render_filter_bar(store: AppStore) -> View {
                     text(l.t("全部", "All"))
                         .font_family(FONT_UI)
                         .text_size(px(TEXT_XS))
-                        .font_weight(if all_active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(if all_active { INK_HERO } else { INK_MUTED })),
                 )
                 .child(
                     text(format!("{total_cnt}"))
-                        .font_family(FONT_MONO_NUM)
+                        .font_family(FONT_MONO_TERM)
                         .text_size(px(TEXT_2XS))
-                        .text_color(rgb(if all_active { INK_PRIMARY } else { INK_MUTED })),
+                        .text_color(rgb(if all_active { INK_PRIMARY } else { INK_MUTED }))
+                        .tabular_nums(),
                 );
             if all_active {
-                all_btn = all_btn
-                    .bg(rgb(BG_HOVER))
-                    .border_1()
-                    .border_color(rgb(BORDER_PILL));
+                all_btn = all_btn.bg(rgb(BG_HOVER));
             }
             let all_btn = if let Some(ref bf) = basket_parts {
                 bf.bind_option(all_btn, "all", "All Buckets")
@@ -332,6 +332,8 @@ pub(super) fn render_filter_bar(store: AppStore) -> View {
                         .px(px(8.0))
                         .py(px(2.0))
                         .rounded_xs()
+                        .border_1()
+                        .border_color(if active { rgba(br) } else { rgba(0x00000000) })
                         .cursor_pointer()
                         .flex()
                         .flex_row()
@@ -343,21 +345,18 @@ pub(super) fn render_filter_bar(store: AppStore) -> View {
                             text(tier_label)
                                 .font_family(FONT_MONO_TERM)
                                 .text_size(px(TEXT_XS))
-                                .font_weight(if active {
-                                    FontWeight::BOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(if active { fg } else { INK_SECONDARY })),
                         )
                         .child(
                             text(format!("{cnt}"))
-                                .font_family(FONT_MONO_NUM)
+                                .font_family(FONT_MONO_TERM)
                                 .text_size(px(TEXT_2XS))
-                                .text_color(rgb(if active { INK_HERO } else { INK_MUTED })),
+                                .text_color(rgb(if active { INK_HERO } else { INK_MUTED }))
+                                .tabular_nums(),
                         );
                     if active {
-                        btn = btn.bg(rgba(bg)).border_1().border_color(rgba(br));
+                        btn = btn.bg(rgba(bg));
                     }
                     if let Some(ref bf) = basket_parts {
                         let next_key = if active { "all" } else { bucket_wire_str(b) };
@@ -394,6 +393,12 @@ pub(super) fn render_filter_bar(store: AppStore) -> View {
                                 .px(px(8.0))
                                 .py(px(2.0))
                                 .rounded_xs()
+                                .border_1()
+                                .border_color(if active {
+                                    rgb(BORDER_PILL)
+                                } else {
+                                    rgba(0x00000000)
+                                })
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgba(RAIL_HOVER)))
                                 .on_press(move || store.toggle_status_filter(sf))
@@ -404,10 +409,7 @@ pub(super) fn render_filter_bar(store: AppStore) -> View {
                                         .text_color(rgb(if active { INK_HERO } else { INK_MUTED })),
                                 );
                             if active {
-                                btn = btn
-                                    .bg(rgb(BG_HOVER))
-                                    .border_1()
-                                    .border_color(rgb(BORDER_PILL));
+                                btn = btn.bg(rgb(BG_HOVER));
                             }
                             btn
                         }),

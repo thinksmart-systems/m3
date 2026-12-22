@@ -10,6 +10,147 @@ use crate::theme::{
 use m3_core::i18n::UiLang;
 use m3_core::update::PassiveUpdateNotice;
 
+fn strip_urls(input: &str) -> String {
+    input
+        .split_whitespace()
+        .filter(|tok| {
+            let trimmed =
+                tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '"' | '\''));
+            !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn has_http_status_code(non_url_lower: &str, code: &str) -> bool {
+    let bytes = non_url_lower.as_bytes();
+    let needle = code.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = non_url_lower[start..].find(code) {
+        let idx = start + rel;
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after_idx = idx + needle.len();
+        let after_ok = after_idx == bytes.len() || !bytes[after_idx].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Translates raw SEC EDGAR / Yahoo Finance / network sync errors into concise,
+/// actionable UI copy that explicitly reassures the user local cached data is preserved
+/// (Kubai 022) while preserving the underlying diagnostic cause.
+pub fn format_data_source_error(raw: &str, lang: UiLang) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let non_url_lower = strip_urls(&lower);
+    let is_sec = lower.contains("sec.gov") || lower.contains("edgar") || lower.contains("xbrl");
+    let is_yahoo = lower.contains("yahoo") || lower.contains("quote") || lower.contains("chart");
+    let source = match (is_sec, is_yahoo) {
+        (true, false) => "SEC EDGAR",
+        (false, true) => "Yahoo Finance",
+        _ => lang.t(
+            "外部数据源（SEC EDGAR / Yahoo Finance）",
+            "Data source (SEC EDGAR / Yahoo Finance)",
+        ),
+    };
+
+    let first_line = trimmed.lines().next().unwrap_or(trimmed);
+    let brief = if first_line.chars().count() > 140 {
+        let cut: String = first_line.chars().take(140).collect();
+        format!("{cut}…")
+    } else {
+        first_line.to_owned()
+    };
+
+    let translated = if has_http_status_code(&non_url_lower, "429")
+        || non_url_lower.contains("too many requests")
+        || non_url_lower.contains("rate limit")
+    {
+        Some(match lang {
+            UiLang::Zh => format!("{source} 请求频率受限（HTTP 429）"),
+            UiLang::En => format!("{source} rate limit reached (HTTP 429)"),
+        })
+    } else if has_http_status_code(&non_url_lower, "403")
+        || non_url_lower.contains("forbidden")
+        || non_url_lower.contains("user-agent")
+    {
+        Some(match lang {
+            UiLang::Zh => {
+                format!(
+                    "{source} 拒绝访问（HTTP 403，请检查 SEC Fair Access User-Agent 或稍后重试）"
+                )
+            }
+            UiLang::En => {
+                format!(
+                    "{source} access denied (HTTP 403; check SEC Fair Access User-Agent or retry later)"
+                )
+            }
+        })
+    } else if has_http_status_code(&non_url_lower, "451")
+        || non_url_lower.contains("unavailable for legal reasons")
+    {
+        Some(match lang {
+            UiLang::Zh => format!("{source} 当前地区访问受限（HTTP 451）"),
+            UiLang::En => format!("{source} unavailable in current region (HTTP 451)"),
+        })
+    } else if has_http_status_code(&non_url_lower, "404") || non_url_lower.contains("not found") {
+        Some(match lang {
+            UiLang::Zh => format!("{source} 未找到对应标的或财报文件（HTTP 404）"),
+            UiLang::En => format!("{source} filing or quote endpoint not found (HTTP 404)"),
+        })
+    } else if non_url_lower.contains("timed out")
+        || non_url_lower.contains("timeout")
+        || non_url_lower.contains("deadline")
+    {
+        Some(match lang {
+            UiLang::Zh => format!("{source} 请求超时"),
+            UiLang::En => format!("{source} request timed out"),
+        })
+    } else if non_url_lower.contains("dns")
+        || non_url_lower.contains("connect")
+        || non_url_lower.contains("network")
+        || non_url_lower.contains("error sending request")
+        || non_url_lower.contains("offline")
+        || non_url_lower.contains("reset by peer")
+    {
+        Some(match lang {
+            UiLang::Zh => format!("无法连接 {source}（请检查网络连接）"),
+            UiLang::En => format!("Unable to reach {source} (check network connection)"),
+        })
+    } else {
+        None
+    };
+
+    let reason = match translated {
+        Some(headline) if !brief.is_empty() => format!("{headline} — {brief}"),
+        Some(headline) => headline,
+        None if !brief.is_empty() => brief,
+        None => match lang {
+            UiLang::Zh => format!("{source} 同步发生未知异常"),
+            UiLang::En => format!("Unexpected error syncing {source}"),
+        },
+    };
+
+    let preserved = lang.t(
+        "已保留本地历史缓存，可稍后重试。",
+        "Local cached data is preserved; retry shortly.",
+    );
+    if reason.contains("已保留") || reason.to_ascii_lowercase().contains("preserved") {
+        reason
+    } else {
+        match lang {
+            UiLang::Zh => format!("{reason}。{preserved}"),
+            UiLang::En => format!("{reason}. {preserved}"),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_sidebar_dock_notice_for(
     banner: Option<&(String, bool)>,
@@ -445,4 +586,43 @@ pub fn build_topbar_messages(inputs: &TopbarMessageInputs<'_>) -> Vec<TopbarMess
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_data_source_error;
+    use m3_core::i18n::UiLang;
+
+    #[test]
+    fn format_data_source_error_translates_and_preserves_cache_notice() {
+        let sec_403_zh = format_data_source_error(
+            "HTTP 403 Forbidden from https://data.sec.gov/api/xbrl/companyfacts/CIK0000320193.json",
+            UiLang::Zh,
+        );
+        assert!(sec_403_zh.contains("SEC EDGAR"));
+        assert!(sec_403_zh.contains("403"));
+        assert!(sec_403_zh.contains("已保留本地历史缓存"));
+
+        let yahoo_429_en = format_data_source_error(
+            "https://query1.finance.yahoo.com/v8/finance/chart/AAPL: 429 Too Many Requests",
+            UiLang::En,
+        );
+        assert!(yahoo_429_en.contains("Yahoo Finance"));
+        assert!(yahoo_429_en.contains("429"));
+        assert!(yahoo_429_en.contains("Local cached data is preserved"));
+
+        let timeout_en = format_data_source_error("operation timed out", UiLang::En);
+        assert!(timeout_en.contains("timed out"));
+        assert!(timeout_en.contains("Local cached data is preserved"));
+
+        // Regression: numeric CIK containing "403" inside URL must not misclassify a timeout as HTTP 403.
+        let cik_timeout = format_data_source_error(
+            "operation timed out for https://data.sec.gov/api/xbrl/companyfacts/CIK0001403161.json",
+            UiLang::En,
+        );
+        assert!(cik_timeout.contains("SEC EDGAR request timed out"));
+        assert!(!cik_timeout.contains("HTTP 403"));
+        assert!(cik_timeout.contains("CIK0001403161.json"));
+        assert!(cik_timeout.contains("Local cached data is preserved"));
+    }
 }

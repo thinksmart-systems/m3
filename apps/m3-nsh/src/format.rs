@@ -5,7 +5,8 @@ mod progress;
 mod research;
 
 pub use self::notices::{
-    TopbarMessageInputs, build_topbar_messages, resolve_sidebar_dock_notice_for,
+    TopbarMessageInputs, build_topbar_messages, format_data_source_error,
+    resolve_sidebar_dock_notice_for,
 };
 pub use self::progress::{
     McpClientTarget, build_mcp_config_snippet, format_universe_sync_progress,

@@ -375,17 +375,19 @@ pub(super) fn xbrl_inspector_body(store: AppStore, rep: &MungerReport) -> View {
                                 .child(
                                     view().w(px(105.0)).flex_shrink_0().child(
                                         text(p.period_end.clone())
-                                            .font_family(FONT_MONO_NUM)
+                                            .font_family(FONT_MONO_TERM)
                                             .text_size(px(TEXT_XS))
-                                            .text_color(rgb(INK_SECONDARY)),
+                                            .text_color(rgb(INK_SECONDARY))
+                                            .tabular_nums(),
                                     ),
                                 )
                                 .child(
                                     view().w(px(105.0)).flex_shrink_0().child(
                                         text(p.filed.clone().unwrap_or_else(|| "—".to_owned()))
-                                            .font_family(FONT_MONO_NUM)
+                                            .font_family(FONT_MONO_TERM)
                                             .text_size(px(TEXT_XS))
-                                            .text_color(rgb(INK_MUTED)),
+                                            .text_color(rgb(INK_MUTED))
+                                            .tabular_nums(),
                                     ),
                                 )
                                 .child(
@@ -517,11 +519,7 @@ pub(super) fn properties_rail(store: AppStore) -> Scroll {
                         text(target.code())
                             .font_family(FONT_MONO_TERM)
                             .text_size(px(TEXT_2XS))
-                            .font_weight(if active {
-                                FontWeight::BOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(if active { fg } else { INK_SECONDARY }))
                             .truncate()
                             .number_of_lines(1),
