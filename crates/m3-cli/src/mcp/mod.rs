@@ -1153,26 +1153,44 @@ impl McpServer {
             "m3_app_snapshot" => {
                 reject_unknown_keys(args, &["timeout_secs"])?;
                 let timeout_secs = optional_app_timeout_secs(args)?;
-                Ok(crate::alan_cmd::execute_app_nsh_agent_opt(
+                Ok(crate::alan_cmd::execute_app_snapshot_at(
                     self.app_control_socket.as_deref(),
-                    "snapshot",
-                    json!({}),
+                    &nsh_ui_agent::AgentSnapshotOptions::default(),
                     timeout_secs,
                 ))
             }
             "m3_app_query" => {
-                reject_unknown_keys(args, &["within", "text", "role", "section", "timeout_secs"])?;
-                let mut params = Map::new();
-                for key in ["within", "text", "role", "section"] {
-                    if let Some(val) = optional_trimmed_string(args, key)? {
-                        params.insert(key.to_owned(), json!(val));
-                    }
+                reject_unknown_keys(
+                    args,
+                    &[
+                        "within",
+                        "text",
+                        "component",
+                        "role",
+                        "section",
+                        "timeout_secs",
+                    ],
+                )?;
+                let component_arg = optional_trimmed_string(args, "component")?;
+                let role_arg = optional_trimmed_string(args, "role")?;
+                if let (Some(c), Some(r)) = (&component_arg, &role_arg)
+                    && c != r
+                {
+                    return Err(JsonRpcError::invalid_params(
+                        "conflicting `component` and `role` alias values; pass only `component`",
+                    ));
                 }
+                let options = nsh_ui_agent::AgentQueryOptions {
+                    within: optional_trimmed_string(args, "within")?,
+                    text: optional_trimmed_string(args, "text")?,
+                    component: component_arg.or(role_arg),
+                    section: optional_trimmed_string(args, "section")?,
+                    ..nsh_ui_agent::AgentQueryOptions::default()
+                };
                 let timeout_secs = optional_app_timeout_secs(args)?;
-                Ok(crate::alan_cmd::execute_app_nsh_agent_opt(
+                Ok(crate::alan_cmd::execute_app_query_at(
                     self.app_control_socket.as_deref(),
-                    "query",
-                    Value::Object(params),
+                    &options,
                     timeout_secs,
                 ))
             }
@@ -1194,19 +1212,20 @@ impl McpServer {
                 };
                 let confirm_token = optional_trimmed_string(args, "confirm_token")?;
                 let timeout_secs = optional_app_timeout_secs(args)?;
-                let mut step = Map::new();
-                step.insert("ref".to_owned(), json!(target_ref));
-                step.insert("action".to_owned(), json!(action));
+                let mut step = nsh_ui_agent::AgentStep::new(target_ref, action);
                 if let Some(items) = step_args {
-                    step.insert("args".to_owned(), Value::Array(items));
+                    step = step.with_args(items);
                 }
                 if let Some(tok) = confirm_token {
-                    step.insert("confirmToken".to_owned(), json!(tok));
+                    step = step.with_confirm_token(tok);
                 }
-                Ok(crate::alan_cmd::execute_app_nsh_agent_opt(
+                let params = nsh_ui_agent::ActParams {
+                    steps: vec![step],
+                    continue_on_error: false,
+                };
+                Ok(crate::alan_cmd::execute_app_act_at(
                     self.app_control_socket.as_deref(),
-                    "act",
-                    json!({ "steps": [Value::Object(step)] }),
+                    &params,
                     timeout_secs,
                 ))
             }

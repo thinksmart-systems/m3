@@ -15,6 +15,8 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 m3-core = { path = "../m3-core" }
+# Pure-Rust `nsh-agent/0.3` wire protocol + Unix socket client (zero UI / `nsh-core` deps).
+nsh-ui-agent = { git = "https://github.com/realmorrisliu/nsh-ui-sdk", tag = "v0.17.0" }
 rust_decimal = "1"
 serde_json = { version = "1", features = ["raw_value"] }
 

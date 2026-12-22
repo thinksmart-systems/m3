@@ -187,7 +187,10 @@ if [[ -d crates/m3-core/src ]] && grep -rnE '\b(nsh_core|nsh_base|nsh_ui_sdk|nsh
     failed=1
 fi
 
-# 2. Enforce m3-cli depends only on m3-core among workspace crates and has zero UI/NSH deps.
+# 2. Enforce m3-cli depends only on m3-core among workspace crates and has zero UI/NSH deps
+#    except the pure-protocol `nsh-ui-agent` crate (zero UI deps: serde/serde_json/libc only).
+#    `m3-core` stays 100% pure (zero `nsh-*` including `nsh-ui-agent`), and UI crates
+#    (`nsh-core`, `nsh-base`, `nsh-ui-sdk`, `nsh-platform-*`, `m3-nsh`, etc.) remain forbidden.
 cli_m3_deps="$(direct_m3_dependencies m3-cli)"
 if [[ "$cli_m3_deps" != "m3-core" ]]; then
     printf 'error: m3-cli must depend only on m3-core among workspace crates (found: %s)\n' "${cli_m3_deps:-<none>}" >&2
@@ -195,9 +198,15 @@ if [[ "$cli_m3_deps" != "m3-core" ]]; then
 fi
 
 cli_deps="$(transitive_dependencies m3-cli)"
-if printf '%s\n' "$cli_deps" | grep -E '^(nsh(-.*)?|m3-nsh|gpui|egui|iced|tauri|winit|ratatui)$' >/dev/null 2>&1; then
-    printf 'error: m3-cli must have zero UI/nsh dependencies; found:\n' >&2
-    printf '%s\n' "$cli_deps" | grep -E '^(nsh(-.*)?|m3-nsh|gpui|egui|iced|tauri|winit|ratatui)$' >&2
+cli_forbidden_deps="$(
+    printf '%s\n' "$cli_deps" \
+        | grep -v '^nsh-ui-agent$' \
+        | grep -E '^(nsh(-.*)?|m3-nsh|gpui|egui|iced|tauri|winit|ratatui)$' \
+        || true
+)"
+if [[ -n "$cli_forbidden_deps" ]]; then
+    printf 'error: m3-cli must have zero UI/nsh dependencies (only pure-protocol nsh-ui-agent is permitted); found:\n' >&2
+    printf '%s\n' "$cli_forbidden_deps" >&2
     failed=1
 fi
 

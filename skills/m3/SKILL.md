@@ -114,7 +114,7 @@ args = ["mcp"]
 | `m3_monitor_status` | List operating monitor conditions & latest evaluation status | `ticker` (req) |
 | `m3_compare` | Compare fixed-USD waiting plan against alternative & benchmark | `amount`, `start`, `end`, `plan_a`, `alt_b`, `inputs` (req), `plan_a_version`, `benchmark` |
 | `m3_app_snapshot` | Capture `nsh-agent/0.3` semantic control snapshot (24 controls) | `timeout_secs` |
-| `m3_app_query` | Query `nsh-agent/0.3` semantic controls (`within`/`text`/`role`/`section`) | `within`, `text`, `role`, `section`, `timeout_secs` |
+| `m3_app_query` | Query `nsh-agent/0.3` semantic controls (`within`/`text`/`component`/`section`) | `within`, `text`, `component` (`role` alias), `section`, `timeout_secs` |
 
 ### Controlled Action, Alan & Desktop Control Tools (`18`, `readOnlyHint: false`, `destructiveHint: false`)
 

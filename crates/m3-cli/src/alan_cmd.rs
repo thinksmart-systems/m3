@@ -8,6 +8,10 @@ use m3_core::{
     industry, research,
     store::{self, WorkspacePaths},
 };
+use nsh_ui_agent::{
+    ActParams, ActResult, AgentQueryOptions, AgentQueryResult, AgentSnapshotOptions, AgentStep,
+    IpcRequest, IpcResponse, SnapshotResult,
+};
 use serde_json::json;
 use std::{path::Path, time::Duration};
 
@@ -351,13 +355,13 @@ pub(super) fn cmd_app(args: &[String]) -> Result<serde_json::Value> {
 
 fn cmd_app_snapshot(args: &[String]) -> Result<serde_json::Value> {
     let timeout_secs = parse_app_timeout_only(args, "snapshot")?;
-    execute_app_nsh_agent("snapshot", json!({}), timeout_secs)
+    execute_app_snapshot_at(None, &AgentSnapshotOptions::default(), timeout_secs)
 }
 
 fn cmd_app_query(args: &[String]) -> Result<serde_json::Value> {
     let mut within: Option<String> = None;
     let mut text: Option<String> = None;
-    let mut role: Option<String> = None;
+    let mut component: Option<String> = None;
     let mut section: Option<String> = None;
     let mut timeout_secs = app_control::DEFAULT_APP_CONTROL_TIMEOUT.as_secs();
     let mut i = 0;
@@ -371,9 +375,14 @@ fn cmd_app_query(args: &[String]) -> Result<serde_json::Value> {
                 i += 1;
                 text = Some(args.get(i).context("--text requires value")?.clone());
             }
-            "--role" => {
+            "--component" | "--role" => {
+                let flag = args[i].as_str();
                 i += 1;
-                role = Some(args.get(i).context("--role requires value")?.clone());
+                component = Some(
+                    args.get(i)
+                        .with_context(|| format!("{flag} requires value"))?
+                        .clone(),
+                );
             }
             "--section" => {
                 i += 1;
@@ -387,20 +396,14 @@ fn cmd_app_query(args: &[String]) -> Result<serde_json::Value> {
         }
         i += 1;
     }
-    let mut params = serde_json::Map::new();
-    if let Some(w) = within {
-        params.insert("within".into(), json!(w));
-    }
-    if let Some(t) = text {
-        params.insert("text".into(), json!(t));
-    }
-    if let Some(r) = role {
-        params.insert("role".into(), json!(r));
-    }
-    if let Some(s) = section {
-        params.insert("section".into(), json!(s));
-    }
-    execute_app_nsh_agent("query", serde_json::Value::Object(params), timeout_secs)
+    let options = AgentQueryOptions {
+        within,
+        text,
+        component,
+        section,
+        ..AgentQueryOptions::default()
+    };
+    execute_app_query_at(None, &options, timeout_secs)
 }
 
 fn cmd_app_act(args: &[String]) -> Result<serde_json::Value> {
@@ -466,31 +469,52 @@ fn cmd_app_act(args: &[String]) -> Result<serde_json::Value> {
     let action_name = action.context(
         "usage: m3 app act --ref <ID_OR_LABEL> --action <ACTION> [--args '<JSON_ARRAY>' | --arg <VAL>...] [--confirm-token <TOK>]",
     )?;
-    let mut step = serde_json::Map::new();
-    step.insert("ref".into(), json!(ref_val));
-    step.insert("action".into(), json!(action_name));
+    let mut step = AgentStep::new(ref_val, action_name);
     if let Some(a) = step_args {
-        step.insert("args".into(), serde_json::Value::Array(a));
+        step = step.with_args(a);
     }
     if let Some(tok) = confirm_token {
-        step.insert("confirmToken".into(), json!(tok));
+        step = step.with_confirm_token(tok);
     }
-    execute_app_nsh_agent(
-        "act",
-        json!({ "steps": [serde_json::Value::Object(step)] }),
-        timeout_secs,
+    let params = ActParams {
+        steps: vec![step],
+        continue_on_error: false,
+    };
+    execute_app_act_at(None, &params, timeout_secs)
+}
+
+#[cfg(unix)]
+fn send_nsh_agent_ipc_at(
+    socket_path: &Path,
+    req: &IpcRequest,
+    timeout: Duration,
+) -> Result<IpcResponse> {
+    let effective_timeout = if timeout.is_zero() {
+        app_control::DEFAULT_APP_CONTROL_TIMEOUT
+    } else {
+        timeout
+    };
+    nsh_ui_agent::ipc::send_request(socket_path, req, effective_timeout).with_context(|| {
+        format!(
+            "send nsh-agent `{}` request to M3 desktop control socket `{}` (is M3.app running?)",
+            req.method,
+            socket_path.display()
+        )
+    })
+}
+
+#[cfg(not(unix))]
+fn send_nsh_agent_ipc_at(
+    _socket_path: &Path,
+    _req: &IpcRequest,
+    _timeout: Duration,
+) -> Result<IpcResponse> {
+    anyhow::bail!(
+        "Desktop app control IPC over Unix domain sockets is only supported on Unix platforms"
     )
 }
 
-fn execute_app_nsh_agent(
-    method: &str,
-    params: serde_json::Value,
-    timeout_secs: u64,
-) -> Result<serde_json::Value> {
-    execute_app_nsh_agent_opt(None, method, params, timeout_secs)
-}
-
-pub(crate) fn execute_app_nsh_agent_opt(
+fn call_nsh_agent_at(
     socket_override: Option<&Path>,
     method: &str,
     params: serde_json::Value,
@@ -504,68 +528,83 @@ pub(crate) fn execute_app_nsh_agent_opt(
             default_sock.as_path()
         }
     };
-    execute_app_nsh_agent_at(sock, method, params, timeout_secs)
-}
-
-pub(crate) fn execute_app_nsh_agent_at(
-    socket_path: &Path,
-    method: &str,
-    params: serde_json::Value,
-    timeout_secs: u64,
-) -> Result<serde_json::Value> {
-    let resp = app_control::send_nsh_agent_request_at(
-        socket_path,
-        method,
-        params,
-        Duration::from_secs(timeout_secs),
-    )?;
-    let failed = resp.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
-        || resp.get("error").is_some_and(|v| !v.is_null());
-    if failed {
-        let msg = resp
-            .get("error")
-            .and_then(|err| {
-                err.get("message")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .or_else(|| err.as_str().map(str::to_owned))
-                    .or_else(|| Some(err.to_string()))
-            })
-            .unwrap_or_else(|| resp.to_string());
+    let req = IpcRequest::new(1_i64, method, params);
+    let resp = send_nsh_agent_ipc_at(sock, &req, Duration::from_secs(timeout_secs))?;
+    if !resp.ok || resp.error.is_some() {
+        let msg = match resp.error {
+            Some(err) => format!("{}: {}", err.code, err.message),
+            None => "unknown nsh-agent protocol error".to_owned(),
+        };
         anyhow::bail!("nsh-agent {method} failed: {msg}");
     }
-    let data = resp.get("result").cloned().unwrap_or(resp);
-    if method == "act"
-        && let Some(first_failed) = data
-            .get("results")
-            .and_then(serde_json::Value::as_array)
-            .and_then(|steps| {
-                steps
-                    .iter()
-                    .find(|s| s.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
-            })
-    {
+    resp.result
+        .with_context(|| format!("nsh-agent {method} response missing `result` payload"))
+}
+
+pub(crate) fn execute_app_snapshot_at(
+    socket_override: Option<&Path>,
+    options: &AgentSnapshotOptions,
+    timeout_secs: u64,
+) -> Result<serde_json::Value> {
+    let params =
+        serde_json::to_value(options).context("serialize nsh-agent AgentSnapshotOptions")?;
+    let raw = call_nsh_agent_at(socket_override, "snapshot", params, timeout_secs)?;
+    let snapshot: SnapshotResult =
+        serde_json::from_value(raw).context("decode nsh-agent SnapshotResult payload")?;
+    Ok(json!({
+        "schema_version": 1,
+        "ok": true,
+        "data": snapshot,
+    }))
+}
+
+pub(crate) fn execute_app_query_at(
+    socket_override: Option<&Path>,
+    options: &AgentQueryOptions,
+    timeout_secs: u64,
+) -> Result<serde_json::Value> {
+    let params = serde_json::to_value(options).context("serialize nsh-agent AgentQueryOptions")?;
+    let raw = call_nsh_agent_at(socket_override, "query", params, timeout_secs)?;
+    let query_result: AgentQueryResult =
+        serde_json::from_value(raw).context("decode nsh-agent AgentQueryResult payload")?;
+    Ok(json!({
+        "schema_version": 1,
+        "ok": true,
+        "data": query_result,
+    }))
+}
+
+pub(crate) fn execute_app_act_at(
+    socket_override: Option<&Path>,
+    params: &ActParams,
+    timeout_secs: u64,
+) -> Result<serde_json::Value> {
+    let raw_params = serde_json::to_value(params).context("serialize nsh-agent ActParams")?;
+    let raw = call_nsh_agent_at(socket_override, "act", raw_params, timeout_secs)?;
+    let act_result: ActResult =
+        serde_json::from_value(raw).context("decode nsh-agent ActResult payload")?;
+    if let Some(first_failed) = act_result.results.iter().find(|step| !step.ok) {
         let err_code = first_failed
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("ACTION_FAILED");
+            .error
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "ACTION_FAILED".to_owned());
         let err_msg = first_failed
-            .get("message")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
+            .detail
+            .clone()
             .unwrap_or_else(|| format!("nsh-agent act step failed: {err_code}"));
         return Ok(json!({
             "schema_version": 1,
             "ok": false,
             "error_code": err_code,
             "error": err_msg,
-            "data": data,
+            "data": act_result,
         }));
     }
     Ok(json!({
         "schema_version": 1,
         "ok": true,
-        "data": data,
+        "data": act_result,
     }))
 }
 
@@ -1162,178 +1201,5 @@ pub(crate) fn execute_feynman_round(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use m3_core::model::{Bucket, CompanyEntry, DataSource, ValuationAssumptions, WatchlistFile};
-    use rust_decimal::Decimal;
-
-    #[test]
-    fn cli_memo_read_watchlist_remove_and_start_flag_validation_work() {
-        let dir = std::env::temp_dir().join(format!(
-            "m3-cli-parity-test-{}-{}",
-            std::process::id(),
-            store::now_ms()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let paths = WorkspacePaths::from_root(dir.clone());
-        store::save_watchlist(
-            &paths,
-            &WatchlistFile {
-                schema_version: 1,
-                benchmark_symbol: "^GSPC".into(),
-                default_target_return_pct: Decimal::from(10),
-                companies: vec![CompanyEntry {
-                    ticker: "CSU.TO".into(),
-                    name: "Constellation Software".into(),
-                    bucket: Bucket::Watch,
-                    source: DataSource::Manual,
-                    cik: None,
-                    currency: "CAD".into(),
-                    circle: "VMS".into(),
-                    too_hard_reason: None,
-                    assumptions: ValuationAssumptions {
-                        multiple_low: Decimal::from(18),
-                        multiple_high: Decimal::from(22),
-                        target_return_pct: Decimal::from(10),
-                        expected_growth_pct: Decimal::from(8),
-                        strike_price_override: None,
-                    },
-                }],
-            },
-        )
-        .unwrap();
-
-        let memos_dir = paths.workbench_dir.join("memos");
-        std::fs::create_dir_all(&memos_dir).unwrap();
-        std::fs::write(
-            memos_dir.join("CSU.TO.md"),
-            "# CSU.TO\n\n## Human Notes\nDecentralized VMS acquirer.\n",
-        )
-        .unwrap();
-
-        let memo = crate::run(&paths, &["memo".into(), "read".into(), "CSU.TO".into()]).unwrap();
-        assert_eq!(memo["ok"], true);
-        assert_eq!(memo["data"]["memo_exists"], true);
-        assert!(
-            memo["data"]["memo_markdown"]
-                .as_str()
-                .is_some_and(|c| c.contains("Decentralized VMS"))
-        );
-
-        let removed = crate::run(
-            &paths,
-            &["watchlist".into(), "remove".into(), "CSU.TO".into()],
-        )
-        .unwrap();
-        assert_eq!(removed["ok"], true);
-        assert_eq!(removed["data"]["removed"], true);
-        assert!(store::load_watchlist(&paths).unwrap().companies.is_empty());
-
-        let start_err = crate::run(&paths, &["start".into(), "--bogus".into()]).unwrap_err();
-        assert!(start_err.to_string().contains("--background"));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn cli_app_snapshot_query_act_roundtrip_over_control_socket() {
-        use std::io::{BufRead, BufReader, Write};
-        use std::os::unix::net::UnixListener;
-
-        let sock = std::env::temp_dir().join(format!(
-            "m3-cli-nsh-agent-{}-{}.sock",
-            std::process::id(),
-            store::now_ms()
-        ));
-        let _ = std::fs::remove_file(&sock);
-        let listener = UnixListener::bind(&sock).unwrap();
-
-        let server = std::thread::spawn(move || {
-            for _ in 0..5 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-                let resp = match req["method"].as_str().unwrap() {
-                    "snapshot" => {
-                        json!({"id": 1, "ok": true, "result": {"components": [{"label": "Workspace Tabs"}]}})
-                    }
-                    "query" => json!({"id": 1, "ok": true, "result": {"query": req["params"]}}),
-                    "act" => {
-                        let steps = req["params"]["steps"].as_array().expect("steps array");
-                        if steps[0].get("confirmToken").is_none()
-                            && steps[0]["ref"] == "Move Company Circle Tier"
-                        {
-                            json!({"id": 1, "ok": true, "result": {"results": [{"ok": false, "error": "ConfirmationRequired", "confirmToken": "minted-tok"}]}})
-                        } else {
-                            json!({"id": 1, "ok": true, "result": {"results": [{"ok": true, "step": steps[0]}]}})
-                        }
-                    }
-                    "fail" => json!({"id": 1, "ok": false, "error": "control not found"}),
-                    other => json!({"id": 1, "ok": false, "error": format!("unexpected {other}")}),
-                };
-                let mut out = serde_json::to_string(&resp).unwrap();
-                out.push('\n');
-                stream.write_all(out.as_bytes()).unwrap();
-            }
-        });
-
-        let snap = execute_app_nsh_agent_at(&sock, "snapshot", json!({}), 5).unwrap();
-        assert_eq!(snap["ok"], true);
-        assert_eq!(snap["data"]["components"][0]["label"], "Workspace Tabs");
-
-        let query = execute_app_nsh_agent_at(
-            &sock,
-            "query",
-            json!({"within": "Workspace Tabs", "text": "radar", "section": "Workspace"}),
-            5,
-        )
-        .unwrap();
-        assert_eq!(query["data"]["query"]["within"], "Workspace Tabs");
-        assert_eq!(query["data"]["query"]["text"], "radar");
-
-        let act = execute_app_nsh_agent_at(
-            &sock,
-            "act",
-            json!({
-                "steps": [{
-                    "ref": "Workspace Tabs",
-                    "action": "select",
-                    "args": ["universe"],
-                    "confirmToken": "tok-1"
-                }]
-            }),
-            5,
-        )
-        .unwrap();
-        assert_eq!(act["ok"], true);
-        assert_eq!(act["data"]["results"][0]["step"]["ref"], "Workspace Tabs");
-        assert_eq!(act["data"]["results"][0]["step"]["args"][0], "universe");
-        assert_eq!(act["data"]["results"][0]["step"]["confirmToken"], "tok-1");
-
-        let gated = execute_app_nsh_agent_at(
-            &sock,
-            "act",
-            json!({
-                "steps": [{
-                    "ref": "Move Company Circle Tier",
-                    "action": "setValue",
-                    "args": ["core"]
-                }]
-            }),
-            5,
-        )
-        .unwrap();
-        assert_eq!(gated["ok"], false);
-        assert_eq!(gated["error_code"], "ConfirmationRequired");
-        assert_eq!(gated["data"]["results"][0]["confirmToken"], "minted-tok");
-
-        let fail = execute_app_nsh_agent_at(&sock, "fail", json!({}), 5).unwrap_err();
-        assert!(fail.to_string().contains("control not found"));
-
-        server.join().unwrap();
-        let _ = std::fs::remove_file(&sock);
-    }
-}
+#[path = "alan_cmd_tests.rs"]
+mod tests;

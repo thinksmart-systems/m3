@@ -122,7 +122,7 @@ All 24 read-only tools set `annotations.readOnlyHint = true`, `destructiveHint =
 | `m3_monitor_status` | List operating monitor conditions and latest evaluation status for a ticker | `ticker` | — |
 | `m3_compare` | Compare a fixed-USD waiting plan against an alternative ticker and benchmark | `amount`, `start`, `end`, `plan_a`, `alt_b`, `inputs` | `plan_a_version`, `benchmark` |
 | `m3_app_snapshot` | Capture the `nsh-agent/0.3` semantic control snapshot (24 controls) over `control.sock` | — | `timeout_secs` |
-| `m3_app_query` | Query registered `nsh-agent/0.3` semantic controls by `within`, `text`, `role`, or `section` | — | `within`, `text`, `role`, `section`, `timeout_secs` |
+| `m3_app_query` | Query registered `nsh-agent/0.3` semantic controls by `within`, `text`, `component` (`role` alias), or `section` | — | `within`, `text`, `component`, `role`, `section`, `timeout_secs` |
 
 ### Controlled Action, Alan & Desktop Control Tools (`18`)
 
