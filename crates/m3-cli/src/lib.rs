@@ -9,6 +9,7 @@ mod error_codes;
 mod evidence_cmd;
 mod help;
 mod lake_cmd;
+pub mod lake_proxy;
 mod ledger_cmd;
 pub mod mcp;
 mod monitor_cmd;
@@ -20,6 +21,7 @@ mod valuation_plan_cmd;
 use alan_cmd::*;
 use anyhow::{Context, Result, ensure};
 use lake_cmd::*;
+pub use lake_proxy::execute_lake_write_direct;
 use m3_core::{
     alan_connection, app_config,
     budget::{self, ThemesFile},
@@ -495,6 +497,7 @@ fn cmd_add(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value>
 
     execute_watchlist_add_with_gate(
         paths,
+        None,
         sym,
         bucket,
         name.as_deref(),
@@ -504,8 +507,9 @@ fn cmd_add(paths: &WorkspacePaths, args: &[String]) -> Result<serde_json::Value>
     )
 }
 
-pub(crate) fn execute_watchlist_add(
+pub(crate) fn execute_watchlist_add_with_socket(
     paths: &WorkspacePaths,
+    socket_override: Option<&std::path::Path>,
     ticker: &str,
     bucket: Bucket,
     name: Option<&str>,
@@ -514,6 +518,7 @@ pub(crate) fn execute_watchlist_add(
 ) -> Result<serde_json::Value> {
     execute_watchlist_add_with_gate(
         paths,
+        socket_override,
         ticker,
         bucket,
         name,
@@ -523,8 +528,10 @@ pub(crate) fn execute_watchlist_add(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_watchlist_add_with_gate(
     paths: &WorkspacePaths,
+    socket_override: Option<&std::path::Path>,
     ticker: &str,
     bucket: Bucket,
     name: Option<&str>,
@@ -532,20 +539,19 @@ fn execute_watchlist_add_with_gate(
     reason: Option<&str>,
     gate: store::FeynmanGatePolicy,
 ) -> Result<serde_json::Value> {
-    let lake_db = if paths.lake_db_path().exists() {
-        Some(LakeDb::open(paths).context(
-            "failed to open m3.duckdb before updating watchlist; watchlist.json was not modified",
-        )?)
-    } else {
-        None
-    };
+    let lake_handle = lake_proxy::prepare_watchlist_lake_write(
+        paths,
+        socket_override,
+        "failed to open m3.duckdb before updating watchlist; watchlist.json was not modified",
+    )?;
 
     let entry = store::add_or_update_company_with_cik_and_gate(
         paths, ticker, bucket, name, None, circle, reason, gate,
     )?;
 
-    if let Some(db) = lake_db {
-        db.refresh_watchlist_flags(paths)
+    if let Some(handle) = lake_handle {
+        handle
+            .refresh_watchlist_flags(paths)
             .context("watchlist updated, but failed to refresh m3.duckdb watchlist flags")?;
     }
 

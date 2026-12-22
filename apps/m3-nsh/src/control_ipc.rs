@@ -11,7 +11,7 @@ use crate::components::animate_shell_spring;
 use crate::stores::{
     AlanCanvasTab, AlanScope, AlanStageMode, AppStore, CompanyViewTab, WorkspaceTab,
 };
-use m3_core::app_control::{AppControlRequest, AppControlResponse, AppControlState};
+use m3_core::app_control::{AppControlRequest, AppControlResponse, AppControlState, LakeWriteOp};
 use nsh_ui_sdk::LiveAgentBridge;
 use nsh_ui_sdk::nsh_ui_agent::AgentRegistry;
 
@@ -402,6 +402,40 @@ pub(crate) fn handle_control_connection(
         }
 
         let response = match serde_json::from_str::<AppControlRequest>(trimmed) {
+            Ok(AppControlRequest::LakeWrite { workspace_root, op }) => {
+                // Ask the NSH engine thread only for the active workspace root, then execute the
+                // DuckDB write on this connection worker thread (same OS process as M3.app so
+                // DuckDB's per-process lock is shared, without blocking the UI thread).
+                let (reply_tx, reply_rx) = sync_channel(1);
+                if tx
+                    .send(ControlEnvelope::Legacy {
+                        request: AppControlRequest::GetState,
+                        reply_tx,
+                    })
+                    .is_err()
+                {
+                    error_response(None, "NSH engine thread is unavailable")
+                } else {
+                    match reply_rx.recv_timeout(Duration::from_secs(15)) {
+                        Ok(state_resp) => {
+                            let Some(app_root) = state_resp.state.map(|s| s.workspace_root) else {
+                                let _ = write_ndjson_line(
+                                    &writer,
+                                    &error_response(None, "M3.app state missing workspace_root"),
+                                );
+                                continue;
+                            };
+                            handle_lake_write_for_workspace(&app_root, &workspace_root, &op)
+                        }
+                        Err(RecvTimeoutError::Timeout) => {
+                            error_response(None, "timed out waiting for NSH engine thread")
+                        }
+                        Err(RecvTimeoutError::Disconnected) => {
+                            error_response(None, "NSH engine thread dropped control request")
+                        }
+                    }
+                }
+            }
             Ok(request) => {
                 let (reply_tx, reply_rx) = sync_channel(1);
                 if tx
@@ -492,6 +526,7 @@ pub fn dispatch_app_control_request(store: AppStore, req: AppControlRequest) -> 
             state: Some(snapshot_app_control_state(store)),
             message: Some("pong".to_owned()),
             screenshot_path: None,
+            data: None,
             error: None,
         },
         AppControlRequest::GetState => AppControlResponse {
@@ -499,6 +534,7 @@ pub fn dispatch_app_control_request(store: AppStore, req: AppControlRequest) -> 
             state: Some(snapshot_app_control_state(store)),
             message: None,
             screenshot_path: None,
+            data: None,
             error: None,
         },
         AppControlRequest::Navigate {
@@ -519,6 +555,10 @@ pub fn dispatch_app_control_request(store: AppStore, req: AppControlRequest) -> 
             handle_trigger_action(store, &action, ticker)
         }
         AppControlRequest::Screenshot { output_path } => handle_screenshot(store, &output_path),
+        AppControlRequest::LakeWrite { workspace_root, op } => {
+            let app_root = store.paths.get_untracked().repo_root.display().to_string();
+            handle_lake_write_for_workspace(&app_root, &workspace_root, &op)
+        }
     }
 }
 
@@ -569,6 +609,7 @@ fn handle_navigate(
         state: Some(snapshot_app_control_state(store)),
         message: Some("navigated".to_owned()),
         screenshot_path: None,
+        data: None,
         error: None,
     }
 }
@@ -691,6 +732,7 @@ fn handle_set_alan(
         state: Some(snapshot_app_control_state(store)),
         message: Some("alan updated".to_owned()),
         screenshot_path: None,
+        data: None,
         error: None,
     }
 }
@@ -782,6 +824,7 @@ fn handle_trigger_action(
         state: Some(snapshot_app_control_state(store)),
         message: Some(format!("triggered {norm}")),
         screenshot_path: None,
+        data: None,
         error: None,
     }
 }
@@ -815,6 +858,7 @@ fn handle_screenshot(store: AppStore, raw_output_path: &str) -> AppControlRespon
             state: Some(snapshot_app_control_state(store)),
             message: Some(format!("captured window {wid}")),
             screenshot_path: Some(trimmed.to_owned()),
+            data: None,
             error: None,
         },
         Err(err) => error_response(Some(snapshot_app_control_state(store)), err),
@@ -870,6 +914,38 @@ fn capture_process_window_to_path(_out_path: &Path) -> Result<u32, String> {
     Err("window screenshot capture is currently supported only on macOS".to_owned())
 }
 
+/// Executes a proxied [`LakeWriteOp`] inside `M3.app`'s process after verifying that the
+/// caller's canonical `workspace_root` matches the app's open workspace.
+pub fn handle_lake_write_for_workspace(
+    app_workspace_root: &str,
+    requested_workspace_root: &str,
+    op: &LakeWriteOp,
+) -> AppControlResponse {
+    let app_path = Path::new(app_workspace_root);
+    let req_path = Path::new(requested_workspace_root);
+    if !m3_cli::lake_proxy::workspaces_match(app_path, req_path) {
+        return error_response(
+            None,
+            format!(
+                "{}M3.app workspace `{app_workspace_root}` does not match requested `{requested_workspace_root}`",
+                m3_cli::lake_proxy::WORKSPACE_MISMATCH_PREFIX
+            ),
+        );
+    }
+    let paths = m3_core::store::WorkspacePaths::from_root(app_path.to_path_buf());
+    match m3_cli::execute_lake_write_direct(&paths, op) {
+        Ok(payload) => AppControlResponse {
+            ok: true,
+            state: None,
+            message: Some("lake write completed".to_owned()),
+            screenshot_path: None,
+            data: Some(payload),
+            error: None,
+        },
+        Err(err) => error_response(None, format!("{err:#}")),
+    }
+}
+
 fn error_response(
     state: Option<AppControlState>,
     message: impl Into<String>,
@@ -879,6 +955,7 @@ fn error_response(
         state,
         message: None,
         screenshot_path: None,
+        data: None,
         error: Some(message.into()),
     }
 }
