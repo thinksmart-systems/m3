@@ -134,7 +134,7 @@ pub(crate) fn execute_inbox_triage_direct(
 ) -> Result<serde_json::Value> {
     ensure!(
         m3_core::durable_research::inbox_triage_path(paths).exists()
-            || LakeDb::open_read_only_if_exists(paths)?.is_some(),
+            || paths.lake_db_path().exists(),
         "universe lake has not been synced yet; run `m3 universe sync` first"
     );
     let db = LakeDb::open(paths)?;

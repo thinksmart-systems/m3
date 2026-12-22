@@ -128,6 +128,9 @@ fn spawn_control_proxy_server(
 #[test]
 fn lake_write_proxy_executes_watchlist_and_inbox_triage_transparently_on_duckdb_lock() {
     let (dir, paths) = seed_workspace_with_lake("proxy-ok");
+    // Hold a live in-process READ_WRITE LakeDb connection (simulating M3.app holding m3.duckdb)
+    // to prove proxied writes never open a conflicting AccessMode::ReadOnly handle.
+    let _held_rw_db = LakeDb::open(&paths).unwrap();
     let sock = PathBuf::from(format!(
         "/tmp/m3-lp-ok-{}-{}.sock",
         std::process::id(),
