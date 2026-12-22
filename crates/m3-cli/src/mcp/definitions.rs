@@ -1101,13 +1101,14 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "m3_app_query",
-            "Query registered `nsh-agent/0.3` semantic controls in running M3.app by `within`, `text`, `role`, or `section`.",
+            "Query registered `nsh-agent/0.3` semantic controls in running M3.app by `within`, `text`, `component` (alias `role`), or `section`.",
             json!({
                 "type": "object",
                 "properties": {
                     "within": { "type": "string" },
                     "text": { "type": "string" },
-                    "role": { "type": "string" },
+                    "component": { "type": "string", "description": "Filter by `nsh-agent/0.3` component type (e.g. tabs, select, button)." },
+                    "role": { "type": "string", "description": "Legacy alias for `component`." },
                     "section": { "type": "string" },
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 120, "default": 5 }
                 },

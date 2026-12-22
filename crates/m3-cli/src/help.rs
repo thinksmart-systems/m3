@@ -572,7 +572,7 @@ USAGE:
   m3 app action <ACTION> [--ticker <T>] [--timeout <SECS>]
   m3 app screenshot <PATH> [--timeout <SECS>]
   m3 app snapshot [--timeout <SECS>]
-  m3 app query [--within <TARGET>] [--text <TEXT>] [--role <ROLE>] [--section <SEC>] [--timeout <SECS>]
+  m3 app query [--within <TARGET>] [--text <TEXT>] [--component <TYPE>] [--section <SEC>] [--timeout <SECS>]
   m3 app act --ref <ID_OR_LABEL> --action <ACTION> [--args '<JSON_ARRAY>' | --arg <VAL>...] [--confirm-token <TOK>] [--timeout <SECS>]
 
 OPTIONS:

@@ -80,12 +80,14 @@ mkdir -p \
     "$ARCH_REPO/crates/m3-cli/src" \
     "$ARCH_REPO/apps/m3-nsh/src" \
     "$ARCH_REPO/vendor/nsh-core/src" \
+    "$ARCH_REPO/vendor/nsh-ui-agent/src" \
     "$ARCH_REPO/vendor/longport/src" \
     "$ARCH_REPO/scripts"
 
 cat > "$ARCH_REPO/Cargo.toml" <<'EOF'
 [workspace]
 members = ["crates/m3-core", "crates/m3-cli", "apps/m3-nsh"]
+exclude = ["vendor/nsh-core", "vendor/nsh-ui-agent", "vendor/longport"]
 resolver = "3"
 EOF
 
@@ -127,6 +129,14 @@ version = "0.1.0"
 edition = "2024"
 EOF
 printf 'pub fn ui() {}\n' > "$ARCH_REPO/vendor/nsh-core/src/lib.rs"
+
+cat > "$ARCH_REPO/vendor/nsh-ui-agent/Cargo.toml" <<'EOF'
+[package]
+name = "nsh-ui-agent"
+version = "0.1.0"
+edition = "2024"
+EOF
+printf 'pub fn protocol() {}\n' > "$ARCH_REPO/vendor/nsh-ui-agent/src/lib.rs"
 
 cat > "$ARCH_REPO/vendor/longport/Cargo.toml" <<'EOF'
 [package]
@@ -188,6 +198,37 @@ if M3_QUALITY_ROOT="$ARCH_REPO" "$ARCH_SCRIPT" >/dev/null 2>&1; then
     fail "check-rust-architecture.sh unexpectedly passed on forbidden nsh_core source reference"
 fi
 (cd "$ARCH_REPO" && git checkout -- crates/m3-core/src/lib.rs)
+
+# Positive case: m3-cli depending on pure-protocol nsh-ui-agent passes
+cat >> "$ARCH_REPO/crates/m3-cli/Cargo.toml" <<'EOF'
+nsh-ui-agent = { path = "../../vendor/nsh-ui-agent" }
+EOF
+(cd "$ARCH_REPO" && cargo generate-lockfile --offline >/dev/null 2>&1)
+M3_QUALITY_ROOT="$ARCH_REPO" "$ARCH_SCRIPT" >/dev/null \
+    || fail "check-rust-architecture.sh unexpectedly rejected pure-protocol nsh-ui-agent in m3-cli"
+(cd "$ARCH_REPO" && git checkout -- crates/m3-cli/Cargo.toml Cargo.lock)
+
+# Violation E: m3-cli depends on nsh-core (UI crate remains forbidden)
+cat >> "$ARCH_REPO/crates/m3-cli/Cargo.toml" <<'EOF'
+nsh-core = { path = "../../vendor/nsh-core" }
+EOF
+(cd "$ARCH_REPO" && cargo generate-lockfile --offline >/dev/null 2>&1)
+if M3_QUALITY_ROOT="$ARCH_REPO" "$ARCH_SCRIPT" >/dev/null 2>&1; then
+    fail "check-rust-architecture.sh unexpectedly passed when m3-cli depended on nsh-core"
+fi
+(cd "$ARCH_REPO" && git checkout -- crates/m3-cli/Cargo.toml Cargo.lock)
+
+# Violation F: m3-core depends on nsh-ui-agent (m3-core stays 100% pure)
+cat >> "$ARCH_REPO/crates/m3-core/Cargo.toml" <<'EOF'
+
+[dependencies]
+nsh-ui-agent = { path = "../../vendor/nsh-ui-agent" }
+EOF
+(cd "$ARCH_REPO" && cargo generate-lockfile --offline >/dev/null 2>&1)
+if M3_QUALITY_ROOT="$ARCH_REPO" "$ARCH_SCRIPT" >/dev/null 2>&1; then
+    fail "check-rust-architecture.sh unexpectedly passed when m3-core depended on nsh-ui-agent"
+fi
+(cd "$ARCH_REPO" && git checkout -- crates/m3-core/Cargo.toml Cargo.lock)
 
 # Positive case: all-zero git push `before` SHA falls back cleanly to HEAD
 (cd "$SIZE_REPO" && git checkout -- .)
