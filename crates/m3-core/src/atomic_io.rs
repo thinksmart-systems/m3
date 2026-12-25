@@ -1,17 +1,12 @@
 use crate::model::DecisionJournal;
 use anyhow::{Context, Result};
 use std::{
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::Write,
     path::Path,
 };
 
-/// Atomically writes `bytes` to `path` via a sibling temporary file, `sync_all()`, and `rename()`.
-///
-/// Ensures parent directories exist before creating the temporary file and cleans up the
-/// temporary file on any write, sync, or rename error.
-#[tracing::instrument(level = "debug", skip(bytes), fields(path = %path.display(), len = bytes.len()))]
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+fn write_atomic_inner(path: &Path, bytes: &[u8], private_mode: bool) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -24,8 +19,35 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         "atomic temp sibling path must never alias target path"
     );
     // Never follow or clean up a pre-existing sibling (including a symlink).
-    let mut file = File::create_new(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+    let mut file = if private_mode {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+                .with_context(|| format!("create private temp file {}", tmp.display()))?
+        }
+        #[cfg(not(unix))]
+        {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .with_context(|| format!("create private temp file {}", tmp.display()))?
+        }
+    } else {
+        File::create_new(&tmp).with_context(|| format!("create {}", tmp.display()))?
+    };
+
     let write_res = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        if private_mode {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -41,6 +63,24 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         "atomic write postcondition: target must exist and temp sibling must be renamed away"
     );
     Ok(())
+}
+
+/// Atomically writes `bytes` to `path` via a sibling temporary file, `sync_all()`, and `rename()`.
+///
+/// Ensures parent directories exist before creating the temporary file and cleans up the
+/// temporary file on any write, sync, or rename error.
+#[tracing::instrument(level = "debug", skip(bytes), fields(path = %path.display(), len = bytes.len()))]
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic_inner(path, bytes, false)
+}
+
+/// Atomically writes sensitive `bytes` to `path` with owner-only `0o600` permissions on Unix
+/// (set at creation time via `create_new(true)` + `mode(0o600)`), `sync_all()`, and `rename()`.
+///
+/// Fails closed on any permission, write, sync, or rename error and cleans up the sibling temp file.
+#[tracing::instrument(level = "debug", skip(bytes), fields(path = %path.display(), len = bytes.len()))]
+pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic_inner(path, bytes, true)
 }
 
 /// Verifies that `next` preserves every existing entry of `existing` in order without deletion or
@@ -185,6 +225,41 @@ mod tests {
         assert_eq!(fs::read(&target)?, b"{\"v\":1}");
         write_atomic(&target, b"{\"v\":2}")?;
         assert_eq!(fs::read(&target)?, b"{\"v\":2}");
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn write_atomic_private_enforces_owner_only_permissions_and_replaces_atomically() -> Result<()>
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "m3-atomic-private-{}-{}",
+            std::process::id(),
+            crate::store::now_ms()
+        ));
+        let target = dir.join("credentials/secrets.toml");
+        write_atomic_private(&target, b"api_key = \"sk-secret-1\"\n")?;
+        assert_eq!(fs::read(&target)?, b"api_key = \"sk-secret-1\"\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target)?.permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "private atomic file must have 0o600 permissions, got {mode:#o}"
+            );
+        }
+
+        write_atomic_private(&target, b"api_key = \"sk-secret-2\"\n")?;
+        assert_eq!(fs::read(&target)?, b"api_key = \"sk-secret-2\"\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

@@ -343,7 +343,6 @@ impl<'a> SecFeedUrls<'a> {
     };
 }
 
-#[allow(dead_code)]
 pub fn sync_universe(
     paths: &WorkspacePaths,
     opts: &UniverseSyncOptions,

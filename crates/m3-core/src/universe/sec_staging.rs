@@ -823,7 +823,7 @@ where
         force_download,
         record_integrity_cursor,
     } = *spec;
-    thread::sleep(Duration::from_millis(160));
+    crate::edgar::rate_limit::shared_sec_limiter().acquire();
     let cursor_ok = if record_integrity_cursor {
         cached_wm
             .and_then(|w| w.cursor.as_deref())
@@ -849,6 +849,17 @@ where
     let mut resp = req
         .send()
         .with_context(|| format!("request SEC bulk resource {url}"))?;
+
+    if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+        let delay = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(crate::edgar::rate_limit::parse_retry_after_seconds)
+            .unwrap_or(crate::edgar::rate_limit::DEFAULT_RETRY_BASE_BACKOFF)
+            .min(crate::edgar::rate_limit::DEFAULT_MAX_RETRY_AFTER);
+        crate::edgar::rate_limit::shared_sec_limiter().defer_at_least(delay);
+    }
 
     if !force_download && resp.status() == StatusCode::NOT_MODIFIED && dest_ready {
         return Ok(StagedSecFetch::NotModified);

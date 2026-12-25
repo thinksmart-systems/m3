@@ -119,7 +119,6 @@ impl CatchupEnv {
     }
 }
 
-#[allow(dead_code)]
 pub fn catchup_events(
     paths: &WorkspacePaths,
     opts: &EventCatchupOptions,
@@ -358,6 +357,35 @@ pub(super) fn push_error_sample(errors: &mut Vec<String>, msg: String) {
     if errors.len() < MAX_ERRORS_SAMPLE {
         errors.push(msg);
     }
+}
+
+pub(super) fn enforce_sec_rate_limit(last_req: &mut Option<Instant>, min_spacing_ms: u64) {
+    if min_spacing_ms == 0 {
+        *last_req = Some(Instant::now());
+        return;
+    }
+    // Always route SEC EDGAR requests through the process-wide Fair Access rate limiter
+    // so concurrent watchlist sync, L1 catchup, and L0 downloads cannot exceed 10 req/s.
+    edgar::rate_limit::shared_sec_limiter().acquire();
+    let min_dur = Duration::from_millis(min_spacing_ms);
+    if let Some(prev) = *last_req {
+        let elapsed = prev.elapsed();
+        if elapsed < min_dur {
+            thread::sleep(min_dur.saturating_sub(elapsed));
+        }
+    }
+    *last_req = Some(Instant::now());
+}
+
+pub(super) fn record_sec_rate_limit_backoff(resp: &reqwest::blocking::Response) {
+    let delay = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(edgar::rate_limit::parse_retry_after_seconds)
+        .unwrap_or(edgar::rate_limit::DEFAULT_RETRY_BASE_BACKOFF)
+        .min(edgar::rate_limit::DEFAULT_MAX_RETRY_AFTER);
+    edgar::rate_limit::shared_sec_limiter().defer_at_least(delay);
 }
 
 pub(super) fn enforce_rate_limit(last_req: &mut Option<Instant>, min_spacing_ms: u64) {

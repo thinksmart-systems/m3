@@ -316,10 +316,8 @@ enum InterrogatorCommand {
 #[derive(Clone)]
 pub struct M3InterrogatorHandle {
     paths: WorkspacePaths,
-    fs: Arc<M3WorkbenchFs>,
     cmd_tx: tokio_mpsc::UnboundedSender<InterrogatorCommand>,
     events: Arc<StdMutex<Vec<InterrogatorEvent>>>,
-    #[allow(dead_code)]
     usage: Arc<StdMutex<(u64, u64)>>,
 }
 
@@ -348,11 +346,9 @@ impl M3InterrogatorHandle {
         backend: M3AlanBackend,
         notify: Option<Arc<tokio::sync::Notify>>,
     ) -> Self {
-        let fs = Arc::new(M3WorkbenchFs::new(paths.clone()));
         let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<InterrogatorCommand>();
         let events = Arc::new(StdMutex::new(Vec::new()));
-        let usage = Arc::new(StdMutex::new((0u64, 0u64)));
-        let fs_worker = Arc::clone(&fs);
+        let usage = Arc::new(StdMutex::new((0u64, u64::default())));
         let worker_paths = paths.clone();
         let events_worker = EventSink {
             events: Arc::clone(&events),
@@ -392,8 +388,8 @@ impl M3InterrogatorHandle {
                             let mut sub_counter = 0u64;
                             while let Some(cmd) = cmd_rx.recv().await {
                                 match cmd {
-                                    InterrogatorCommand::RefreshFs => fs_worker.refresh(),
-                                    InterrogatorCommand::Interrupt => {}
+                                    InterrogatorCommand::RefreshFs
+                                    | InterrogatorCommand::Interrupt => {}
                                     InterrogatorCommand::Reset => {
                                         push_event(&events_worker, InterrogatorEvent::ResetDone);
                                     }
@@ -404,184 +400,52 @@ impl M3InterrogatorHandle {
                                         bucket,
                                         question,
                                     } => {
-                                        fs_worker.refresh();
                                         let prompt = compose_interrogation_turn(
                                             &ticker, &name, bucket, &question,
                                         );
-                                        sub_counter += 1;
-                                        let sub_id = format!("mock-{sub_counter}");
-                                        push_event(
+                                        dispatch_mock_prompt(
+                                            responder.as_ref(),
                                             &events_worker,
-                                            InterrogatorEvent::UserSubmitted {
-                                                submission_id: sub_id.clone(),
-                                                prompt: question,
-                                            },
+                                            &usage_worker,
+                                            &mut seq,
+                                            &mut sub_counter,
+                                            question,
+                                            &prompt,
                                         );
-                                        match responder.respond(&prompt) {
-                                            Ok(reply) => {
-                                                if let Ok(mut u) = usage_worker.lock() {
-                                                    u.0 = u.0.saturating_add(reply.input_tokens);
-                                                    u.1 = u.1.saturating_add(reply.output_tokens);
-                                                }
-                                                for ev in &reply.events {
-                                                    let (_, maybe_iev) =
-                                                        translate_app_event(ev, &mut seq);
-                                                    if let Some(iev) = maybe_iev {
-                                                        push_event(&events_worker, iev);
-                                                    }
-                                                }
-                                                if !reply.text.is_empty() {
-                                                    push_event(
-                                                        &events_worker,
-                                                        InterrogatorEvent::TextDelta {
-                                                            submission_id: Some(sub_id.clone()),
-                                                            chunk: reply.text,
-                                                            is_final: true,
-                                                        },
-                                                    );
-                                                }
-                                                push_event(
-                                                    &events_worker,
-                                                    InterrogatorEvent::TurnDone {
-                                                        submission_id: sub_id,
-                                                        completed: reply.error.is_none(),
-                                                        error: reply.error,
-                                                    },
-                                                );
-                                            }
-                                            Err(err) => {
-                                                push_event(
-                                                    &events_worker,
-                                                    InterrogatorEvent::TurnDone {
-                                                        submission_id: sub_id,
-                                                        completed: false,
-                                                        error: Some(format!("{err:#}")),
-                                                    },
-                                                );
-                                            }
-                                        }
                                     }
                                     InterrogatorCommand::SubmitScoped {
                                         scope,
                                         lang,
                                         question,
                                     } => {
-                                        fs_worker.refresh();
                                         let prompt = scope.compose_interrogation_turn(
                                             &worker_paths,
                                             lang,
                                             &question,
                                         );
-                                        sub_counter += 1;
-                                        let sub_id = format!("mock-{sub_counter}");
-                                        push_event(
+                                        dispatch_mock_prompt(
+                                            responder.as_ref(),
                                             &events_worker,
-                                            InterrogatorEvent::UserSubmitted {
-                                                submission_id: sub_id.clone(),
-                                                prompt: question,
-                                            },
+                                            &usage_worker,
+                                            &mut seq,
+                                            &mut sub_counter,
+                                            question,
+                                            &prompt,
                                         );
-                                        match responder.respond(&prompt) {
-                                            Ok(reply) => {
-                                                if let Ok(mut u) = usage_worker.lock() {
-                                                    u.0 = u.0.saturating_add(reply.input_tokens);
-                                                    u.1 = u.1.saturating_add(reply.output_tokens);
-                                                }
-                                                for ev in &reply.events {
-                                                    let (_, maybe_iev) =
-                                                        translate_app_event(ev, &mut seq);
-                                                    if let Some(iev) = maybe_iev {
-                                                        push_event(&events_worker, iev);
-                                                    }
-                                                }
-                                                if !reply.text.is_empty() {
-                                                    push_event(
-                                                        &events_worker,
-                                                        InterrogatorEvent::TextDelta {
-                                                            submission_id: Some(sub_id.clone()),
-                                                            chunk: reply.text,
-                                                            is_final: true,
-                                                        },
-                                                    );
-                                                }
-                                                push_event(
-                                                    &events_worker,
-                                                    InterrogatorEvent::TurnDone {
-                                                        submission_id: sub_id,
-                                                        completed: reply.error.is_none(),
-                                                        error: reply.error,
-                                                    },
-                                                );
-                                            }
-                                            Err(err) => {
-                                                push_event(
-                                                    &events_worker,
-                                                    InterrogatorEvent::TurnDone {
-                                                        submission_id: sub_id,
-                                                        completed: false,
-                                                        error: Some(format!("{err:#}")),
-                                                    },
-                                                );
-                                            }
-                                        }
                                     }
                                     InterrogatorCommand::SubmitPrompt {
                                         display_prompt,
                                         full_prompt,
                                     } => {
-                                        fs_worker.refresh();
-                                        sub_counter += 1;
-                                        let sub_id = format!("mock-{sub_counter}");
-                                        push_event(
+                                        dispatch_mock_prompt(
+                                            responder.as_ref(),
                                             &events_worker,
-                                            InterrogatorEvent::UserSubmitted {
-                                                submission_id: sub_id.clone(),
-                                                prompt: display_prompt,
-                                            },
+                                            &usage_worker,
+                                            &mut seq,
+                                            &mut sub_counter,
+                                            display_prompt,
+                                            &full_prompt,
                                         );
-                                        match responder.respond(&full_prompt) {
-                                            Ok(reply) => {
-                                                if let Ok(mut u) = usage_worker.lock() {
-                                                    u.0 = u.0.saturating_add(reply.input_tokens);
-                                                    u.1 = u.1.saturating_add(reply.output_tokens);
-                                                }
-                                                for ev in &reply.events {
-                                                    let (_, maybe_iev) =
-                                                        translate_app_event(ev, &mut seq);
-                                                    if let Some(iev) = maybe_iev {
-                                                        push_event(&events_worker, iev);
-                                                    }
-                                                }
-                                                if !reply.text.is_empty() {
-                                                    push_event(
-                                                        &events_worker,
-                                                        InterrogatorEvent::TextDelta {
-                                                            submission_id: Some(sub_id.clone()),
-                                                            chunk: reply.text,
-                                                            is_final: true,
-                                                        },
-                                                    );
-                                                }
-                                                push_event(
-                                                    &events_worker,
-                                                    InterrogatorEvent::TurnDone {
-                                                        submission_id: sub_id,
-                                                        completed: reply.error.is_none(),
-                                                        error: reply.error,
-                                                    },
-                                                );
-                                            }
-                                            Err(err) => {
-                                                push_event(
-                                                    &events_worker,
-                                                    InterrogatorEvent::TurnDone {
-                                                        submission_id: sub_id,
-                                                        completed: false,
-                                                        error: Some(format!("{err:#}")),
-                                                    },
-                                                );
-                                            }
-                                        }
                                     }
                                 }
                             }
@@ -648,19 +512,18 @@ impl M3InterrogatorHandle {
                                         };
                                         match cmd {
                                             InterrogatorCommand::RefreshFs => {
-                                                fs_worker.refresh();
                                                 runtime_fs.refresh();
                                             }
                                             InterrogatorCommand::Submit { ticker, name, bucket, question } => {
                                                 let prompt = compose_interrogation_turn(&ticker, &name, bucket, &question);
-                                                submit_live_turn(&fs_worker, &runtime_fs, &runtime.client(), &events_worker, &prompt, question).await;
+                                                submit_live_turn(&runtime_fs, &runtime.client(), &events_worker, &prompt, question).await;
                                             }
                                             InterrogatorCommand::SubmitScoped { scope, lang, question } => {
                                                 let prompt = scope.compose_interrogation_turn(&worker_paths, lang, &question);
-                                                submit_live_turn(&fs_worker, &runtime_fs, &runtime.client(), &events_worker, &prompt, question).await;
+                                                submit_live_turn(&runtime_fs, &runtime.client(), &events_worker, &prompt, question).await;
                                             }
                                             InterrogatorCommand::SubmitPrompt { display_prompt, full_prompt } => {
-                                                submit_live_turn(&fs_worker, &runtime_fs, &runtime.client(), &events_worker, &full_prompt, display_prompt).await;
+                                                submit_live_turn(&runtime_fs, &runtime.client(), &events_worker, &full_prompt, display_prompt).await;
                                             }
                                             InterrogatorCommand::Interrupt => { let _ = runtime.client().interrupt(None).await; }
                                             InterrogatorCommand::Reset => {
@@ -680,6 +543,28 @@ impl M3InterrogatorHandle {
                                                 break;
                                             }
                                         };
+                                        if let AppEvent::PendingRequest {
+                                            request_id,
+                                            title,
+                                            prompt,
+                                            ..
+                                        } = ev
+                                        {
+                                            let reject_res = runtime
+                                                .client()
+                                                .respond_request(&request_id, "reject")
+                                                .await;
+                                            push_event(
+                                                &events_worker,
+                                                pending_request_rejected_event(
+                                                    request_id,
+                                                    title.as_deref(),
+                                                    &prompt,
+                                                    reject_res.err().as_ref(),
+                                                ),
+                                            );
+                                            continue;
+                                        }
                                         if matches!(
                                             ev,
                                             AppEvent::TurnFinished { .. } | AppEvent::AgentSettled { .. }
@@ -716,7 +601,6 @@ impl M3InterrogatorHandle {
 
         Self {
             paths,
-            fs,
             cmd_tx,
             events,
             usage,
@@ -727,13 +611,11 @@ impl M3InterrogatorHandle {
         &self.paths
     }
 
-    #[allow(dead_code)]
     pub fn session_usage(&self) -> (u64, u64) {
         self.usage.lock().map(|g| *g).unwrap_or((0, 0))
     }
 
     pub fn refresh_fs(&self) {
-        self.fs.refresh();
         let _ = self.cmd_tx.send(InterrogatorCommand::RefreshFs);
     }
 
@@ -824,15 +706,115 @@ fn push_event(sink: &EventSink, event: InterrogatorEvent) {
     }
 }
 
+fn pending_request_rejected_event(
+    request_id: String,
+    title: Option<&str>,
+    prompt: &str,
+    reject_err: Option<&anyhow::Error>,
+) -> InterrogatorEvent {
+    let label = title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| prompt.trim());
+    let preview = match reject_err {
+        None => format!("红线拦截：已按 M3 策略自动拒绝 Alan 权限请求（{label}）"),
+        Some(err) => format!("红线拦截：尝试自动拒绝 Alan 权限请求（{label}）失败：{err:#}"),
+    };
+    InterrogatorEvent::ToolFinished {
+        call_id: request_id,
+        name: "policy".to_owned(),
+        status: "rejected".to_owned(),
+        preview,
+    }
+}
+
+fn dispatch_mock_prompt(
+    responder: &dyn crate::alan_client::M3MockResponder,
+    events_worker: &EventSink,
+    usage_worker: &StdMutex<(u64, u64)>,
+    seq: &mut usize,
+    sub_counter: &mut u64,
+    display_prompt: String,
+    full_prompt: &str,
+) {
+    *sub_counter += 1;
+    let sub_id = format!("mock-{}", *sub_counter);
+    push_event(
+        events_worker,
+        InterrogatorEvent::UserSubmitted {
+            submission_id: sub_id.clone(),
+            prompt: display_prompt,
+        },
+    );
+    match responder.respond(full_prompt) {
+        Ok(reply) => {
+            if let Ok(mut u) = usage_worker.lock() {
+                u.0 = u.0.saturating_add(reply.input_tokens);
+                u.1 = u.1.saturating_add(reply.output_tokens);
+            }
+            for ev in &reply.events {
+                if let AppEvent::PendingRequest {
+                    request_id,
+                    title,
+                    prompt,
+                    ..
+                } = ev
+                {
+                    push_event(
+                        events_worker,
+                        pending_request_rejected_event(
+                            request_id.clone(),
+                            title.as_deref(),
+                            prompt,
+                            None,
+                        ),
+                    );
+                    continue;
+                }
+                let (_, maybe_iev) = translate_app_event(ev, seq);
+                if let Some(iev) = maybe_iev {
+                    push_event(events_worker, iev);
+                }
+            }
+            if !reply.text.is_empty() {
+                push_event(
+                    events_worker,
+                    InterrogatorEvent::TextDelta {
+                        submission_id: Some(sub_id.clone()),
+                        chunk: reply.text,
+                        is_final: true,
+                    },
+                );
+            }
+            push_event(
+                events_worker,
+                InterrogatorEvent::TurnDone {
+                    submission_id: sub_id,
+                    completed: reply.error.is_none(),
+                    error: reply.error,
+                },
+            );
+        }
+        Err(err) => {
+            push_event(
+                events_worker,
+                InterrogatorEvent::TurnDone {
+                    submission_id: sub_id,
+                    completed: false,
+                    error: Some(format!("{err:#}")),
+                },
+            );
+        }
+    }
+}
+
 async fn submit_live_turn(
-    fs_worker: &crate::m3_fs::M3WorkbenchFs,
     runtime_fs: &crate::m3_fs::M3WorkbenchFs,
     client: &crate::alan_client::AlanAppClient,
     sink: &EventSink,
     full_prompt: &str,
     display_prompt: String,
 ) {
-    fs_worker.refresh();
     runtime_fs.refresh();
     match client.submit_text(full_prompt).await {
         Ok(sub_id) => push_event(

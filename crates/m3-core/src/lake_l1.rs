@@ -31,7 +31,6 @@ pub struct LakeFilingRow {
 }
 
 impl LakeFilingRow {
-    #[allow(dead_code)]
     pub fn parsed_items(&self) -> Vec<String> {
         if self.items_json.trim().is_empty() {
             return Vec::new();
@@ -76,7 +75,6 @@ pub struct DocChunkRow {
 }
 
 impl DocChunkRow {
-    #[allow(dead_code)]
     pub fn parsed_embedding(&self) -> Option<Vec<f32>> {
         decode_embedding_json(&self.embedding_json)
     }

@@ -2,7 +2,7 @@
 
 Project M3 provides a dependency-free **Model Context Protocol (MCP)** stdio server built directly into the `m3` CLI binary (`crates/m3-cli/src/mcp.rs`). External agents (Claude Code, Codex, Antigravity, standalone Alan, or any MCP-compatible host) can query deterministic M3 research data, run bounded Alan interrogations and Feynman rounds, update controlled operational state, and inspect or drive the running `M3.app` desktop window via local IPC.
 
-By default, `m3 mcp` runs in **full-capability mode** with **40 tools** (**24 read-only** + **16 controlled action, Alan, and desktop-control tools**), every one annotated accurately with `readOnlyHint`, `destructiveHint: false`, `idempotentHint`, and `openWorldHint`. Pass `--read-only` to restrict the server strictly to the 24 read-only tools.
+By default, `m3 mcp` runs in **full-capability mode** with **50 tools** (**32 read-only** + **18 controlled action, Alan, and desktop-control tools**), every one annotated accurately with `readOnlyHint`, `destructiveHint: false`, `idempotentHint`, and `openWorldHint`. Pass `--read-only` to restrict the server strictly to the 32 read-only tools.
 
 ## Launch & Transport
 
@@ -12,7 +12,7 @@ m3 mcp [--workspace <PATH>] [--read-only]
 
 - **Flags**:
   - `--workspace <PATH>`: Override the M3 workbench root directory.
-  - `--read-only`: Filter `tools/list` to the 24 `readOnlyHint: true` tools and reject any non-read-only `tools/call` with JSON-RPC error `-32602`.
+  - `--read-only`: Filter `tools/list` to the 32 `readOnlyHint: true` tools and reject any non-read-only `tools/call` with JSON-RPC error `-32602`.
 - **Transport**: Line-delimited JSON-RPC 2.0 over `stdin` / `stdout` (one JSON object per line, `\n` delimited, flushed per response).
 - **Stdout Isolation**: `m3 mcp` bypasses the CLI's JSON envelope wrapper; `stdout` carries JSON-RPC 2.0 responses exclusively, while any diagnostics are written only to `stderr`.
 - **Supported Methods**:
@@ -31,13 +31,13 @@ m3 mcp [--workspace <PATH>] [--read-only]
 
 ### Claude Code
 
-Full-capability (40 tools):
+Full-capability (50 tools):
 
 ```sh
 claude mcp add m3 -- m3 mcp
 ```
 
-Read-only mode (24 tools):
+Read-only mode (32 tools):
 
 ```sh
 claude mcp add m3-readonly -- m3 mcp --read-only
@@ -83,11 +83,11 @@ For strictly read-only inspection, set `args = ["mcp", "--read-only"]`.
 
 Add `"--read-only"` to `args` when you want read-only guarantees enforced by the MCP server itself.
 
-## Exposed Tools (`40` Total, All `destructiveHint = false`)
+## Exposed Tools (`50` Total, All `destructiveHint = false`)
 
-### Read-Only Tools (`24`)
+### Read-Only Tools (`32`)
 
-All 24 read-only tools set `annotations.readOnlyHint = true`, `destructiveHint = false`, `idempotentHint = true`, and `openWorldHint = false`. They remain enabled in `--read-only` mode.
+All 32 read-only tools set `annotations.readOnlyHint = true`, `destructiveHint = false`, `idempotentHint = true`, and `openWorldHint = false`. They remain enabled in `--read-only` mode.
 
 | Tool | Description | Required Params | Optional Params |
 | :--- | :--- | :--- | :--- |

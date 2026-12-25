@@ -8,6 +8,16 @@ const YAHOO_EXCHANGE_DOT_SUFFIXES: [&str; 53] = [
     "MX", "BA", "SN", "LM", "CR", "TA",
 ];
 
+/// Returns `true` when `ticker` carries a known non-US Yahoo exchange suffix (e.g. `.HK`, `.PA`,
+/// `.T`, `.L`), while returning `false` for US dual-class share tickers such as `BRK.B`, `BF.B`,
+/// or `HEI.A`.
+pub(crate) fn is_non_us_exchange_ticker(ticker: &str) -> bool {
+    let upper = ticker.trim().to_ascii_uppercase();
+    upper.rsplit_once('.').is_some_and(|(base, suffix)| {
+        !base.is_empty() && YAHOO_EXCHANGE_DOT_SUFFIXES.contains(&suffix)
+    })
+}
+
 fn split_common_class_base(upper: &str) -> (&str, Option<&str>) {
     if let Some((base, suffix)) = upper.split_once('-')
         && COMMON_SHARE_CLASS_SUFFIXES.contains(&suffix)

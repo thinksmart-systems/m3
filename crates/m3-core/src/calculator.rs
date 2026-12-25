@@ -444,7 +444,7 @@ pub(crate) use report::{
 use share_basis::is_non_common_syntax_only;
 pub(crate) use share_basis::{
     UNRESOLVED_SHARE_BASIS_TITLE, are_verified_common_share_class_siblings, is_non_common_ticker,
-    is_share_basis_mismatched, is_supplemental_security_ticker, is_unresolved_facts_ticker,
-    latest_summary_filing_end, share_basis_mismatch_warning, ticker_matches_issuer_name,
-    unresolved_share_basis_warning,
+    is_non_us_exchange_ticker, is_share_basis_mismatched, is_supplemental_security_ticker,
+    is_unresolved_facts_ticker, latest_summary_filing_end, share_basis_mismatch_warning,
+    ticker_matches_issuer_name, unresolved_share_basis_warning,
 };

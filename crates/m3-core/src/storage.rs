@@ -20,10 +20,6 @@ use std::path::{Path, PathBuf};
 pub enum CleanupPolicy {
     /// Purely rebuildable cache; safe to delete without losing research history or usage.
     SafeRebuildable,
-    /// Temporarily blocked from cleanup because rebuildable cache and durable research/usage
-    /// records still share storage (for example `m3.duckdb` holds `research_runs`,
-    /// `signal_triage`, and `circle_briefings`).
-    BlockedMixedData,
     /// Protected personal research records; never eligible for cache cleanup.
     ProtectedPersonal,
 }
@@ -401,13 +397,12 @@ pub fn audit_workspace_storage(
 ) -> StorageCleanupAudit {
     let report = scan_workspace_storage(paths, updater_dir);
     let mut cleanable_categories = Vec::new();
-    let mut blocked_categories = Vec::new();
+    let blocked_categories = Vec::new();
     let mut protected_categories = Vec::new();
 
     for cat in &report.categories {
         match cat.policy {
             CleanupPolicy::SafeRebuildable => cleanable_categories.push(cat.category),
-            CleanupPolicy::BlockedMixedData => blocked_categories.push(cat.category),
             CleanupPolicy::ProtectedPersonal => protected_categories.push(cat.category),
         }
     }
@@ -456,11 +451,6 @@ pub fn clean_storage_category(
     match category.cleanup_policy() {
         CleanupPolicy::ProtectedPersonal => {
             bail!("Personal workbench data is protected and cannot be deleted by cache cleanup");
-        }
-        CleanupPolicy::BlockedMixedData => {
-            bail!(
-                "DuckDB lakehouse cleanup is disabled to protect unseparated research_runs, signal_triage, and circle_briefings records in m3.duckdb"
-            );
         }
         CleanupPolicy::SafeRebuildable => {}
     }

@@ -141,7 +141,6 @@ impl PreparedBm25Query {
         }
     }
 
-    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.weighted_terms.is_empty()
     }
@@ -221,7 +220,6 @@ impl PreparedBm25Query {
 }
 
 /// Computes normalized BM25-style lexical overlap score in `[0.0, 1.0]`.
-#[allow(dead_code)]
 pub fn bm25_overlap_score(query: &str, doc_text: &str, avg_doc_len: f32) -> f32 {
     PreparedBm25Query::new(query).score(doc_text, avg_doc_len)
 }

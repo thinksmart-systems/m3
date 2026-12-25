@@ -50,11 +50,25 @@ pub(super) struct PickedValue {
     pub(super) note: Option<String>,
 }
 
+pub const DEFAULT_SEC_USER_AGENT: &str = "ThinkSmart-M3/0.6 (contact@thinksmart.systems)";
+
+static WARN_DEFAULT_SEC_UA: std::sync::Once = std::sync::Once::new();
+
 pub fn sec_user_agent() -> String {
-    std::env::var("M3_SEC_USER_AGENT")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "M3Research m3-research@example.com".to_owned())
+    if let Ok(raw) = std::env::var("M3_SEC_USER_AGENT") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    WARN_DEFAULT_SEC_UA.call_once(|| {
+        tracing::warn!(
+            default_user_agent = DEFAULT_SEC_USER_AGENT,
+            "M3_SEC_USER_AGENT is unset; using fallback ThinkSmart-M3 contact User-Agent. \
+             Set M3_SEC_USER_AGENT=\"YourName your@email.com\" for SEC EDGAR Fair Access compliance."
+        );
+    });
+    DEFAULT_SEC_USER_AGENT.to_owned()
 }
 
 pub fn sec_http_client() -> Result<Client> {
@@ -71,30 +85,28 @@ pub(crate) fn has_share_magnitude_mismatch(a: Decimal, b: Decimal) -> bool {
         && (a >= b * Decimal::from(4) || b >= a * Decimal::from(4))
 }
 
-/// Howard Hinnant civil-from-days inverse: YYYY-MM-DD -> days since Unix epoch.
+/// Parses a strict Gregorian `YYYY-MM-DD` date into days since Unix epoch (`1970-01-01`).
+///
+/// Rejects impossible calendar dates such as `2025-02-31` or `2025-02-29`.
 pub fn parse_date_days(iso: &str) -> Result<i64> {
+    use chrono::{Datelike as _, NaiveDate};
+
+    const UNIX_EPOCH_CE_DAYS: i64 = 719_163;
+
     let parts: Vec<&str> = iso.trim().split('-').collect();
     ensure!(parts.len() == 3, "invalid ISO date: {iso}");
-    let year: i64 = parts[0]
+    let year: i32 = parts[0]
         .parse()
         .with_context(|| format!("bad year in {iso}"))?;
-    let month: i64 = parts[1]
+    let month: u32 = parts[1]
         .parse()
         .with_context(|| format!("bad month in {iso}"))?;
-    let day: i64 = parts[2]
+    let day: u32 = parts[2]
         .parse()
         .with_context(|| format!("bad day in {iso}"))?;
-    ensure!(
-        (1..=12).contains(&month) && (1..=31).contains(&day),
-        "out-of-range date: {iso}"
-    );
-
-    let y = year - i64::from(month <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Ok(era * 146_097 + doe - 719_468)
+    let date = NaiveDate::from_ymd_opt(year, month, day)
+        .with_context(|| format!("invalid calendar date: {iso}"))?;
+    Ok(i64::from(date.num_days_from_ce()) - UNIX_EPOCH_CE_DAYS)
 }
 
 /// Parses and normalizes a raw SEC CIK input (tolerating optional `CIK` prefixes or punctuation)
@@ -194,6 +206,47 @@ pub(crate) fn canonical_ticker_for_cik_from_v1_bytes(
         .map(|(_, ticker, _)| ticker)
 }
 
+pub(crate) fn find_cik_in_company_tickers_json(root: &Value, ticker: &str) -> Result<Option<Cik>> {
+    let map = root
+        .as_object()
+        .context("company_tickers.json must be JSON object")?;
+
+    let lookup_exact = |needle: &str| -> Result<Option<Cik>> {
+        for entry in map.values() {
+            if entry["ticker"]
+                .as_str()
+                .is_some_and(|t| t.eq_ignore_ascii_case(needle))
+            {
+                if let Some(cik_num) = entry["cik_str"].as_u64() {
+                    return parse_cik(&cik_num.to_string()).map(Some);
+                }
+                if let Some(cik_str) = entry["cik_str"].as_str() {
+                    return parse_cik(cik_str).map(Some);
+                }
+            }
+        }
+        Ok(None)
+    };
+
+    if let Some(found) = lookup_exact(ticker)? {
+        return Ok(Some(found));
+    }
+    // SEC `company_tickers.json` lists US dual-class tickers with hyphens (`BRK-B`, `BF-B`,
+    // `HEI-A`) while market feeds and users often write dots (`BRK.B`, `BF.B`, `HEI.A`).
+    if ticker.contains('.') {
+        let hyphenated = ticker.replace('.', "-");
+        if let Some(found) = lookup_exact(&hyphenated)? {
+            return Ok(Some(found));
+        }
+    } else if ticker.contains('-') {
+        let dotted = ticker.replace('-', ".");
+        if let Some(found) = lookup_exact(&dotted)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
 /// Looks up the canonical 10-digit SEC [`Cik`] for a validated [`Ticker`].
 pub fn lookup_cik_for_ticker(
     client: &Client,
@@ -203,21 +256,8 @@ pub fn lookup_cik_for_ticker(
 ) -> Result<Cik> {
     let bytes = ensure_v1_tickers_cache(client, cache_path, refresh)?;
     let root = validate_company_tickers_v1_json(&bytes)?;
-    let map = root
-        .as_object()
-        .context("company_tickers.json must be JSON object")?;
-    for entry in map.values() {
-        if entry["ticker"]
-            .as_str()
-            .is_some_and(|t| t.eq_ignore_ascii_case(ticker.as_str()))
-        {
-            if let Some(cik_num) = entry["cik_str"].as_u64() {
-                return parse_cik(&cik_num.to_string());
-            }
-            if let Some(cik_str) = entry["cik_str"].as_str() {
-                return parse_cik(cik_str);
-            }
-        }
+    if let Some(cik) = find_cik_in_company_tickers_json(&root, ticker.as_str())? {
+        return Ok(cik);
     }
     if !refresh {
         return lookup_cik_for_ticker(client, cache_path, ticker, true);

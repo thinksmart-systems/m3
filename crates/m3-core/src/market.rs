@@ -6,7 +6,9 @@ use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use serde_json::{Value, value::RawValue};
+#[cfg(test)]
+use serde_json::Value;
+use serde_json::value::RawValue;
 use std::{
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
@@ -34,24 +36,116 @@ pub fn safe_symbol_filename(symbol: &str) -> String {
         .collect()
 }
 
+fn nth_weekday_of_month(
+    year: i32,
+    month: u32,
+    weekday: chrono::Weekday,
+    nth: u32,
+) -> Option<chrono::NaiveDate> {
+    use chrono::{Datelike as _, NaiveDate};
+
+    let first = NaiveDate::from_ymd_opt(year, month, 1)?;
+    let offset = (weekday.num_days_from_monday() + 7 - first.weekday().num_days_from_monday()) % 7;
+    let day = 1 + offset + 7 * nth.checked_sub(1)?;
+    NaiveDate::from_ymd_opt(year, month, day)
+}
+
+fn last_weekday_of_month(
+    year: i32,
+    month: u32,
+    weekday: chrono::Weekday,
+) -> Option<chrono::NaiveDate> {
+    use chrono::{Datelike as _, NaiveDate};
+
+    let next_first = if month == 12 {
+        NaiveDate::from_ymd_opt(year.checked_add(1)?, 1, 1)?
+    } else {
+        NaiveDate::from_ymd_opt(year, month + 1, 1)?
+    };
+    let last = next_first.pred_opt()?;
+    let back = (last.weekday().num_days_from_monday() + 7 - weekday.num_days_from_monday()) % 7;
+    NaiveDate::from_ymd_opt(year, month, last.day().checked_sub(back)?)
+}
+
+fn is_us_eastern_dst(utc_secs: i64) -> bool {
+    use chrono::{DateTime, Datelike as _, Weekday};
+
+    let Some(dt) = DateTime::from_timestamp(utc_secs, 0) else {
+        return false;
+    };
+    let year = dt.year();
+    let Some(start) = nth_weekday_of_month(year, 3, Weekday::Sun, 2)
+        .and_then(|d| d.and_hms_opt(7, 0, 0))
+        .map(|dt| dt.and_utc().timestamp())
+    else {
+        return false;
+    };
+    let Some(end) = nth_weekday_of_month(year, 11, Weekday::Sun, 1)
+        .and_then(|d| d.and_hms_opt(6, 0, 0))
+        .map(|dt| dt.and_utc().timestamp())
+    else {
+        return false;
+    };
+    utc_secs >= start && utc_secs < end
+}
+
+fn is_eu_uk_dst(utc_secs: i64) -> bool {
+    use chrono::{DateTime, Datelike as _, Weekday};
+
+    let Some(dt) = DateTime::from_timestamp(utc_secs, 0) else {
+        return false;
+    };
+    let year = dt.year();
+    let Some(start) = last_weekday_of_month(year, 3, Weekday::Sun)
+        .and_then(|d| d.and_hms_opt(1, 0, 0))
+        .map(|dt| dt.and_utc().timestamp())
+    else {
+        return false;
+    };
+    let Some(end) = last_weekday_of_month(year, 10, Weekday::Sun)
+        .and_then(|d| d.and_hms_opt(1, 0, 0))
+        .map(|dt| dt.and_utc().timestamp())
+    else {
+        return false;
+    };
+    utc_secs >= start && utc_secs < end
+}
+
 pub(crate) fn trade_date_from_symbol_and_market_time(
     symbol: &str,
     market_time_ms: Option<u64>,
 ) -> Option<String> {
     let ms = market_time_ms?;
-    let offset_secs = if symbol.ends_with(".HK") {
+    let utc_secs = (ms / 1000) as i64;
+    let upper = symbol.trim().to_ascii_uppercase();
+    let offset_secs = if upper.ends_with(".HK") {
         8 * 3600
-    } else if symbol.ends_with(".T") {
+    } else if upper.ends_with(".T") {
         9 * 3600
-    } else if symbol.ends_with(".PA") || symbol.ends_with(".DE") {
-        3600
-    } else if symbol.ends_with(".L") {
-        0
+    } else if upper.ends_with(".PA")
+        || upper.ends_with(".DE")
+        || upper.ends_with(".AS")
+        || upper.ends_with(".BR")
+        || upper.ends_with(".MI")
+        || upper.ends_with(".MC")
+        || upper.ends_with(".SW")
+    {
+        if is_eu_uk_dst(utc_secs) {
+            2 * 3600
+        } else {
+            3600
+        }
+    } else if upper.ends_with(".L") {
+        if is_eu_uk_dst(utc_secs) { 3600 } else { 0 }
     } else {
-        // US/CA exchanges (NYSE/Nasdaq/CBOE/TSX): map session timestamp to ET date.
-        -5 * 3600
+        // US/CA exchanges (NYSE/Nasdaq/CBOE/TSX): map session timestamp to Eastern Time (EST/EDT).
+        if is_us_eastern_dst(utc_secs) {
+            -4 * 3600
+        } else {
+            -5 * 3600
+        }
     };
-    Some(civil_iso_from_unix_secs((ms / 1000) as i64 + offset_secs))
+    Some(civil_iso_from_unix_secs(utc_secs + offset_secs))
 }
 
 pub fn trade_date_from_snapshot(snap: &PriceSnapshot) -> Option<String> {
@@ -214,7 +308,7 @@ pub(crate) fn persist_price_snapshot_if_newer_status(
     Ok((snapshot.clone(), true))
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn parse_yahoo_chart_json(
     body: &Value,
     symbol: &str,
@@ -343,7 +437,7 @@ pub fn fetch_price_history(
     Ok(snapshot)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn parse_yahoo_history_json(
     body: &Value,
     symbol: &str,

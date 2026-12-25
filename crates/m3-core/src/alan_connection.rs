@@ -18,7 +18,6 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 
 use crate::alan_client::{bundled_alan_path_for_executable, discover_alan_binary};
-use crate::store;
 
 const CONNECTION_TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -477,25 +476,12 @@ fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
 }
 
 fn write_toml_atomic<T: Serialize>(path: &Path, value: &T, private_mode: bool) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let body = toml::to_string_pretty(value).context("serialize TOML")?;
-    let tmp = store::atomic_temp_path(path);
-    if let Err(err) = fs::write(&tmp, body) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.into());
-    }
-    #[cfg(unix)]
     if private_mode {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        crate::atomic_io::write_atomic_private(path, body.as_bytes())
+    } else {
+        crate::atomic_io::write_atomic(path, body.as_bytes())
     }
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.into());
-    }
-    Ok(())
 }
 
 fn load_connections(system_root: &Path) -> Result<ConnectionsToml> {
@@ -1000,7 +986,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "m3_alan_conn_{label}_{}_{}",
             std::process::id(),
-            store::now_ms()
+            crate::store::now_ms()
         ));
         let sys = root.join("System Store");
         let host = root.join("Host Store");

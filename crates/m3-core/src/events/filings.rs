@@ -1,6 +1,6 @@
 use super::{
-    CatchupEnv, CompanyProfileFetchReport, MAX_SUBMISSION_ENTRY_BYTES, enforce_rate_limit,
-    format_opt_decimal, push_error_sample, read_bounded_reader,
+    CatchupEnv, CompanyProfileFetchReport, MAX_SUBMISSION_ENTRY_BYTES, enforce_sec_rate_limit,
+    format_opt_decimal, push_error_sample, read_bounded_reader, record_sec_rate_limit_backoff,
     sec::{build_sec_filing_url, parse_submissions_json_bytes_with_lookback},
     sec_events_http_client,
 };
@@ -258,7 +258,7 @@ pub(super) fn index_candidate_filings_text(
                     filing.primary_document.as_deref(),
                 )
             };
-            enforce_rate_limit(last_sec_req, env.sec_rate_limit_ms);
+            enforce_sec_rate_limit(last_sec_req, env.sec_rate_limit_ms);
             let resp = match client.get(&fetch_url).send() {
                 Ok(r) => r,
                 Err(err) => {
@@ -271,6 +271,9 @@ pub(super) fn index_candidate_filings_text(
             };
             let status = resp.status();
             if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::FORBIDDEN {
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    record_sec_rate_limit_backoff(&resp);
+                }
                 push_error_sample(
                     errors,
                     format!(
@@ -416,11 +419,15 @@ pub fn fetch_company_10k_profile(
 
     if ten_k.is_none() {
         let sub_url = format!("{}/CIK{norm_cik}.json", env.sec_submissions_base_url);
+        edgar::rate_limit::shared_sec_limiter().acquire();
         let resp = client
             .get(&sub_url)
             .send()
             .with_context(|| format!("fetch SEC submissions for {upper_ticker}"))?;
         let status = resp.status();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            record_sec_rate_limit_backoff(&resp);
+        }
         anyhow::ensure!(
             status.is_success(),
             "SEC submissions HTTP {status} for {upper_ticker} ({norm_cik})"
@@ -469,11 +476,15 @@ pub fn fetch_company_10k_profile(
                 filing.primary_document.as_deref(),
             )
         };
+        edgar::rate_limit::shared_sec_limiter().acquire();
         let resp = client
             .get(&fetch_url)
             .send()
             .with_context(|| format!("fetch 10-K document for {upper_ticker}"))?;
         let status = resp.status();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            record_sec_rate_limit_backoff(&resp);
+        }
         anyhow::ensure!(
             status.is_success(),
             "SEC 10-K document HTTP {status} for {upper_ticker}"

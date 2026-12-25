@@ -1,6 +1,6 @@
 use super::{
-    CatchupEnv, MAX_SUBMISSION_ENTRY_BYTES, WM_L1_BOOTSTRAP, WM_L1_CATCHUP, enforce_rate_limit,
-    push_error_sample, read_bounded_reader, select_watchlist_first_rotation,
+    CatchupEnv, MAX_SUBMISSION_ENTRY_BYTES, WM_L1_BOOTSTRAP, WM_L1_CATCHUP, push_error_sample,
+    read_bounded_reader, select_watchlist_first_rotation,
 };
 use crate::{
     edgar,
@@ -269,7 +269,7 @@ pub(super) fn incremental_sec_catchup(
             "{}/CIK{norm_cik}.json",
             env.sec_submissions_base_url.trim_end_matches('/')
         );
-        enforce_rate_limit(last_sec_req, env.sec_rate_limit_ms);
+        super::enforce_sec_rate_limit(last_sec_req, env.sec_rate_limit_ms);
         let resp = match client.get(&url).send() {
             Ok(r) => r,
             Err(err) => {
@@ -282,6 +282,9 @@ pub(super) fn incremental_sec_catchup(
         };
         let status = resp.status();
         if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::FORBIDDEN {
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                super::record_sec_rate_limit_backoff(&resp);
+            }
             record_err(
                 row,
                 Err(format!(

@@ -568,8 +568,12 @@ pub fn export_before_duckdb_cleanup(paths: &WorkspacePaths) -> Result<MigrationS
         Ok(_) => {}
     }
 
-    let db = LakeDb::open_read_only_if_exists(paths)
-        .context("refusing to clean DuckDB lakehouse: failed to open m3.duckdb to export durable research records")?;
+    // Acquire an exclusive read-write DuckDB handle before unlinking m3.duckdb* so cleanup
+    // fails closed with `DUCKDB_LOCKED` if another process (e.g. M3.app or `m3 universe sync`)
+    // currently holds the database open, and exports any unmigrated durable rows cleanly.
+    let db = LakeDb::open_exclusive_for_cleanup(paths).context(
+        "refusing to clean DuckDB lakehouse: failed to acquire exclusive m3.duckdb lock/handle to export durable research records",
+    )?;
     let Some(db) = db else {
         return Ok(MigrationSummary::default());
     };

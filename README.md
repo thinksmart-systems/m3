@@ -60,7 +60,7 @@ Signed release archives and SHA-256 manifests are also available directly on [Gi
   - **L1 Event Inbox & Hybrid Retrieval**: Zero-token `8-K` / `10-K` / `10-Q` / RSS watcher with local 256-dimensional cosine + BM25 hybrid search (`search_similar`) and verbatim filing evidence cards.
   - **L1.5 & L2 Unified Alan**: Circle-scoped Filing Watchdog (`WATCH + IN` only), calm 3-part daily/weekly briefings, 4-perspective adversarial research, 3-round Socratic Feynman coach, and a Dual-Canvas workspace (`Closed | Split | Immersive`) with pinned context and inline deterministic evidence cards.
 - **Native macOS Workbench (`apps/m3-nsh`)** — Built in Rust on Longbridge NSH `0.10.0` (`nsh-ui-sdk v0.17.0`): smoked-glass shell, bilingual English/Chinese UI, `WATCH → IN → OUT → TOO HARD` Circle, Industry Research Studio, Canvas K-line & ROIC scatter charts, `⌘K` Command Palette, Menu Bar keep-alive tray, Storage Manager, `m3 start --background`, and local `control.sock` IPC (`nsh-agent/0.3`, 24 semantic controls).
-- **Agent-Native CLI (`m3`) & 40-Tool MCP Server (`m3 mcp`)** — Structured schema-v1 JSON across every workflow (auto-pretty on TTY, single-line when piped) plus a zero-dependency stdio MCP server (`40` tools default, or `24` strictly read-only tools with `--read-only`).
+- **Agent-Native CLI (`m3`) & 50-Tool MCP Server (`m3 mcp`)** — Structured schema-v1 JSON across every workflow (auto-pretty on TTY, single-line when piped) plus a zero-dependency stdio MCP server (`50` tools default, or `32` strictly read-only tools with `--read-only`).
 
 ---
 
@@ -91,10 +91,10 @@ m3 update --check
 ### Connect External Coding / Research Agents (`m3 mcp`)
 
 ```bash
-# Claude Code — full 40-tool surface (24 read-only + 16 controlled workbench/Alan/UI tools)
+# Claude Code — full 50-tool surface (32 read-only + 18 controlled workbench/Alan/UI tools)
 claude mcp add m3 -- m3 mcp
 
-# Strictly read-only mode (24 tools; write/action calls are rejected)
+# Strictly read-only mode (32 tools; write/action calls are rejected)
 claude mcp add m3-readonly -- m3 mcp --read-only
 ```
 
@@ -107,7 +107,7 @@ For Codex (`~/.codex/config.toml`), Cursor, or Antigravity MCP configuration, se
 | Path | Role |
 | :--- | :--- |
 | [`crates/m3-core`](./crates/m3-core) | Zero-UI deterministic engine: SEC EDGAR sync, `rust_decimal` accounting, `L0`/`L1`/`L1.5`/`L2` lakehouse, proactive watchdog, Feynman coach, Industry Studio, storage manager, i18n, self-updater |
-| [`crates/m3-cli`](./crates/m3-cli) | Schema-v1 JSON CLI (`m3`) and 40-tool stdio MCP server (`m3 mcp`) |
+| [`crates/m3-cli`](./crates/m3-cli) | Schema-v1 JSON CLI (`m3`), 50-tool stdio MCP server (`m3 mcp`), and stdio `aP` FileServer (`m3 fileserver`) |
 | [`apps/m3-nsh`](./apps/m3-nsh) | Native macOS desktop workbench (`M3.app`) on Longbridge NSH `0.10.0` (`nsh-ui-sdk v0.17.0`) with `control.sock` (`nsh-agent/0.3`) IPC |
 | [`website`](./website) | Bilingual financial-newspaper site & interactive UI preview (`m3.thinksmart.systems`, Solid 2 + Vite 8 + Cloudflare Workers) |
 | [`skills`](./skills) | First-party Agent Skills (`m3`, `m3-qa`) |
@@ -152,7 +152,7 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md) for full CI checks and contribution sta
 | `v0.4` | Native macOS Workbench | Longbridge NSH `0.7` desktop rewrite, `m3-core` / `m3-cli` split, K-line & ROIC scatter charts, Storage Manager | **Shipped** |
 | `v0.5` | Onboarding & MCP | In-app 5-provider Alan setup, starter workspace, progressive L0 bootstrap, `m3 mcp` & Agent Skill | **Shipped** |
 | `v0.6.0` | Proactive Alan | L1.5 Circle Filing Watchdog, calm daily/weekly briefings, Menu Bar keep-alive, 3-round Feynman coach | **Shipped** |
-| `v0.6.5` | Unified Alan & 40-Tool MCP | Dual-canvas Alan shell, pinned context, inline evidence cards, `m3 alan` / `m3 app` CLI, `control.sock` IPC, 40-tool `m3 mcp` | **Shipped** |
+| `v0.6.5` | Unified Alan & 50-Tool MCP | Dual-canvas Alan shell, pinned context, inline evidence cards, `m3 alan` / `m3 app` / `m3 fileserver` CLI, `control.sock` IPC, 50-tool `m3 mcp` | **Shipped** |
 
 The [roadmap and acceptance criteria](./ROADMAP.md) follow one company from discovery to the next filing review. Later stages add guided reading with Alan, tests of selection criteria and comparisons of how to allocate cash. All stages stop at simulation. Every future real trade would require the owner's separate approval.
 
@@ -161,7 +161,7 @@ The [roadmap and acceptance criteria](./ROADMAP.md) follow one company from disc
 ## Documentation
 
 - [Design principles (中文)](./docs/design-principles.md) · [Roadmap](./ROADMAP.md) · [Changelog](./CHANGELOG.md)
-- [MCP Server Reference (`40` Tools)](./docs/mcp-server.md) · [Agent & CLI Contract](./docs/agent-interface.md)
+- [MCP Server Reference (`50` Tools)](./docs/mcp-server.md) · [Agent & CLI Contract](./docs/agent-interface.md)
 - [System Architecture](./docs/architecture.md) · [Munger Human-Agent Workflow](./docs/munger-workflow.md)
 - [Pre-Registered Strategy Reviews (Abandoned Short-Horizon Experiments)](./docs/research)
 - [Desktop Bundle Guide](./apps/m3-nsh/README.md) · [Contributing](./CONTRIBUTING.md) · [Security Policy](./SECURITY.md)

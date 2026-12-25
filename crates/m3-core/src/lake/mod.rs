@@ -260,6 +260,32 @@ impl LakeDb {
         }))
     }
 
+    /// Opens an existing `m3.duckdb` with an exclusive read-write handle (without creating one if
+    /// missing) so cache cleanup refuses to unlink files while another process holds a live handle.
+    pub(crate) fn open_exclusive_for_cleanup(paths: &WorkspacePaths) -> Result<Option<Self>> {
+        let db_path = paths.lake_db_path();
+        match std::fs::symlink_metadata(&db_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() && !db_path.exists() {
+                    anyhow::bail!(
+                        "refusing to clean DuckDB through dangling symlink at {}",
+                        db_path.display()
+                    );
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to inspect DuckDB at {}", db_path.display()));
+            }
+        }
+        let conn = open_connection_with_lock_retry(&db_path, false)?;
+        Ok(Some(Self {
+            conn,
+            paths: paths.clone(),
+        }))
+    }
+
     pub(crate) fn open_existing_for_pre_sync(paths: &WorkspacePaths) -> Result<Option<Self>> {
         let Some(ro_db) = Self::open_read_only_if_exists(paths)? else {
             return Ok(None);
@@ -296,7 +322,6 @@ impl LakeDb {
         .context("failed to read sync_watermark")
     }
 
-    #[allow(dead_code)]
     pub fn write_watermark(&self, wm: &SyncWatermark) -> Result<()> {
         self.conn
             .execute(

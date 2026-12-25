@@ -172,14 +172,16 @@ pub fn update_company_assumptions(
     ticker: &str,
     assumptions: ValuationAssumptions,
 ) -> Result<MungerReport> {
-    let mut wl = load_watchlist(paths)?;
-    let company = wl
-        .companies
-        .iter_mut()
-        .find(|c| c.ticker.eq_ignore_ascii_case(ticker))
-        .with_context(|| format!("观察池中不存在 {ticker}"))?;
-    company.assumptions = assumptions;
-    save_watchlist(paths, &wl)?;
+    with_watchlist_lock(paths, || {
+        let mut wl = load_watchlist(paths)?;
+        let company = wl
+            .companies
+            .iter_mut()
+            .find(|c| c.ticker.eq_ignore_ascii_case(ticker))
+            .with_context(|| format!("观察池中不存在 {ticker}"))?;
+        company.assumptions = assumptions;
+        save_watchlist_unlocked(paths, &wl)
+    })?;
     recompute_ticker(paths, ticker)
 }
 
@@ -201,14 +203,16 @@ pub fn update_company_bucket_with_gate(
     if bucket == Bucket::Core {
         enforce_feynman_graduation_gate(paths, &upper, "watchlist_core", gate)?;
     }
-    let mut wl = load_watchlist(paths)?;
-    let company = wl
-        .companies
-        .iter_mut()
-        .find(|c| c.ticker.eq_ignore_ascii_case(&upper))
-        .with_context(|| format!("观察池中不存在 {ticker}"))?;
-    company.bucket = bucket;
-    save_watchlist(paths, &wl)?;
+    with_watchlist_lock(paths, || {
+        let mut wl = load_watchlist(paths)?;
+        let company = wl
+            .companies
+            .iter_mut()
+            .find(|c| c.ticker.eq_ignore_ascii_case(&upper))
+            .with_context(|| format!("观察池中不存在 {ticker}"))?;
+        company.bucket = bucket;
+        save_watchlist_unlocked(paths, &wl)
+    })?;
     recompute_ticker(paths, ticker)
 }
 
@@ -216,15 +220,17 @@ pub fn update_company_bucket_with_gate(
 /// dossiers, research memos, or decision journal entries.
 /// Returns `Ok(true)` if an entry was removed, `Ok(false)` if not found.
 pub fn remove_company_from_watchlist(paths: &WorkspacePaths, ticker: &str) -> Result<bool> {
-    let mut wl = load_watchlist(paths)?;
-    let before = wl.companies.len();
-    wl.companies
-        .retain(|c| !c.ticker.eq_ignore_ascii_case(ticker.trim()));
-    if wl.companies.len() == before {
-        return Ok(false);
-    }
-    save_watchlist(paths, &wl)?;
-    Ok(true)
+    with_watchlist_lock(paths, || {
+        let mut wl = load_watchlist(paths)?;
+        let before = wl.companies.len();
+        wl.companies
+            .retain(|c| !c.ticker.eq_ignore_ascii_case(ticker.trim()));
+        if wl.companies.len() == before {
+            return Ok(false);
+        }
+        save_watchlist_unlocked(paths, &wl)?;
+        Ok(true)
+    })
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -298,6 +304,41 @@ pub(super) fn sync_v1_sec_company_with_urls(
     Ok(())
 }
 
+/// Reloads `watchlist.json` under the watchlist advisory lock and merges only newly
+/// resolved CIKs for tickers that do not yet carry a CIK, preserving any concurrent
+/// watchlist additions, removals, or assumption edits.
+pub(crate) fn merge_resolved_ciks_into_watchlist(
+    paths: &WorkspacePaths,
+    resolved_ciks: &[(String, String)],
+) -> Result<bool> {
+    if resolved_ciks.is_empty() {
+        return Ok(false);
+    }
+    with_watchlist_lock(paths, || {
+        let mut latest = load_watchlist(paths)?;
+        let mut changed = false;
+        for (ticker, cik) in resolved_ciks {
+            if let Some(company) = latest
+                .companies
+                .iter_mut()
+                .find(|c| c.ticker.eq_ignore_ascii_case(ticker))
+                && company
+                    .cik
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+            {
+                company.cik = Some(cik.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            save_watchlist_unlocked(paths, &latest)?;
+        }
+        Ok(changed)
+    })
+}
+
 #[tracing::instrument(skip(paths), fields(filter_ticker, prices_only))]
 pub fn sync_all(
     paths: &WorkspacePaths,
@@ -310,7 +351,7 @@ pub fn sync_all(
     let now = now_ms();
 
     let mut statuses = Vec::new();
-    let mut watchlist_changed = false;
+    let mut resolved_ciks: Vec<(String, String)> = Vec::new();
 
     for company in &mut wl.companies {
         if let Some(target) = filter_ticker
@@ -327,14 +368,18 @@ pub fn sync_all(
                     let prev_cik = company.cik.clone();
                     match sync_v1_sec_company_with_url(paths, &sec_client, company, None, now) {
                         Ok(()) => {
-                            if company.cik != prev_cik {
-                                watchlist_changed = true;
+                            if company.cik != prev_cik
+                                && let Some(new_cik) = company.cik.as_ref()
+                            {
+                                resolved_ciks.push((company.ticker.clone(), new_cik.clone()));
                             }
                             fin_ok = true;
                         }
                         Err(msg) => {
-                            if company.cik != prev_cik {
-                                watchlist_changed = true;
+                            if company.cik != prev_cik
+                                && let Some(new_cik) = company.cik.as_ref()
+                            {
+                                resolved_ciks.push((company.ticker.clone(), new_cik.clone()));
                             }
                             errors.push(msg);
                         }
@@ -399,8 +444,8 @@ pub fn sync_all(
         });
     }
 
-    if watchlist_changed {
-        save_watchlist(paths, &wl)?;
+    if !resolved_ciks.is_empty() {
+        merge_resolved_ciks_into_watchlist(paths, &resolved_ciks)?;
     }
 
     let (benchmark_ok, benchmark_error) = match market::fetch_price_snapshot(
@@ -410,12 +455,15 @@ pub fn sync_all(
         now,
     ) {
         Ok(bench) => {
-            if let Ok(mut journal) = load_journal(paths)
-                && journal.benchmark_start_price.is_none()
-            {
-                journal.benchmark_start_price = Some(bench.price);
-                let _ = save_journal(paths, &journal);
-            }
+            let _ = with_journal_lock(paths, || {
+                if let Ok(mut journal) = load_journal(paths)
+                    && journal.benchmark_start_price.is_none()
+                {
+                    journal.benchmark_start_price = Some(bench.price);
+                    let _ = save_journal_unlocked(paths, &journal);
+                }
+                Ok(())
+            });
             (true, None)
         }
         Err(err) => (false, Some(format!("{err:#}"))),
@@ -488,96 +536,152 @@ pub fn add_or_update_company_with_cik_and_gate(
     if bucket == Bucket::Core {
         enforce_feynman_graduation_gate(paths, &upper, "watchlist_core", gate)?;
     }
-    let mut wl = load_watchlist(paths)?;
+    let normalized_cik_override = cik_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(edgar::normalize_cik)
+        .transpose()?;
 
-    if let Some(existing) = wl
+    // Perform any SEC HTTP lookup outside the watchlist lock to avoid stalling concurrent writers.
+    let initial_wl = load_watchlist(paths)?;
+    let needs_new_resolution = !initial_wl
         .companies
-        .iter_mut()
-        .find(|c| c.ticker.eq_ignore_ascii_case(&upper))
-    {
-        existing.bucket = bucket;
-        if let Some(n) = name {
-            existing.name = n.to_owned();
-        }
-        if existing.cik.is_none()
-            && let Some(raw_cik) = cik_override.map(str::trim).filter(|s| !s.is_empty())
-        {
-            existing.cik = Some(edgar::normalize_cik(raw_cik)?);
-        }
-        if let Some(c) = circle {
-            existing.circle = c.to_owned();
-        }
-        if let Some(r) = reason {
-            existing.too_hard_reason = Some(r.to_owned());
-        }
-        let cloned = existing.clone();
-        save_watchlist(paths, &wl)?;
-        let _ = recompute_ticker(paths, &cloned.ticker);
-        return Ok(cloned);
-    }
-
-    let is_non_us = upper.contains('.');
-    let (source, cik, currency) = if is_non_us {
-        let cur = if upper.ends_with(".HK") {
-            "HKD"
-        } else if upper.ends_with(".PA") || upper.ends_with(".DE") {
-            "EUR"
-        } else if upper.ends_with(".T") {
-            "JPY"
+        .iter()
+        .any(|c| c.ticker.eq_ignore_ascii_case(&upper));
+    let resolved_new_meta = if needs_new_resolution {
+        let is_non_us = calculator::is_non_us_exchange_ticker(&upper);
+        let meta = if is_non_us {
+            let cur = if upper.ends_with(".HK") {
+                "HKD"
+            } else if upper.ends_with(".PA") || upper.ends_with(".DE") {
+                "EUR"
+            } else if upper.ends_with(".T") {
+                "JPY"
+            } else if upper.ends_with(".L") {
+                "GBP"
+            } else {
+                "USD"
+            };
+            (DataSource::Manual, None, cur.to_owned())
+        } else if let Some(cik) = normalized_cik_override.clone() {
+            (DataSource::SecEdgar, Some(cik), "USD".to_owned())
         } else {
-            "USD"
+            let sec = edgar::sec_http_client()?;
+            let cik = edgar::lookup_cik_by_ticker(&sec, &paths.sec_tickers_cache(), &upper, false)?;
+            (DataSource::SecEdgar, Some(cik), "USD".to_owned())
         };
-        (DataSource::Manual, None, cur.to_owned())
-    } else if let Some(raw_cik) = cik_override.map(str::trim).filter(|s| !s.is_empty()) {
-        let cik = edgar::normalize_cik(raw_cik)?;
-        (DataSource::SecEdgar, Some(cik), "USD".to_owned())
+        Some(meta)
     } else {
-        let sec = edgar::sec_http_client()?;
-        let cik = edgar::lookup_cik_by_ticker(&sec, &paths.sec_tickers_cache(), &upper, false)?;
-        (DataSource::SecEdgar, Some(cik), "USD".to_owned())
+        None
     };
 
-    let entry = CompanyEntry {
-        ticker: upper.clone(),
-        name: name.unwrap_or(&upper).to_owned(),
-        bucket,
-        source,
-        cik,
-        currency,
-        circle: circle.unwrap_or("待补充能力圈").to_owned(),
-        too_hard_reason: reason.map(str::to_owned),
-        assumptions: ValuationAssumptions {
-            multiple_low: Decimal::from(18),
-            multiple_high: Decimal::from(22),
-            target_return_pct: wl.default_target_return_pct,
-            expected_growth_pct: Decimal::from(8),
-            strike_price_override: None,
-        },
-    };
+    let (entry, was_existing) = with_watchlist_lock(paths, || {
+        let mut wl = load_watchlist(paths)?;
 
-    wl.companies.push(entry.clone());
-    save_watchlist(paths, &wl)?;
+        if let Some(existing) = wl
+            .companies
+            .iter_mut()
+            .find(|c| c.ticker.eq_ignore_ascii_case(&upper))
+        {
+            existing.bucket = bucket;
+            if let Some(n) = name {
+                existing.name = n.to_owned();
+            }
+            if existing.cik.is_none()
+                && let Some(cik) = normalized_cik_override.clone()
+            {
+                existing.cik = Some(cik);
+            }
+            if let Some(c) = circle {
+                existing.circle = c.to_owned();
+            }
+            if let Some(r) = reason {
+                existing.too_hard_reason = Some(r.to_owned());
+            }
+            let cloned = existing.clone();
+            save_watchlist_unlocked(paths, &wl)?;
+            return Ok((cloned, true));
+        }
 
-    if !paths.dossier_path(&upper).exists() {
-        let skeleton = Dossier::from_draft_and_preserved_judgment(
-            1,
-            upper.clone(),
-            entry.name.clone(),
-            civil_today_iso(),
-            "agent_draft".to_owned(),
-            "待运行 Alan 审讯工作流生成三句话商业逻辑。".to_owned(),
-            Latticework {
-                microeconomics: "待补充".to_owned(),
-                ecology: "待补充".to_owned(),
-                psychology_incentives: "待补充".to_owned(),
-                capital_allocation: "待补充".to_owned(),
+        let (source, cik, currency) = match resolved_new_meta {
+            Some(meta) => meta,
+            None => {
+                // Rare race: entry existed during pre-check but was removed before lock acquisition.
+                let is_non_us = calculator::is_non_us_exchange_ticker(&upper);
+                if is_non_us {
+                    let cur = if upper.ends_with(".HK") {
+                        "HKD"
+                    } else if upper.ends_with(".PA") || upper.ends_with(".DE") {
+                        "EUR"
+                    } else if upper.ends_with(".T") {
+                        "JPY"
+                    } else if upper.ends_with(".L") {
+                        "GBP"
+                    } else {
+                        "USD"
+                    };
+                    (DataSource::Manual, None, cur.to_owned())
+                } else if let Some(cik) = normalized_cik_override.clone() {
+                    (DataSource::SecEdgar, Some(cik), "USD".to_owned())
+                } else {
+                    let sec = edgar::sec_http_client()?;
+                    let cik = edgar::lookup_cik_by_ticker(
+                        &sec,
+                        &paths.sec_tickers_cache(),
+                        &upper,
+                        false,
+                    )?;
+                    (DataSource::SecEdgar, Some(cik), "USD".to_owned())
+                }
+            }
+        };
+
+        let entry = CompanyEntry {
+            ticker: upper.clone(),
+            name: name.unwrap_or(&upper).to_owned(),
+            bucket,
+            source,
+            cik,
+            currency,
+            circle: circle.unwrap_or("待补充能力圈").to_owned(),
+            too_hard_reason: reason.map(str::to_owned),
+            assumptions: ValuationAssumptions {
+                multiple_low: Decimal::from(18),
+                multiple_high: Decimal::from(22),
+                target_return_pct: wl.default_target_return_pct,
+                expected_growth_pct: Decimal::from(8),
+                strike_price_override: None,
             },
-            Vec::new(),
-            Vec::new(),
-            HumanJudgment::pending(),
-        );
-        write_json_atomic(&paths.dossier_path(&upper), &skeleton)?;
+        };
+
+        wl.companies.push(entry.clone());
+        save_watchlist_unlocked(paths, &wl)?;
+        Ok((entry, false))
+    })?;
+
+    if was_existing {
+        let _ = recompute_ticker(paths, &entry.ticker);
+        return Ok(entry);
     }
+
+    let skeleton = Dossier::from_draft_and_preserved_judgment(
+        1,
+        upper.clone(),
+        entry.name.clone(),
+        civil_today_iso(),
+        "agent_draft".to_owned(),
+        "待运行 Alan 审讯工作流生成三句话商业逻辑。".to_owned(),
+        Latticework {
+            microeconomics: "待补充".to_owned(),
+            ecology: "待补充".to_owned(),
+            psychology_incentives: "待补充".to_owned(),
+            capital_allocation: "待补充".to_owned(),
+        },
+        Vec::new(),
+        Vec::new(),
+        HumanJudgment::pending(),
+    );
+    let _ = save_dossier_skeleton_if_missing(paths, &skeleton)?;
 
     Ok(entry)
 }
@@ -614,7 +718,6 @@ pub fn record_journal_entry_with_gate(
     if action == JournalAction::PaperBuy {
         enforce_feynman_graduation_gate(paths, &upper, "journal_paper_buy", gate)?;
     }
-    let mut journal = load_journal(paths)?;
     let wl = load_watchlist(paths)?;
 
     let now = now_ms();
@@ -685,7 +788,10 @@ pub fn record_journal_entry_with_gate(
         falsification_trigger: falsification.unwrap_or("待补充客观财务证伪条件").to_owned(),
         evidence_snapshot_id,
     };
-    journal.entries.push(entry.clone());
-    save_journal(paths, &journal)?;
+    with_journal_lock(paths, || {
+        let mut journal = load_journal(paths)?;
+        journal.entries.push(entry.clone());
+        save_journal_unlocked(paths, &journal)
+    })?;
     Ok(entry)
 }

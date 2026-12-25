@@ -51,7 +51,6 @@ impl LakeDb {
         Ok(rows.len())
     }
 
-    #[allow(dead_code)]
     pub fn has_filing(&self, accession_no: &str) -> Result<bool> {
         if !self.table_exists("filings")? {
             return Ok(false);
@@ -310,7 +309,6 @@ impl LakeDb {
         Ok(out)
     }
 
-    #[allow(dead_code)]
     pub fn doc_chunk_count(&self) -> Result<usize> {
         if !self.table_exists("doc_chunks")? {
             return Ok(0);
@@ -321,7 +319,6 @@ impl LakeDb {
         Ok(usize::try_from(count.max(0)).unwrap_or(0))
     }
 
-    #[allow(dead_code)]
     pub fn indexed_chunk_companies_count(&self) -> Result<usize> {
         if !self.table_exists("doc_chunks")? {
             return Ok(0);
