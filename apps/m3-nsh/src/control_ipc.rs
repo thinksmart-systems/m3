@@ -148,6 +148,74 @@ pub(crate) fn dispatch_control_envelope_with_bridge(
     }
 }
 
+/// Returns `<config_dir>/app.json` alongside a bound `control.sock` path.
+#[cfg(unix)]
+pub(crate) fn app_manifest_path_for_socket(socket_path: &Path) -> std::path::PathBuf {
+    socket_path.with_file_name("app.json")
+}
+
+/// Atomically writes `0o600` `<config_dir>/app.json` discovery manifest alongside the bound
+/// control socket so Alan's `desktopfs` (`NshAppDiscoveryManifest`) and `nsh-ui-sdk` discover
+/// M3's 24 `nsh-agent/0.3` semantic controls automatically.
+#[cfg(unix)]
+pub(crate) fn write_app_discovery_manifest(
+    socket_path: &Path,
+) -> anyhow::Result<std::path::PathBuf> {
+    use anyhow::Context as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let sock_meta = std::fs::symlink_metadata(socket_path)
+        .with_context(|| format!("inspect bound control socket `{}`", socket_path.display()))?;
+    let manifest_path = app_manifest_path_for_socket(socket_path);
+    let pid = std::process::id();
+    let uid = sock_meta.uid();
+    let started_at_ms = m3_core::store::now_ms();
+    let socket_str = socket_path.to_string_lossy().into_owned();
+    let payload = serde_json::json!({
+        "protocol": "nsh-agent/0.3",
+        "app": "m3",
+        "app_id": "systems.thinksmart.m3",
+        "pid": pid,
+        "uid": uid,
+        "socketPath": socket_str,
+        "socket": socket_str,
+        "startedAtMs": started_at_ms,
+        "started_at": started_at_ms / 1000,
+    });
+    let bytes = serde_json::to_vec_pretty(&payload).context("serialize app.json manifest")?;
+    m3_core::store::write_atomic_private(&manifest_path, &bytes)
+        .with_context(|| format!("write atomic 0600 manifest `{}`", manifest_path.display()))?;
+    Ok(manifest_path)
+}
+
+/// Removes `app.json` only if it still belongs to `expected_pid`, avoiding races with a newer
+/// `M3.app` instance that already rewrote the manifest.
+#[cfg(unix)]
+pub(crate) fn remove_app_discovery_manifest_if_owned(manifest_path: &Path, expected_pid: u32) {
+    let Ok(raw) = std::fs::read(manifest_path) else {
+        return;
+    };
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return;
+    };
+    if doc.get("pid").and_then(serde_json::Value::as_u64) == Some(u64::from(expected_pid)) {
+        let _ = std::fs::remove_file(manifest_path);
+    }
+}
+
+#[cfg(unix)]
+struct AppManifestCleanupGuard {
+    manifest_path: std::path::PathBuf,
+    pid: u32,
+}
+
+#[cfg(unix)]
+impl Drop for AppManifestCleanupGuard {
+    fn drop(&mut self) {
+        remove_app_discovery_manifest_if_owned(&self.manifest_path, self.pid);
+    }
+}
+
 #[cfg(unix)]
 fn run_control_listener_thread(
     socket_path: &Path,
@@ -173,6 +241,30 @@ fn run_control_listener_thread(
             socket_path.display()
         );
     }
+
+    let _manifest_guard = match write_app_discovery_manifest(socket_path) {
+        Ok(manifest_path) => {
+            if let Err(err) =
+                crate::platform_desktop::register_process_exit_file_cleanup(&manifest_path)
+            {
+                log::warn!(
+                    "m3-nsh failed to register exit cleanup for `{}`: {err}",
+                    manifest_path.display()
+                );
+            }
+            Some(AppManifestCleanupGuard {
+                manifest_path,
+                pid: std::process::id(),
+            })
+        }
+        Err(err) => {
+            log::warn!(
+                "m3-nsh failed to write app.json discovery manifest alongside `{}`: {err:#}",
+                socket_path.display()
+            );
+            None
+        }
+    };
 
     for stream_res in listener.incoming() {
         match stream_res {

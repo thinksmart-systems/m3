@@ -222,4 +222,55 @@ mod unix_co_use_ipc_tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn control_ipc_writes_0600_app_json_discovery_manifest_and_removes_safely() {
+        use crate::control_ipc::{
+            bind_control_listener, remove_app_discovery_manifest_if_owned,
+            write_app_discovery_manifest,
+        };
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!(
+            "m3_app_json_manifest_{}_{}",
+            std::process::id(),
+            m3_core::store::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let sock_path = root.join("control.sock");
+        let _listener = bind_control_listener(&sock_path).expect("bind 0600 control socket");
+        let manifest_path =
+            write_app_discovery_manifest(&sock_path).expect("write atomic 0600 app.json");
+        assert_eq!(manifest_path, root.join("app.json"));
+
+        let mode = std::fs::metadata(&manifest_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "app.json must be 0o600, got {mode:#o}");
+
+        let doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        assert_eq!(doc["protocol"], "nsh-agent/0.3");
+        assert_eq!(doc["app"], "m3");
+        assert_eq!(doc["app_id"], "systems.thinksmart.m3");
+        assert_eq!(doc["pid"], serde_json::json!(std::process::id()));
+        assert!(doc["uid"].as_u64().is_some());
+        assert_eq!(doc["socketPath"], sock_path.to_string_lossy().as_ref());
+        assert_eq!(doc["socket"], sock_path.to_string_lossy().as_ref());
+        assert!(doc["startedAtMs"].as_u64().is_some_and(|v| v > 0));
+
+        // Cleanup with a mismatched PID must NOT delete another instance's manifest.
+        remove_app_discovery_manifest_if_owned(&manifest_path, std::process::id().wrapping_add(1));
+        assert!(manifest_path.exists());
+
+        // Cleanup with the owning PID removes app.json cleanly.
+        remove_app_discovery_manifest_if_owned(&manifest_path, std::process::id());
+        assert!(!manifest_path.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Quartermaster `fileserver` entrypoint for Project M3 (`/mnt/m3`).
+#
+# Integration contract:
+# - Installed via `alan q install <repo>/packages/m3-fileserver` and enabled with an
+#   explicit host directory grant for M3's workspace or Application Support directory.
+# - Speaks framed `aP` wire requests/responses over stdin/stdout via `m3 fileserver`
+#   (`alan_ap::export_file_server` backed by `M3WorkbenchFs`), working whether or not
+#   `M3.app` is currently running.
+# - Workspace resolves in order: `--workspace`, `ALAN_FILESERVER_DATA_DIR`,
+#   `M3_APP_SUPPORT_DIR`, or OS default (`~/Library/Application Support/M3`).
+
+exec "${M3_BIN:-m3}" fileserver "$@"

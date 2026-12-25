@@ -7,6 +7,7 @@ mod compare_cmd;
 mod discovery_cmd;
 mod error_codes;
 mod evidence_cmd;
+mod fileserver_cmd;
 mod help;
 mod lake_cmd;
 pub mod lake_proxy;
@@ -133,6 +134,9 @@ pub fn run_cli_args(args: &[String]) -> Result<i32> {
     }
     if forwarded.first().map(String::as_str) == Some("mcp") {
         return mcp::run_cli_mcp(&forwarded[1..]);
+    }
+    if forwarded.first().map(String::as_str) == Some("fileserver") {
+        return fileserver_cmd::run_cli_fileserver(&forwarded[1..]);
     }
     if forwarded.first().map(String::as_str) == Some("discovery") {
         let res = discovery_cmd::cmd_discovery_standalone(&forwarded[1..]);

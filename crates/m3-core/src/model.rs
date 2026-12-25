@@ -839,7 +839,8 @@ impl Dossier {
         &self.human_judgment
     }
 
-    /// Replaces `human_judgment` using an explicitly constructed [`HumanJudgmentConfirmation`].
+    /// Replaces `human_judgment` using an explicitly constructed
+    /// [`crate::domain_types::HumanJudgmentConfirmation`].
     pub fn apply_human_judgment(
         &mut self,
         confirmation: &crate::domain_types::HumanJudgmentConfirmation,

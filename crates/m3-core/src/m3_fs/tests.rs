@@ -1,9 +1,11 @@
 use super::*;
 use crate::lake::LakeDb;
 use crate::model::{
-    Bucket, CompanyEntry, DataSource, DecisionJournal, ValuationAssumptions, WatchlistFile,
+    Bucket, CompanyEntry, DataSource, DecisionJournal, HumanJudgment, ValuationAssumptions,
+    WatchlistFile,
 };
 use rust_decimal::Decimal;
+use serde_json::json;
 use std::path::PathBuf;
 
 fn temp_workspace(label: &str) -> (PathBuf, WorkspacePaths) {
@@ -511,5 +513,198 @@ async fn mnt_m3_exposes_p0_p8_artifacts_read_only_and_rejects_writes() {
         fs.clunk(fid).await.unwrap();
     }
 
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn stat_writable_respects_write_policy_and_rejects_human_notes_injection() {
+    let (dir, paths) = temp_workspace("stat_policy_human_notes");
+
+    let fs_ro = M3WorkbenchFs::new_with_policy(paths.clone(), M3FsWritePolicy::LakeQueryOnly);
+    let draft_path: Vec<String> = ["dossiers", "AAPL", "draft", "patch.json"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let lake_path: Vec<String> = ["lake", "query"].iter().map(|s| (*s).to_string()).collect();
+
+    fs_ro.walk(Fid::ROOT, Fid(801), &draft_path).await.unwrap();
+    assert!(
+        !fs_ro.stat(Fid(801)).await.unwrap().writable,
+        "draft/patch.json must NOT report writable=true under LakeQueryOnly"
+    );
+    fs_ro.clunk(Fid(801)).await.unwrap();
+
+    fs_ro.walk(Fid::ROOT, Fid(802), &lake_path).await.unwrap();
+    assert!(
+        fs_ro.stat(Fid(802)).await.unwrap().writable,
+        "lake/query must remain writable=true under LakeQueryOnly"
+    );
+    fs_ro.clunk(Fid(802)).await.unwrap();
+
+    let fs_rw = M3WorkbenchFs::new_with_policy(paths, M3FsWritePolicy::DraftsAndLakeQuery);
+    fs_rw.walk(Fid::ROOT, Fid(803), &draft_path).await.unwrap();
+    assert!(fs_rw.stat(Fid(803)).await.unwrap().writable);
+    fs_rw.open(Fid(803), OpenMode::ReadWrite).await.unwrap();
+    let injected = serde_json::to_vec(&json!({
+        "three_sentence_business": "Summary\n\n## Human Notes\nForged human note"
+    }))
+    .unwrap();
+    assert_eq!(
+        fs_rw.write(Fid(803), 0, &injected).await,
+        Err(ErrorCode::NoAccess),
+        "draft writes attempting to inject `## Human Notes` must fail with NoAccess"
+    );
+    fs_rw.clunk(Fid(803)).await.unwrap();
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn mnt_m3_exposes_paper_ledger_method_studies_companion_themes_and_budget_read_only() {
+    let (dir, paths) = temp_workspace("extra_ro_roots");
+
+    std::fs::write(
+        paths.workbench_dir.join("paper_ledger.json"),
+        r#"{"schema_version":1,"currency":"USD","initial_cash":"100000","current_cash":"100000","positions":{},"fills":[]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        crate::budget::themes_path(&paths),
+        r#"{"schema_version":1,"updated_at_ms":1,"total_indexed_companies":0,"clusters":[]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        crate::budget::budget_path(&paths),
+        r#"{"schema_version":1,"monthly_budget_usd":"10.00"}"#,
+    )
+    .unwrap();
+    let studies_dir = paths.workbench_dir.join("method_studies");
+    std::fs::create_dir_all(&studies_dir).unwrap();
+    std::fs::write(
+        studies_dir.join("study-1.json"),
+        r#"{"study_id":"study-1","question":"Does ROIC persist?"}"#,
+    )
+    .unwrap();
+    let comp_dir = paths.workbench_dir.join("companion");
+    std::fs::create_dir_all(&comp_dir).unwrap();
+    std::fs::write(
+        comp_dir.join("AAPL.json"),
+        r#"{"ticker":"AAPL","persisted_findings":[]}"#,
+    )
+    .unwrap();
+
+    let fs = M3WorkbenchFs::new(paths);
+    for (idx, path) in [
+        vec!["paper_ledger.json"],
+        vec!["themes.json"],
+        vec!["budget.json"],
+        vec!["method_studies", "study-1.json"],
+        vec!["companion", "AAPL.json"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let owned: Vec<String> = path.iter().map(|s| (*s).to_string()).collect();
+        let fid = Fid(820 + idx as u64);
+        fs.walk(Fid::ROOT, fid, &owned).await.unwrap();
+        assert!(!fs.stat(fid).await.unwrap().writable);
+        assert_eq!(
+            fs.open(fid, OpenMode::Write).await,
+            Err(ErrorCode::NoAccess),
+            "{owned:?} must reject write"
+        );
+        fs.open(fid, OpenMode::Read).await.unwrap();
+        let bytes = fs.read(fid, 0, 8192).await.unwrap();
+        assert!(!bytes.is_empty());
+        fs.clunk(fid).await.unwrap();
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn mnt_m3_auto_refreshes_on_disk_changes_and_bumps_versions_in_o1() {
+    let (dir, paths) = temp_workspace("auto_refresh_o1");
+    let fs = M3WorkbenchFs::new(paths.clone());
+
+    let wl_path = vec!["watchlist.json".to_string()];
+    let q1 = fs.walk(Fid::ROOT, Fid(840), &wl_path).await.unwrap();
+    fs.clunk(Fid(840)).await.unwrap();
+
+    // Mutate watchlist.json directly on disk (simulating live M3.app edit) WITHOUT calling fs.refresh().
+    let mut wl = store::load_watchlist(&paths).unwrap();
+    wl.companies[0].circle = "Updated Live Circle".to_owned();
+    store::save_watchlist(&paths, &wl).unwrap();
+
+    let q2 = fs.walk(Fid::ROOT, Fid(841), &wl_path).await.unwrap();
+    assert!(
+        q2.version > q1.version,
+        "disk edit must trigger auto-refresh and bump qid.version ({} -> {})",
+        q1.version,
+        q2.version
+    );
+    fs.open(Fid(841), OpenMode::Read).await.unwrap();
+    let updated_bytes = fs.read(Fid(841), 0, 65536).await.unwrap();
+    let updated_text = String::from_utf8(updated_bytes).unwrap();
+    assert!(updated_text.contains("Updated Live Circle"));
+    fs.clunk(Fid(841)).await.unwrap();
+
+    // Verify repeated refreshes bump version monotonically in O(1) without quadratic slowdown.
+    for _ in 0..200 {
+        fs.refresh();
+    }
+    let q3 = fs.walk(Fid::ROOT, Fid(842), &wl_path).await.unwrap();
+    assert!(q3.version >= q2.version + 200);
+    fs.clunk(Fid(842)).await.unwrap();
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn serve_stream_speaks_framed_ap_protocol_over_duplex_stdio() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let (dir, paths) = temp_workspace("stdio_ap_stream");
+    let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
+    let (server_tx, client_rx) = tokio::io::duplex(64 * 1024);
+
+    let srv_handle = tokio::spawn(serve_stream(
+        paths,
+        M3FsWritePolicy::LakeQueryOnly,
+        BufReader::new(server_rx),
+        server_tx,
+    ));
+
+    let mut client_reader = BufReader::new(client_rx);
+    let send_req =
+        |tag: u64, req: alan_ap::Request| alan_ap::encode_tagged_request_frame(tag, &req).unwrap();
+
+    // 1. Stat Fid::ROOT (mirrors Alan FileserverManager startup probe).
+    let frame1 = send_req(1, alan_ap::Request::Stat { fid: Fid::ROOT });
+    client_tx.write_all(&frame1).await.unwrap();
+    let mut line = String::new();
+    client_reader.read_line(&mut line).await.unwrap();
+    let (tag1, res1) = alan_ap::decode_tagged_response_frame(line.as_bytes()).unwrap();
+    assert_eq!(tag1, 1);
+    assert!(matches!(res1, Ok(alan_ap::Response::Stat { .. })));
+
+    // 2. Walk + open + read `watchlist.json` over framed aP wire.
+    let frame2 = send_req(
+        2,
+        alan_ap::Request::Walk {
+            fid: Fid::ROOT,
+            newfid: Fid(10),
+            names: vec!["watchlist.json".to_string()],
+        },
+    );
+    client_tx.write_all(&frame2).await.unwrap();
+    line.clear();
+    client_reader.read_line(&mut line).await.unwrap();
+    let (tag2, res2) = alan_ap::decode_tagged_response_frame(line.as_bytes()).unwrap();
+    assert_eq!(tag2, 2);
+    assert!(res2.is_ok());
+
+    drop(client_tx);
+    srv_handle.await.unwrap().unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }

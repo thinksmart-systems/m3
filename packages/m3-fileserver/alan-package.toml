@@ -1,0 +1,19 @@
+schema_version = 1
+kind = "fileserver"
+version = "0.1.0"
+description = "Project M3 value-investing workbench aP FileServer exposing deterministic SEC EDGAR reports, dossiers, read-only DuckDB lakehouse queries, and P0-P8 research artifacts at /mnt/m3."
+
+[fileserver]
+id = "m3"
+description = "Mounts Project M3 workbench at /mnt/m3: deterministic Decimal financial reports, read-only DuckDB screening (/mnt/m3/lake/query), human-sovereign dossiers, journal, paper ledger, and P0-P8 stores."
+entrypoint = "bin/m3fs"
+allow_network = false
+network_domains = []
+timeout_secs = 30
+max_message_bytes = 1048576
+
+[fileserver.transport]
+type = "stdio"
+command = "bin/m3fs"
+args = []
+env = {}
