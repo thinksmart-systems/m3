@@ -126,6 +126,7 @@ jobs:
           bash scripts/test-alan-bundle.sh
           /usr/bin/plutil -lint apps/m3-nsh/Info.plist
           python3 scripts/generate-release-manifest.py --help >/dev/null
+          python3 scripts/promote-release.py --help >/dev/null
           python3 scripts/verify-xbrl-decimal.py
 
       - name: Setup Native Shell (nsh)
@@ -193,6 +194,9 @@ jobs:
 
       - name: Test m3-core and m3-cli on Linux without macOS/UI dependencies (cargo-nextest)
         run: cargo nextest run -p m3-core -p m3-cli --locked --test-threads 4
+
+      - name: Test Zero-Rebuild Stable Promoter on Linux (ubuntu-latest)
+        run: python3 scripts/test-promote-release.py
 
       - name: Check standalone fuzz targets compile
         env:

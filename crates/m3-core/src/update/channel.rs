@@ -7,10 +7,13 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 const CHANNEL_FILE_NAME: &str = "channel.json";
 const LAST_CHECK_FILE_NAME: &str = "last-check.json";
+const RECEIPT_FILE_NAME: &str = "install-receipt.json";
 const MAX_CHANNEL_BYTES: u64 = 4096;
+const MAX_RECEIPT_BYTES: u64 = 64 * 1024;
 
 /// Supported release distribution channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +80,99 @@ impl ChannelSource {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct PersistedChannel {
     channel: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PersistedReceiptSummary {
+    version: String,
+    channel: String,
+    #[serde(default)]
+    commit: Option<String>,
+    #[serde(default)]
+    binary_sha256: Option<String>,
+}
+
+fn cached_current_exe_sha256() -> Option<String> {
+    static CURRENT_EXE_SHA256: OnceLock<Option<String>> = OnceLock::new();
+    CURRENT_EXE_SHA256
+        .get_or_init(|| {
+            let exe = std::env::current_exe().ok()?;
+            super::sha256_file_lower_hex(&exe)
+        })
+        .clone()
+}
+
+fn read_matching_receipt_with_hash_in(
+    paths: &app_config::M3Paths,
+    current_commit: &str,
+    resolve_exe_sha256: impl FnOnce() -> Option<String>,
+) -> Option<(String, ReleaseChannel)> {
+    let path = paths.updater_dir().join(RECEIPT_FILE_NAME);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_RECEIPT_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let parsed = serde_json::from_slice::<PersistedReceiptSummary>(&bytes).ok()?;
+    let channel = ReleaseChannel::parse(&parsed.channel).ok()?;
+    let version = super::semver::normalize_version_str(&parsed.version).ok()?;
+
+    let norm_commit = current_commit.trim();
+    if let Some(receipt_commit) = parsed
+        .commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !norm_commit.is_empty() && receipt_commit.eq_ignore_ascii_case(norm_commit) {
+            return Some((version, channel));
+        }
+        return None;
+    }
+
+    // Legacy receipts written by pre-existing updaters omit `commit`; recover provenance by
+    // cryptographically verifying the recorded `binary_sha256` against the running executable.
+    let expected_sha = parsed
+        .binary_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))?
+        .to_ascii_lowercase();
+    let actual_sha = resolve_exe_sha256()?;
+    if actual_sha == expected_sha {
+        Some((version, channel))
+    } else {
+        None
+    }
+}
+
+/// Read `(version, channel)` from `updater/install-receipt.json` matching either `current_commit`
+/// (modern receipts) or the SHA-256 of `exe_path` (legacy receipts written without `commit`).
+#[cfg(test)]
+pub(crate) fn read_matching_receipt_for(
+    paths: &app_config::M3Paths,
+    current_commit: &str,
+    exe_path: Option<&std::path::Path>,
+) -> Option<(String, ReleaseChannel)> {
+    read_matching_receipt_with_hash_in(paths, current_commit, || {
+        super::sha256_file_lower_hex(exe_path?)
+    })
+}
+
+/// Read `(version, channel)` from `updater/install-receipt.json` when it matches the running
+/// binary's build commit (or `binary_sha256` for legacy receipts written without `commit`).
+pub(crate) fn read_matching_receipt_in(
+    paths: &app_config::M3Paths,
+    current_commit: &str,
+) -> Option<(String, ReleaseChannel)> {
+    read_matching_receipt_with_hash_in(paths, current_commit, cached_current_exe_sha256)
+}
+
+/// Read `(version, channel)` from the default updater receipt if it matches `current_commit`.
+#[cfg(target_os = "macos")]
+pub(crate) fn read_matching_receipt(current_commit: &str) -> Option<(String, ReleaseChannel)> {
+    let paths = app_config::M3Paths::resolve().ok()?;
+    read_matching_receipt_in(&paths, current_commit)
 }
 
 /// Structured status output emitted for `m3 update channel`.
@@ -183,8 +279,14 @@ pub fn effective_channel() -> (ReleaseChannel, ChannelSource) {
 
 /// Build the structured status report under explicit `paths`.
 pub fn channel_status_report_in(paths: &app_config::M3Paths) -> ChannelStatusReport {
-    let binary_channel = current_binary_channel();
-    let binary_version = current_binary_version().to_string();
+    let matching_receipt = read_matching_receipt_in(paths, super::current_build_commit());
+    let (binary_version, binary_channel) = match matching_receipt {
+        Some((ver, ch)) => (ver, ch),
+        None => (
+            current_binary_version().to_string(),
+            current_binary_channel(),
+        ),
+    };
     let (channel, source) = effective_channel_in(paths);
     ChannelStatusReport {
         channel: channel.as_str().to_string(),
@@ -197,14 +299,19 @@ pub fn channel_status_report_in(paths: &app_config::M3Paths) -> ChannelStatusRep
 
 /// Build the structured status report for `m3 update channel`.
 pub fn channel_status_report() -> ChannelStatusReport {
-    let binary_channel = current_binary_channel();
-    let binary_version = current_binary_version().to_string();
-    let (channel, source) = effective_channel();
-    ChannelStatusReport {
-        channel: channel.as_str().to_string(),
-        source: source.as_str().to_string(),
-        binary_channel: binary_channel.as_str().to_string(),
-        binary_version,
-        switch_pending: channel != binary_channel,
+    match app_config::M3Paths::resolve() {
+        Ok(paths) => channel_status_report_in(&paths),
+        Err(_) => {
+            let binary_channel = current_binary_channel();
+            let binary_version = current_binary_version().to_string();
+            let (channel, source) = effective_channel();
+            ChannelStatusReport {
+                channel: channel.as_str().to_string(),
+                source: source.as_str().to_string(),
+                binary_channel: binary_channel.as_str().to_string(),
+                binary_version,
+                switch_pending: channel != binary_channel,
+            }
+        }
     }
 }

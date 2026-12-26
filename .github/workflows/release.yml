@@ -1,3 +1,5 @@
+# Full-rebuild Stable release fallback for emergency builds.
+# Primary Stable release path: `.github/workflows/promote-stable.yml` (zero-rebuild promotion from signed+notarized `beta`).
 name: Release
 
 on:

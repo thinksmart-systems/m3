@@ -1,7 +1,7 @@
 //! Non-blocking passive update check cached under Application Support (`updater/last-check.json`).
 
-use super::semver::{display_tag, is_newer_version, parse_semver};
-use super::{ReleaseChannel, current_binary_channel, default_channel};
+use super::semver::{display_tag, parse_semver};
+use super::{ReleaseChannel, current_binary_channel, default_channel, evaluate_update_decision};
 use crate::app_config;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Duration, Utc};
@@ -22,6 +22,8 @@ pub struct LastCheckCache {
     pub channel: String,
     pub latest_version: String,
     pub tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_url: Option<String>,
 }
@@ -89,6 +91,32 @@ pub fn evaluate_cache_for_notice_with_target(
     target_channel: ReleaseChannel,
     now: DateTime<Utc>,
 ) -> (Option<PassiveUpdateNotice>, bool) {
+    evaluate_cache_for_notice_with_provenance(
+        cache_path,
+        current_version,
+        "",
+        current_channel,
+        None,
+        None,
+        target_channel,
+        now,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure cache evaluator accepts explicit build provenance for deterministic testing"
+)]
+pub(crate) fn evaluate_cache_for_notice_with_provenance(
+    cache_path: &Path,
+    current_version: &str,
+    current_commit: &str,
+    current_channel: ReleaseChannel,
+    configured_channel: Option<ReleaseChannel>,
+    matching_receipt: Option<(&str, ReleaseChannel)>,
+    target_channel: ReleaseChannel,
+    now: DateTime<Utc>,
+) -> (Option<PassiveUpdateNotice>, bool) {
     let Ok(metadata) = std::fs::symlink_metadata(cache_path) else {
         return (None, true);
     };
@@ -119,9 +147,20 @@ pub fn evaluate_cache_for_notice_with_target(
     let ttl = ttl_for_channel(target_channel);
     let needs_refresh = age < Duration::zero() || age >= ttl;
 
-    let is_channel_switch = target_channel != current_channel;
-    let is_newer = is_newer_version(current_version, &cache.latest_version).unwrap_or(false);
-    let notice = if is_channel_switch || is_newer {
+    let Ok(decision) = evaluate_update_decision(
+        current_version,
+        current_commit,
+        current_channel,
+        configured_channel,
+        matching_receipt,
+        &cache.latest_version,
+        target_channel,
+        cache.commit.as_deref(),
+        false,
+    ) else {
+        return (None, true);
+    };
+    let notice = if decision.update_available() {
         let tag = if cache.tag.trim().is_empty() {
             display_tag(&cache.latest_version)
         } else {
@@ -131,7 +170,7 @@ pub fn evaluate_cache_for_notice_with_target(
             latest_version: cache.latest_version,
             channel: target_channel,
             tag,
-            is_channel_switch,
+            is_channel_switch: decision.is_channel_switch,
             release_url: cache.release_url,
         })
     } else {
@@ -147,11 +186,19 @@ pub fn evaluate_local_passive_notice_in(
 ) -> (Option<PassiveUpdateNotice>, bool) {
     let cache_path = passive_check_cache_path_in(paths);
     let binary_channel = current_binary_channel();
+    let current_commit = super::current_build_commit();
+    let configured_channel = super::channel::read_configured_channel_in(paths);
+    let matching_receipt = super::channel::read_matching_receipt_in(paths, current_commit);
     let (target_channel, _) = super::channel::effective_channel_in(paths);
-    evaluate_cache_for_notice_with_target(
+    evaluate_cache_for_notice_with_provenance(
         &cache_path,
         super::current_binary_version(),
+        current_commit,
         binary_channel,
+        configured_channel,
+        matching_receipt
+            .as_ref()
+            .map(|(ver, ch)| (ver.as_str(), *ch)),
         target_channel,
         Utc::now(),
     )

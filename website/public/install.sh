@@ -337,14 +337,26 @@ else
   fi
   codesign --verify --deep --strict "$STAGED_APP"
   spctl --assess --type execute "$STAGED_APP"
+  smoke_matches_version() {
+    local actual="$1"
+    local expected_base="${INSTALLED_VERSION%%+*}"
+    expected_base="${expected_base%%-*}"
+    if [ "$actual" = "m3 $INSTALLED_VERSION" ]; then
+      return 0
+    fi
+    if [ "$expected_base" != "$INSTALLED_VERSION" ] && [ "$actual" = "m3 $expected_base" ]; then
+      return 0
+    fi
+    return 1
+  }
   smoke_out="$("$STAGED_BIN" -V)"
-  if [ "$smoke_out" != "m3 $INSTALLED_VERSION" ]; then
+  if ! smoke_matches_version "$smoke_out"; then
     echo "error: extracted binary verification failed: got '$smoke_out', expected 'm3 $INSTALLED_VERSION'" >&2
     exit 1
   fi
   if [ -x "$STAGED_APP/Contents/MacOS/m3" ]; then
     cli_smoke_out="$("$STAGED_APP/Contents/MacOS/m3" -V)"
-    if [ "$cli_smoke_out" != "m3 $INSTALLED_VERSION" ]; then
+    if ! smoke_matches_version "$cli_smoke_out"; then
       echo "error: extracted CLI binary verification failed: got '$cli_smoke_out', expected 'm3 $INSTALLED_VERSION'" >&2
       exit 1
     fi
@@ -392,6 +404,49 @@ if [ -n "$WORKSPACE_DIR" ]; then
   "$CLI_LINK" workspace set "$WORKSPACE_DIR" >/dev/null
 fi
 "$CLI_LINK" update channel "$CHANNEL" >/dev/null
+
+# Persist install-receipt.json for release installs so channel-neutral bundles retain
+# their installed channel, release version, and commit across subsequent channel switches.
+if [ "$USE_LOCAL" -eq 0 ]; then
+  APP_SUPPORT_DIR="${M3_APP_SUPPORT_DIR:-}"
+  if [ -z "$APP_SUPPORT_DIR" ]; then
+    APP_SUPPORT_DIR="$HOME/Library/Application Support/M3"
+  fi
+  UPDATER_DIR="${APP_SUPPORT_DIR%/}/updater"
+  RECEIPT_PATH="$UPDATER_DIR/install-receipt.json"
+  if [ ! -L "$RECEIPT_PATH" ] && [ ! -d "$RECEIPT_PATH" ]; then
+    mkdir -p "$UPDATER_DIR"
+    INSTALLED_PRIMARY_BIN="$(resolve_bundle_primary_bin "$TARGET_APP" || true)"
+    INSTALLED_BIN_SHA=""
+    if [ -n "$INSTALLED_PRIMARY_BIN" ]; then
+      INSTALLED_BIN_SHA="$(shasum -a 256 "$INSTALLED_PRIMARY_BIN" | awk '{print tolower($1)}')"
+    fi
+    INSTALLED_COMMIT="$(field "$MANIFEST" commit string 2>/dev/null || true)"
+    if [ -z "$INSTALLED_COMMIT" ] && [ -f "$STAGE_ROOT/manifest.json" ] && [ ! -L "$STAGE_ROOT/manifest.json" ]; then
+      INSTALLED_COMMIT="$(field "$STAGE_ROOT/manifest.json" commit string 2>/dev/null || true)"
+    fi
+    if [[ ! "$INSTALLED_COMMIT" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+      INSTALLED_COMMIT=""
+    fi
+    RECEIPT_PLIST="$STAGE_ROOT/install-receipt.plist"
+    RECEIPT_TMP="$UPDATER_DIR/.install-receipt.json.tmp.$$"
+    /usr/bin/plutil -create xml1 "$RECEIPT_PLIST"
+    /usr/bin/plutil -insert schema_version -integer 1 "$RECEIPT_PLIST"
+    /usr/bin/plutil -insert version -string "$INSTALLED_VERSION" "$RECEIPT_PLIST"
+    /usr/bin/plutil -insert channel -string "$CHANNEL" "$RECEIPT_PLIST"
+    /usr/bin/plutil -insert tag -string "$TAG" "$RECEIPT_PLIST"
+    if [ -n "$INSTALLED_COMMIT" ]; then
+      /usr/bin/plutil -insert commit -string "$INSTALLED_COMMIT" "$RECEIPT_PLIST"
+    fi
+    /usr/bin/plutil -insert archive_sha256 -string "$EXPECTED_SHA" "$RECEIPT_PLIST"
+    /usr/bin/plutil -insert binary_sha256 -string "$INSTALLED_BIN_SHA" "$RECEIPT_PLIST"
+    /usr/bin/plutil -insert app_bundle_path -string "$TARGET_APP" "$RECEIPT_PLIST"
+    /usr/bin/plutil -insert cli_link_path -string "$CLI_LINK" "$RECEIPT_PLIST"
+    /usr/bin/plutil -insert installed_at_rfc3339 -string "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$RECEIPT_PLIST"
+    /usr/bin/plutil -convert json -r -o "$RECEIPT_TMP" "$RECEIPT_PLIST"
+    mv -f "$RECEIPT_TMP" "$RECEIPT_PATH"
+  fi
+fi
 
 echo "Installed M3 v$INSTALLED_VERSION to $TARGET_APP"
 echo "CLI symlink: $CLI_LINK"

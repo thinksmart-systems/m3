@@ -76,6 +76,8 @@ fn validate_manifest_checks_channel_and_product() {
         version: "0.2.1-beta.20261124.1".to_string(),
         tag: "beta".to_string(),
         commit: Some("abcdef1".to_string()),
+        target_sha: None,
+        promoted_from: None,
         published_at: None,
         release_url: None,
         notes_url: None,
@@ -110,6 +112,7 @@ fn passive_check_cache_handles_fresh_stale_and_channel_switch() {
         channel: "beta".to_string(),
         latest_version: "0.2.1-beta.20261124.5".to_string(),
         tag: "beta".to_string(),
+        commit: None,
         release_url: Some("https://github.com/thinksmart-systems/m3/releases/tag/beta".to_string()),
     };
     write_cache_atomic(&cache_path, &cache).unwrap();
@@ -133,6 +136,7 @@ fn passive_check_cache_handles_fresh_stale_and_channel_switch() {
         channel: "stable".to_string(),
         latest_version: "0.2.0".to_string(),
         tag: "v0.2.0".to_string(),
+        commit: None,
         release_url: None,
     };
     write_cache_atomic(&cache_path, &stale_cache).unwrap();
@@ -331,12 +335,14 @@ fn end_to_end_extract_smoke_test_and_atomic_swap_with_cli_symlink() {
         "9.9.9",
         ReleaseChannel::Beta,
         "beta",
+        Some("deadbee"),
         &archive_sha,
         &bin_sha,
         &support_dir,
     )
     .unwrap();
     assert_eq!(receipt.version, "9.9.9");
+    assert_eq!(receipt.commit.as_deref(), Some("deadbee"));
     assert!(support_dir.join("install-receipt.json").exists());
     assert!(!target_app.join("Contents/MacOS/m3-desktop").exists());
     assert!(target_app.join("Contents/MacOS/m3-nsh").is_file());
@@ -428,6 +434,7 @@ fn extract_and_swap_supports_legacy_m3_desktop_archive_for_rollback() {
         "0.3.0",
         ReleaseChannel::Stable,
         "v0.3.0",
+        Some("0000001"),
         &archive_sha,
         &bin_sha,
         &support_dir,
@@ -662,6 +669,457 @@ fn extract_rejects_unsigned_bundle_before_executing_staged_binary() {
     assert!(
         !marker.exists(),
         "staged binary must NEVER execute when codesign verification fails"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn channel_neutral_update_decision_handles_beta_promotion_and_rolling_updates() {
+    // 1. Neutral beta install at commit aaa1111 checking same beta release -> up_to_date.
+    let same_beta = super::evaluate_update_decision(
+        "0.6.2",
+        "aaa1111",
+        ReleaseChannel::Stable,
+        Some(ReleaseChannel::Beta),
+        Some(("0.6.2-beta.20261226.42", ReleaseChannel::Beta)),
+        "0.6.2-beta.20261226.42",
+        ReleaseChannel::Beta,
+        Some("aaa1111"),
+        false,
+    )
+    .unwrap();
+    assert!(!same_beta.update_available());
+
+    // 2. Neutral beta install at commit aaa1111 (without receipt, e.g. install.sh) checking same beta -> up_to_date.
+    let same_beta_no_receipt = super::evaluate_update_decision(
+        "0.6.2",
+        "aaa1111",
+        ReleaseChannel::Stable,
+        Some(ReleaseChannel::Beta),
+        None,
+        "0.6.2-beta.20261226.42",
+        ReleaseChannel::Beta,
+        Some("aaa1111"),
+        false,
+    )
+    .unwrap();
+    assert!(!same_beta_no_receipt.update_available());
+
+    // 3. Neutral beta install at commit aaa1111 (without receipt) checking newer beta commit bbb2222 -> update_available.
+    let newer_beta_no_receipt = super::evaluate_update_decision(
+        "0.6.2",
+        "aaa1111",
+        ReleaseChannel::Stable,
+        Some(ReleaseChannel::Beta),
+        None,
+        "0.6.2-beta.20261227.43",
+        ReleaseChannel::Beta,
+        Some("bbb2222"),
+        false,
+    )
+    .unwrap();
+    assert!(newer_beta_no_receipt.is_newer);
+    assert!(!newer_beta_no_receipt.is_channel_switch);
+
+    // 4. Neutral beta install at commit aaa1111 (with receipt) checking newer beta commit bbb2222 -> update_available.
+    let newer_beta_receipt = super::evaluate_update_decision(
+        "0.6.2",
+        "aaa1111",
+        ReleaseChannel::Stable,
+        Some(ReleaseChannel::Beta),
+        Some(("0.6.2-beta.20261226.42", ReleaseChannel::Beta)),
+        "0.6.2-beta.20261227.43",
+        ReleaseChannel::Beta,
+        Some("bbb2222"),
+        false,
+    )
+    .unwrap();
+    assert!(newer_beta_receipt.is_newer);
+    assert!(!newer_beta_receipt.is_channel_switch);
+
+    // 5. Neutral beta promoted byte-for-byte to stable on exact same commit aaa1111 -> up_to_date.
+    let promoted_same = super::evaluate_update_decision(
+        "0.6.2",
+        "aaa1111",
+        ReleaseChannel::Stable,
+        Some(ReleaseChannel::Stable),
+        Some(("0.6.2-beta.20261226.42", ReleaseChannel::Beta)),
+        "0.6.2",
+        ReleaseChannel::Stable,
+        Some("aaa1111"),
+        false,
+    )
+    .unwrap();
+    assert!(!promoted_same.update_available());
+
+    // 6. Neutral stable v0.6.2 upgrading to promoted v0.6.3 -> update_available.
+    let stable_upgrade = super::evaluate_update_decision(
+        "0.6.2",
+        "aaa1111",
+        ReleaseChannel::Stable,
+        Some(ReleaseChannel::Stable),
+        Some(("0.6.2", ReleaseChannel::Stable)),
+        "0.6.3",
+        ReleaseChannel::Stable,
+        Some("ccc3333"),
+        false,
+    )
+    .unwrap();
+    assert!(stable_upgrade.is_newer);
+    assert!(!stable_upgrade.is_channel_switch);
+
+    // 7. Neutral beta switching back to older stable v0.6.1 -> channel_switch.
+    let beta_to_older_stable = super::evaluate_update_decision(
+        "0.6.2",
+        "aaa1111",
+        ReleaseChannel::Stable,
+        Some(ReleaseChannel::Stable),
+        Some(("0.6.2-beta.20261226.42", ReleaseChannel::Beta)),
+        "0.6.1",
+        ReleaseChannel::Stable,
+        Some("0000000"),
+        false,
+    )
+    .unwrap();
+    assert!(!beta_to_older_stable.is_newer);
+    assert!(beta_to_older_stable.is_channel_switch);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn extract_accepts_channel_neutral_beta_bundle_and_rejects_mismatched_stable() {
+    let dir = make_temp_dir("neutral-smoke");
+    let neutral_bin =
+        b"#!/bin/sh\nif [ \"$1\" = \"-V\" ]; then echo \"m3 0.6.2\"; exit 0; fi\nexit 0\n";
+    let beta_bin = b"#!/bin/sh\nif [ \"$1\" = \"-V\" ]; then echo \"m3 0.6.2-beta.20261226.42\"; exit 0; fi\nexit 0\n";
+    let plist_body = b"<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>m3-desktop</string><key>CFBundleShortVersionString</key><string>0.6.2</string></dict></plist>";
+
+    let build_archive = |name: &str, bin: &[u8], version: &str, channel: &str| -> PathBuf {
+        let bin_sha = encode_lower_hex(&Sha256::digest(bin));
+        let manifest = ArchiveManifest {
+            schema_version: 1,
+            version: version.to_string(),
+            channel: channel.to_string(),
+            target: "aarch64-apple-darwin".to_string(),
+            commit: "aaa1111".to_string(),
+            bundle_id: "systems.thinksmart.m3".to_string(),
+            binary_sha256: bin_sha,
+            signed: true,
+            notarized: true,
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+        let path = dir.join(name);
+        let file = fs::File::create(&path).unwrap();
+        let enc = GzEncoder::new(file, Compression::default());
+        let mut tar = Builder::new(enc);
+        for (rel, bytes, mode) in [
+            ("M3.app/Contents/MacOS/m3-desktop", bin, 0o755),
+            ("M3.app/Contents/Info.plist", &plist_body[..], 0o644),
+            ("manifest.json", &manifest_bytes[..], 0o644),
+        ] {
+            let mut header = Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(mode);
+            header.set_cksum();
+            tar.append_data(&mut header, rel, bytes).unwrap();
+        }
+        tar.finish().unwrap();
+        path
+    };
+
+    // Channel-neutral `m3 0.6.2` passes beta smoke test for `0.6.2-beta.20261226.42`.
+    let beta_archive = build_archive("beta.tar.gz", neutral_bin, "0.6.2-beta.20261226.42", "beta");
+    let staging1 = SameFsStagingDir::create_in(&dir).unwrap();
+    assert!(
+        extract_and_verify_bundle_with_verifier(
+            &beta_archive,
+            staging1.path(),
+            "0.6.2-beta.20261226.42",
+            ReleaseChannel::Beta,
+            "aarch64-apple-darwin",
+            |_| Ok(()),
+        )
+        .is_ok()
+    );
+
+    // Stable `0.6.2` MUST reject a binary reporting a `-beta` version.
+    let bad_stable = build_archive("bad-stable.tar.gz", beta_bin, "0.6.2", "stable");
+    let staging2 = SameFsStagingDir::create_in(&dir).unwrap();
+    let err = extract_and_verify_bundle_with_verifier(
+        &bad_stable,
+        staging2.path(),
+        "0.6.2",
+        ReleaseChannel::Stable,
+        "aarch64-apple-darwin",
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("output mismatch"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn staged_cli_version_bridges_legacy_beta_updaters_only_with_cryptographic_binding() {
+    use sha2::{Digest, Sha256};
+
+    let dir = make_temp_dir("staged-cli-version");
+    let bin_bytes = b"synthetic-signed-m3-desktop-binary";
+    let mut bin_sha = String::new();
+    for b in Sha256::digest(bin_bytes) {
+        use std::fmt::Write as _;
+        let _ = write!(&mut bin_sha, "{b:02x}");
+    }
+
+    let write_case = |stage_dir: &std::path::Path, manifest_json: &str| -> PathBuf {
+        let exe = stage_dir.join("M3.app/Contents/MacOS/m3-desktop");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, bin_bytes).unwrap();
+        fs::write(stage_dir.join("manifest.json"), manifest_json).unwrap();
+        exe
+    };
+
+    let valid_beta_manifest = format!(
+        r#"{{"schema_version":1,"version":"0.6.2-beta.20261226.42","channel":"beta","target":"aarch64-apple-darwin","commit":"aaa1111","bundle_id":"systems.thinksmart.m3","binary_sha256":"{bin_sha}","signed":true,"notarized":true}}"#
+    );
+
+    // 1. Pre-existing updater staging dir (`.m3-update-stage-*/extract/`) returns beta prerelease.
+    let update_stage = dir.join(".m3-update-stage-42-1000/extract");
+    let exe_update = write_case(&update_stage, &valid_beta_manifest);
+    assert_eq!(
+        super::resolve_staged_cli_version_for(&exe_update, "0.6.2", "aaa1111"),
+        "0.6.2-beta.20261226.42"
+    );
+
+    // 2. Older install.sh staging dir (`.m3-install-stage.*/`) also returns beta prerelease.
+    let install_stage = dir.join(".m3-install-stage.abc123");
+    let exe_install = write_case(&install_stage, &valid_beta_manifest);
+    assert_eq!(
+        super::resolve_staged_cli_version_for(&exe_install, "0.6.2", "aaa1111"),
+        "0.6.2-beta.20261226.42"
+    );
+
+    // 3. Installed path outside staging dirs MUST ignore any sibling manifest.json.
+    let apps_dir = dir.join("Applications");
+    let exe_apps = write_case(&apps_dir, &valid_beta_manifest);
+    assert_eq!(
+        super::resolve_staged_cli_version_for(&exe_apps, "0.6.2", "aaa1111"),
+        "0.6.2"
+    );
+
+    // 4. Mismatched commit, mismatched base SemVer, or tampered binary_sha256 fall back to base.
+    assert_eq!(
+        super::resolve_staged_cli_version_for(&exe_update, "0.6.2", "bbb2222"),
+        "0.6.2"
+    );
+    assert_eq!(
+        super::resolve_staged_cli_version_for(&exe_update, "0.6.3", "aaa1111"),
+        "0.6.3"
+    );
+    let bad_sha_manifest = valid_beta_manifest.replace(&bin_sha, &"0".repeat(64));
+    fs::write(update_stage.join("manifest.json"), &bad_sha_manifest).unwrap();
+    assert_eq!(
+        super::resolve_staged_cli_version_for(&exe_update, "0.6.2", "aaa1111"),
+        "0.6.2"
+    );
+
+    // 5. Promoted stable manifest always reports base SemVer.
+    let stable_manifest = format!(
+        r#"{{"schema_version":1,"version":"0.6.2","channel":"stable","target":"aarch64-apple-darwin","commit":"aaa1111","bundle_id":"systems.thinksmart.m3","binary_sha256":"{bin_sha}","signed":true,"notarized":true}}"#
+    );
+    fs::write(update_stage.join("manifest.json"), &stable_manifest).unwrap();
+    assert_eq!(
+        super::resolve_staged_cli_version_for(&exe_update, "0.6.2", "aaa1111"),
+        "0.6.2"
+    );
+
+    // 6. Symlink manifest.json is refused.
+    #[cfg(unix)]
+    {
+        let target_manifest = dir.join("external-manifest.json");
+        fs::write(&target_manifest, &valid_beta_manifest).unwrap();
+        let sym_stage = dir.join(".m3-install-stage.symlink");
+        let exe_sym = sym_stage.join("M3.app/Contents/MacOS/m3-desktop");
+        fs::create_dir_all(exe_sym.parent().unwrap()).unwrap();
+        fs::write(&exe_sym, bin_bytes).unwrap();
+        std::os::unix::fs::symlink(&target_manifest, sym_stage.join("manifest.json")).unwrap();
+        assert_eq!(
+            super::resolve_staged_cli_version_for(&exe_sym, "0.6.2", "aaa1111"),
+            "0.6.2"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shell_installed_receipt_preserves_beta_provenance_for_switch_to_older_stable() {
+    let dir = make_temp_dir("shell-receipt-switch");
+    let m3_paths = crate::app_config::M3Paths::from_root(&dir);
+    let updater_dir = m3_paths.updater_dir();
+    fs::create_dir_all(&updater_dir).unwrap();
+
+    // Matches the exact `plutil -convert json` receipt written by `scripts/install.sh --channel beta`.
+    let shell_receipt = r#"{
+  "app_bundle_path" : "/Applications/M3.app",
+  "archive_sha256" : "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "binary_sha256" : "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "channel" : "beta",
+  "cli_link_path" : "/Users/tester/.local/bin/m3",
+  "commit" : "aaa1111",
+  "installed_at_rfc3339" : "2026-12-26T11:05:00Z",
+  "schema_version" : 1,
+  "tag" : "beta",
+  "version" : "0.6.2-beta.20261226.42"
+}"#;
+    fs::write(updater_dir.join("install-receipt.json"), shell_receipt).unwrap();
+
+    // User switches channel to Stable while latest Stable is older (0.6.1).
+    super::channel::write_configured_channel_in(&m3_paths, ReleaseChannel::Stable).unwrap();
+    let receipt = super::channel::read_matching_receipt_in(&m3_paths, "aaa1111")
+        .expect("shell-written install receipt should match running commit");
+    assert_eq!(
+        receipt,
+        ("0.6.2-beta.20261226.42".to_string(), ReleaseChannel::Beta)
+    );
+
+    let decision = super::evaluate_update_decision(
+        "0.6.2",
+        "aaa1111",
+        ReleaseChannel::Stable,
+        Some(ReleaseChannel::Stable),
+        Some((receipt.0.as_str(), receipt.1)),
+        "0.6.1",
+        ReleaseChannel::Stable,
+        Some("0000000"),
+        false,
+    )
+    .unwrap();
+    assert!(decision.is_channel_switch);
+    assert!(decision.update_available());
+
+    // Passive startup check must also surface the channel-switch downgrade notice.
+    let cache_path = super::passive_check::passive_check_cache_path_in(&m3_paths);
+    let now = Utc::now();
+    write_cache_atomic(
+        &cache_path,
+        &LastCheckCache {
+            checked_at_rfc3339: now.to_rfc3339(),
+            channel: "stable".to_string(),
+            latest_version: "0.6.1".to_string(),
+            tag: "v0.6.1".to_string(),
+            commit: Some("0000000".to_string()),
+            release_url: None,
+        },
+    )
+    .unwrap();
+    let (notice, needs_refresh) = super::passive_check::evaluate_cache_for_notice_with_provenance(
+        &cache_path,
+        "0.6.2",
+        "aaa1111",
+        ReleaseChannel::Stable,
+        Some(ReleaseChannel::Stable),
+        Some((receipt.0.as_str(), receipt.1)),
+        ReleaseChannel::Stable,
+        now,
+    );
+    assert!(!needs_refresh);
+    let notice = notice.expect("passive check should offer channel-switch downgrade to 0.6.1");
+    assert!(notice.is_channel_switch);
+    assert_eq!(notice.latest_version, "0.6.1");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_updater_receipt_without_commit_matches_running_binary_by_sha256() {
+    use sha2::{Digest, Sha256};
+
+    let dir = make_temp_dir("legacy-receipt-sha");
+    let m3_paths = crate::app_config::M3Paths::from_root(&dir);
+    let updater_dir = m3_paths.updater_dir();
+    fs::create_dir_all(&updater_dir).unwrap();
+
+    let exe_path = dir.join("M3.app/Contents/MacOS/m3-desktop");
+    fs::create_dir_all(exe_path.parent().unwrap()).unwrap();
+    let bin_bytes = b"channel-neutral-m3-desktop-binary-bytes";
+    fs::write(&exe_path, bin_bytes).unwrap();
+    let mut bin_sha = String::new();
+    for b in Sha256::digest(bin_bytes) {
+        use std::fmt::Write as _;
+        let _ = write!(&mut bin_sha, "{b:02x}");
+    }
+
+    // Legacy InstallReceipt format written by pre-existing beta updater (no `commit` field).
+    let legacy_receipt = format!(
+        r#"{{
+  "schema_version": 1,
+  "version": "0.6.2-beta.20261226.42",
+  "channel": "beta",
+  "tag": "beta",
+  "archive_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "binary_sha256": "{bin_sha}",
+  "app_bundle_path": "/Applications/M3.app",
+  "cli_link_path": "/Users/tester/.local/bin/m3",
+  "installed_at_rfc3339": "2026-12-26T11:05:00Z"
+}}"#
+    );
+    fs::write(updater_dir.join("install-receipt.json"), &legacy_receipt).unwrap();
+
+    // Recovers beta provenance via binary_sha256 even though `commit` is absent.
+    let recovered =
+        super::channel::read_matching_receipt_for(&m3_paths, "aaa1111", Some(&exe_path))
+            .expect("legacy receipt without commit should match running binary by binary_sha256");
+    assert_eq!(
+        recovered,
+        ("0.6.2-beta.20261226.42".to_string(), ReleaseChannel::Beta)
+    );
+
+    // Switching to Stable while latest Stable is older (0.6.1) offers channel-switch downgrade.
+    let decision = super::evaluate_update_decision(
+        "0.6.2",
+        "aaa1111",
+        ReleaseChannel::Stable,
+        Some(ReleaseChannel::Stable),
+        Some((recovered.0.as_str(), recovered.1)),
+        "0.6.1",
+        ReleaseChannel::Stable,
+        Some("0000000"),
+        false,
+    )
+    .unwrap();
+    assert!(decision.is_channel_switch);
+    assert!(decision.update_available());
+
+    // A stale legacy receipt for a different binary MUST NOT match.
+    let other_exe = dir.join("other-m3-desktop");
+    fs::write(&other_exe, b"different-binary").unwrap();
+    assert!(
+        super::channel::read_matching_receipt_for(&m3_paths, "aaa1111", Some(&other_exe)).is_none()
+    );
+
+    // A modern receipt with an explicit mismatched `commit` MUST NOT fall back to hash matching.
+    let mismatched_commit_receipt = format!(
+        r#"{{
+  "schema_version": 1,
+  "version": "0.6.2-beta.20261226.42",
+  "channel": "beta",
+  "tag": "beta",
+  "commit": "zzz9999",
+  "archive_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "binary_sha256": "{bin_sha}",
+  "app_bundle_path": "/Applications/M3.app",
+  "installed_at_rfc3339": "2026-12-26T11:05:00Z"
+}}"#
+    );
+    fs::write(
+        updater_dir.join("install-receipt.json"),
+        &mismatched_commit_receipt,
+    )
+    .unwrap();
+    assert!(
+        super::channel::read_matching_receipt_for(&m3_paths, "aaa1111", Some(&exe_path)).is_none()
     );
 
     let _ = fs::remove_dir_all(&dir);

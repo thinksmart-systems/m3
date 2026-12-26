@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import plistlib
 import re
 import sys
 import tarfile
@@ -19,8 +20,13 @@ SUPPORTED_TARGETS = (
 SUPPORTED_CHANNELS = ("stable", "beta")
 DEFAULT_REPO = "thinksmart-systems/m3"
 SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})(?:[ \t]+\*?(.+))?$")
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 RFC3339_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
+
+
+def base_semver(version: str) -> str:
+    return version.split("+", 1)[0].split("-", 1)[0]
 
 
 class ManifestError(ValueError):
@@ -58,11 +64,18 @@ def verify_sha256_sidecar(sidecar: Path, asset_name: str, actual_digest: str) ->
 
 
 def verify_archive_contents(
-    archive_path: Path, version: str, channel: str, target: str
+    archive_path: Path,
+    version: str,
+    channel: str,
+    target: str,
+    expected_promoted_from: str | None = None,
 ) -> dict:
     has_binary = False
+    binary_sha256: str | None = None
     has_alan = False
+    alan_sha256: str | None = None
     has_plist = False
+    plist_bytes: bytes | None = None
     manifest_bytes: bytes | None = None
 
     try:
@@ -90,6 +103,16 @@ def verify_archive_contents(
                         raise ManifestError(
                             f"Archive {archive_path} binary {raw_name!r} must be non-empty regular file"
                         )
+                    extracted = tar.extractfile(member)
+                    if extracted is None:
+                        raise ManifestError(f"Could not read binary {raw_name!r} from {archive_path}")
+                    digest = hashlib.sha256()
+                    while True:
+                        chunk = extracted.read(65536)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                    binary_sha256 = digest.hexdigest()
                     has_binary = True
                 elif normalized == "M3.app/Contents/MacOS/m3":
                     if not member.isreg() or member.size <= 0:
@@ -101,12 +124,26 @@ def verify_archive_contents(
                         raise ManifestError(
                             f"Archive {archive_path} bundled alan binary {raw_name!r} must be non-empty regular file"
                         )
+                    extracted = tar.extractfile(member)
+                    if extracted is None:
+                        raise ManifestError(f"Could not read alan binary {raw_name!r} from {archive_path}")
+                    digest = hashlib.sha256()
+                    while True:
+                        chunk = extracted.read(65536)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                    alan_sha256 = digest.hexdigest()
                     has_alan = True
                 elif normalized == "M3.app/Contents/Info.plist":
                     if not member.isreg() or member.size <= 0:
                         raise ManifestError(
                             f"Archive {archive_path} Info.plist {raw_name!r} invalid"
                         )
+                    extracted = tar.extractfile(member)
+                    if extracted is None:
+                        raise ManifestError(f"Could not read Info.plist from {archive_path}")
+                    plist_bytes = extracted.read()
                     has_plist = True
                 elif normalized == "manifest.json":
                     if not member.isreg():
@@ -118,18 +155,34 @@ def verify_archive_contents(
     except tarfile.TarError as exc:
         raise ManifestError(f"Invalid gzip tar archive {archive_path}: {exc}") from exc
 
-    if not has_binary:
+    if not has_binary or binary_sha256 is None:
         raise ManifestError(
             f"Archive {archive_path} missing M3.app/Contents/MacOS/{{m3-desktop,m3-nsh}}"
         )
-    if not has_alan:
+    if not has_alan or alan_sha256 is None:
         raise ManifestError(
             f"Archive {archive_path} missing M3.app/Contents/Resources/bin/alan"
         )
-    if not has_plist:
+    if not has_plist or plist_bytes is None:
         raise ManifestError(f"Archive {archive_path} missing M3.app/Contents/Info.plist")
     if manifest_bytes is None:
         raise ManifestError(f"Archive {archive_path} missing manifest.json")
+
+    try:
+        plist_data = plistlib.loads(plist_bytes)
+    except Exception as exc:
+        raise ManifestError(f"Invalid Info.plist in {archive_path}: {exc}") from exc
+    if not isinstance(plist_data, dict):
+        raise ManifestError(f"Info.plist root in {archive_path} must be a dict")
+    short_ver = plist_data.get("CFBundleShortVersionString")
+    expected_base = base_semver(version)
+    if short_ver is not None:
+        allowed_short = {expected_base} if channel == "stable" else {expected_base, version}
+        if str(short_ver).strip() not in allowed_short:
+            raise ManifestError(
+                f"Archive {archive_path} Info.plist CFBundleShortVersionString {short_ver!r} "
+                f"not in expected {sorted(allowed_short)!r}"
+            )
 
     try:
         meta = json.loads(manifest_bytes.decode("utf-8"))
@@ -150,8 +203,30 @@ def verify_archive_contents(
         raise ManifestError(
             f"Archive {archive_path} manifest target {meta.get('target')!r} != {target!r}"
         )
-    if not HEX64_RE.match(str(meta.get("binary_sha256", ""))):
+    recorded_bin_sha = str(meta.get("binary_sha256", "")).lower()
+    if not HEX64_RE.match(recorded_bin_sha):
         raise ManifestError(f"Archive {archive_path} manifest missing valid binary_sha256")
+    if recorded_bin_sha != binary_sha256:
+        raise ManifestError(
+            f"Archive {archive_path} binary_sha256 mismatch: manifest {recorded_bin_sha} != actual {binary_sha256}"
+        )
+    if "alan_sha256" in meta:
+        recorded_alan_sha = str(meta.get("alan_sha256", "")).lower()
+        if not HEX64_RE.match(recorded_alan_sha):
+            raise ManifestError(f"Archive {archive_path} manifest has invalid alan_sha256")
+        if recorded_alan_sha != alan_sha256:
+            raise ManifestError(
+                f"Archive {archive_path} alan_sha256 mismatch: manifest {recorded_alan_sha} != actual {alan_sha256}"
+            )
+    if "bundle_version" in meta and str(meta.get("bundle_version")).strip() != expected_base:
+        raise ManifestError(
+            f"Archive {archive_path} manifest bundle_version {meta.get('bundle_version')!r} != {expected_base!r}"
+        )
+    if expected_promoted_from is not None:
+        if meta.get("promoted_from") != expected_promoted_from:
+            raise ManifestError(
+                f"Archive {archive_path} manifest promoted_from {meta.get('promoted_from')!r} != {expected_promoted_from!r}"
+            )
     return meta
 
 
@@ -169,6 +244,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--tag")
     parser.add_argument("--channel", choices=SUPPORTED_CHANNELS, default="stable")
     parser.add_argument("--commit")
+    parser.add_argument("--target-sha")
+    parser.add_argument("--promoted-from")
     parser.add_argument("--repo", default=DEFAULT_REPO)
     parser.add_argument("--published-at")
     parser.add_argument("--targets", default="aarch64-apple-darwin")
@@ -201,6 +278,21 @@ def main(argv: list[str] | None = None) -> int:
         if t not in SUPPORTED_TARGETS:
             raise ManifestError(f"Unsupported target {t!r}")
 
+    promoted_from = args.promoted_from.strip() if args.promoted_from else None
+    if promoted_from is not None and (
+        not promoted_from or promoted_from.startswith(("v", "V")) or any(ch.isspace() for ch in promoted_from)
+    ):
+        raise ManifestError(f"Invalid --promoted-from {promoted_from!r}")
+
+    target_sha = args.target_sha.strip().lower() if args.target_sha else None
+    if target_sha is not None and not HEX40_RE.match(target_sha):
+        raise ManifestError(f"Invalid --target-sha {target_sha!r} (expected 40 hex chars)")
+    commit = args.commit.strip() if args.commit and args.commit.strip() else None
+    if target_sha is not None and commit is not None and not target_sha.startswith(commit.lower()):
+        raise ManifestError(
+            f"--target-sha {target_sha!r} does not start with --commit {commit!r}"
+        )
+
     download_base = f"https://github.com/{args.repo}/releases/download/{tag}"
     release_url = f"https://github.com/{args.repo}/releases/tag/{tag}"
 
@@ -221,7 +313,13 @@ def main(argv: list[str] | None = None) -> int:
         signed = False
         notarized = False
         if args.verify_archives:
-            meta = verify_archive_contents(asset_path, version, args.channel, target)
+            meta = verify_archive_contents(
+                asset_path,
+                version,
+                args.channel,
+                target,
+                expected_promoted_from=promoted_from,
+            )
             signed = bool(meta.get("signed", False))
             notarized = bool(meta.get("notarized", False))
 
@@ -251,8 +349,12 @@ def main(argv: list[str] | None = None) -> int:
         "notes_url": release_url,
         "targets": targets_payload,
     }
-    if args.commit and args.commit.strip():
-        manifest["commit"] = args.commit.strip()
+    if commit:
+        manifest["commit"] = commit
+    if target_sha:
+        manifest["target_sha"] = target_sha
+    if promoted_from:
+        manifest["promoted_from"] = promoted_from
 
     manifest_path = args.output_manifest or (args.assets_dir / "latest.json")
     checksums_path = args.output_checksums or (args.assets_dir / "checksums.txt")

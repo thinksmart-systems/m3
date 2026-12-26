@@ -43,6 +43,10 @@ governance-test:
 alan-bundle-test:
     bash scripts/test-alan-bundle.sh
 
+# Test zero-rebuild beta-to-stable promotion and manifest verification offline
+promote-test:
+    python3 scripts/test-promote-release.py
+
 # Check licenses, advisories, bans, and dependency sources with cargo-deny
 deny:
     cargo deny check
@@ -59,6 +63,7 @@ unused-deps:
 check:
     cargo check --workspace --locked --all-targets
     ./scripts/test-governance-scripts.sh
+    python3 scripts/test-promote-release.py
     python3 scripts/verify-xbrl-decimal.py
 
 # Check Quint formal specifications under formal/ in parallel (requires quint CLI)
