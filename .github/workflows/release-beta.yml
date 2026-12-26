@@ -119,3 +119,5 @@ jobs:
       target_sha: ${{ needs.prepare.outputs.target_sha }}
       should_publish: ${{ needs.prepare.outputs.should_publish == 'true' }}
       require_sign_macos: ${{ needs.prepare.outputs.require_sign_macos == 'true' }}
+      alan_bundle_version: ${{ vars.ALAN_BUNDLE_VERSION }}
+      alan_bundle_sha256: ${{ vars.ALAN_BUNDLE_SHA256 }}
