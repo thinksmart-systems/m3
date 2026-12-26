@@ -86,7 +86,7 @@ ast-check:
     if command -v ast-grep >/dev/null 2>&1; then
         ast-grep test -c ast-grep/sgconfig.yml
         ast-grep scan -c ast-grep/sgconfig.yml crates apps
-    elif command -v sg >/dev/null 2>&1; then
+    elif command -v sg >/dev/null 2>&1 && sg --version 2>/dev/null | grep -qi "ast-grep"; then
         sg test -c ast-grep/sgconfig.yml
         sg scan -c ast-grep/sgconfig.yml crates apps
     elif command -v npx >/dev/null 2>&1; then

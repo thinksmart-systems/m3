@@ -708,3 +708,99 @@ async fn serve_stream_speaks_framed_ap_protocol_over_duplex_stdio() {
     srv_handle.await.unwrap().unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn concurrent_dossier_draft_field_writes_preserve_both_updates() {
+    let (dir, paths) = temp_workspace("concurrent_draft_writes");
+    let fs = std::sync::Arc::new(M3WorkbenchFs::new_with_policy(
+        paths.clone(),
+        M3FsWritePolicy::DraftsAndLakeQuery,
+    ));
+
+    for round in 0..8 {
+        let biz = format!("Three-sentence thesis round {round}");
+        let premortem =
+            serde_json::to_vec(&vec![format!("Risk {round}A"), format!("Risk {round}B")]).unwrap();
+        let questions = serde_json::to_vec(&vec![format!("Question {round}")]).unwrap();
+
+        let fs1 = std::sync::Arc::clone(&fs);
+        let fs2 = std::sync::Arc::clone(&fs);
+        let fs3 = std::sync::Arc::clone(&fs);
+        let biz_bytes = biz.as_bytes().to_vec();
+
+        let (r1, r2, r3) = tokio::join!(
+            async move {
+                let fid = Fid(900 + round * 3);
+                fs1.walk(
+                    Fid::ROOT,
+                    fid,
+                    &[
+                        "dossiers".into(),
+                        "AAPL".into(),
+                        "draft".into(),
+                        "three_sentence_business.txt".into(),
+                    ],
+                )
+                .await
+                .unwrap();
+                fs1.open(fid, OpenMode::Write).await.unwrap();
+                fs1.write(fid, 0, &biz_bytes).await.unwrap();
+                fs1.clunk(fid).await.unwrap();
+            },
+            async move {
+                let fid = Fid(901 + round * 3);
+                fs2.walk(
+                    Fid::ROOT,
+                    fid,
+                    &[
+                        "dossiers".into(),
+                        "AAPL".into(),
+                        "draft".into(),
+                        "premortem.json".into(),
+                    ],
+                )
+                .await
+                .unwrap();
+                fs2.open(fid, OpenMode::Write).await.unwrap();
+                fs2.write(fid, 0, &premortem).await.unwrap();
+                fs2.clunk(fid).await.unwrap();
+            },
+            async move {
+                let fid = Fid(902 + round * 3);
+                fs3.walk(
+                    Fid::ROOT,
+                    fid,
+                    &[
+                        "dossiers".into(),
+                        "AAPL".into(),
+                        "draft".into(),
+                        "open_questions.json".into(),
+                    ],
+                )
+                .await
+                .unwrap();
+                fs3.open(fid, OpenMode::Write).await.unwrap();
+                fs3.write(fid, 0, &questions).await.unwrap();
+                fs3.clunk(fid).await.unwrap();
+            },
+        );
+        let _ = (r1, r2, r3);
+
+        let saved = store::load_dossier(&paths, "AAPL")
+            .unwrap()
+            .expect("dossier exists");
+        assert_eq!(saved.three_sentence_business, biz);
+        assert_eq!(
+            saved.premortem,
+            vec![format!("Risk {round}A"), format!("Risk {round}B")]
+        );
+        assert_eq!(saved.open_questions, vec![format!("Question {round}")]);
+        assert_eq!(
+            saved.human_judgment().my_stance.as_deref(),
+            Some("Core compounder at <= 20x strict OE"),
+            "human_judgment must remain verbatim across concurrent draft writes"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -429,69 +429,76 @@ fn persist_dossier_draft_patch(
         .find(|c| c.ticker.eq_ignore_ascii_case(&normalized))
         .ok_or(ErrorCode::NotFound)?;
 
-    let existing = store::load_dossier(paths, &company.ticker).map_err(|_| ErrorCode::Io)?;
     let typed_ticker =
         crate::domain_types::Ticker::parse(&company.ticker).map_err(|_| ErrorCode::BadRequest)?;
-    let mut latticework = existing
-        .as_ref()
-        .map(|d| d.latticework.clone())
-        .unwrap_or(Latticework {
-            microeconomics: String::new(),
-            ecology: String::new(),
-            psychology_incentives: String::new(),
-            capital_allocation: String::new(),
-        });
-    if let Some(lat) = patch.latticework {
-        if let Some(v) = lat.microeconomics {
-            latticework.microeconomics = v;
+    let company_name = company.name.clone();
+    store::with_dossier_lock(paths, typed_ticker.as_str(), || {
+        let existing = store::load_dossier(paths, typed_ticker.as_str())?;
+        let mut latticework =
+            existing
+                .as_ref()
+                .map(|d| d.latticework.clone())
+                .unwrap_or(Latticework {
+                    microeconomics: String::new(),
+                    ecology: String::new(),
+                    psychology_incentives: String::new(),
+                    capital_allocation: String::new(),
+                });
+        if let Some(lat) = patch.latticework {
+            if let Some(v) = lat.microeconomics {
+                latticework.microeconomics = v;
+            }
+            if let Some(v) = lat.ecology {
+                latticework.ecology = v;
+            }
+            if let Some(v) = lat.psychology_incentives {
+                latticework.psychology_incentives = v;
+            }
+            if let Some(v) = lat.capital_allocation {
+                latticework.capital_allocation = v;
+            }
         }
-        if let Some(v) = lat.ecology {
-            latticework.ecology = v;
-        }
-        if let Some(v) = lat.psychology_incentives {
-            latticework.psychology_incentives = v;
-        }
-        if let Some(v) = lat.capital_allocation {
-            latticework.capital_allocation = v;
-        }
-    }
-    let existing_source = existing
-        .as_ref()
-        .map(|d| d.draft_source.clone())
-        .filter(|s| !s.trim().is_empty());
-    let draft = crate::domain_types::DossierDraftUpdate {
-        ticker: typed_ticker,
-        name: existing
+        let existing_source = existing
             .as_ref()
-            .map(|d| d.name.clone())
-            .filter(|n| !n.trim().is_empty())
-            .or_else(|| Some(company.name.clone())),
-        draft_source: patch
-            .draft_source
-            .or(existing_source)
-            .unwrap_or_else(|| "alan_ap_fs".to_string()),
-        three_sentence_business: patch.three_sentence_business.unwrap_or_else(|| {
-            existing
+            .map(|d| d.draft_source.clone())
+            .filter(|s| !s.trim().is_empty());
+        let draft = crate::domain_types::DossierDraftUpdate {
+            ticker: typed_ticker.clone(),
+            name: existing
                 .as_ref()
-                .map(|d| d.three_sentence_business.clone())
-                .unwrap_or_default()
-        }),
-        latticework,
-        premortem: patch.premortem.unwrap_or_else(|| {
-            existing
-                .as_ref()
-                .map(|d| d.premortem.clone())
-                .unwrap_or_default()
-        }),
-        open_questions: patch.open_questions.unwrap_or_else(|| {
-            existing
-                .as_ref()
-                .map(|d| d.open_questions.clone())
-                .unwrap_or_default()
-        }),
-        updated_at: None,
-    };
-    crate::domain_types::save_ai_draft(paths, &draft).map_err(|_| ErrorCode::Io)
+                .map(|d| d.name.clone())
+                .filter(|n| !n.trim().is_empty())
+                .or(Some(company_name)),
+            draft_source: patch
+                .draft_source
+                .or(existing_source)
+                .unwrap_or_else(|| "alan_ap_fs".to_string()),
+            three_sentence_business: patch.three_sentence_business.unwrap_or_else(|| {
+                existing
+                    .as_ref()
+                    .map(|d| d.three_sentence_business.clone())
+                    .unwrap_or_default()
+            }),
+            latticework,
+            premortem: patch.premortem.unwrap_or_else(|| {
+                existing
+                    .as_ref()
+                    .map(|d| d.premortem.clone())
+                    .unwrap_or_default()
+            }),
+            open_questions: patch.open_questions.unwrap_or_else(|| {
+                existing
+                    .as_ref()
+                    .map(|d| d.open_questions.clone())
+                    .unwrap_or_default()
+            }),
+            updated_at: None,
+        };
+        let merged = draft.apply_to(existing);
+        store::save_dossier_unlocked(paths, &merged)?;
+        Ok(merged)
+    })
+    .map_err(|_| ErrorCode::Io)
 }
 
 fn format_draft_field_bytes(
