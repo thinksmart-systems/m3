@@ -60,10 +60,10 @@ reject() {
 
 make_release() {
   local tag="$1" version="$2"
-  local dir="$TMP_DIR/releases/$tag" asset="alan-$version-$TARGET.tar.gz"
+  local dir="$TMP_DIR/releases/$tag" asset="alan-host-$version-$TARGET.tar.gz"
   mkdir -p "$dir"
   cat > "$TMP_DIR/payload/manifest.json" <<EOF
-{"product":"alan-cli","version":"$version","target":"$TARGET","binaries":["alan"]}
+{"product":"alan-host","version":"$version","target":"$TARGET","binaries":["alan"]}
 EOF
   COPYFILE_DISABLE=1 tar -C "$TMP_DIR/payload" -czf "$dir/$asset" ./manifest.json ./alan
   digest="$(sha256_file "$dir/$asset")"
@@ -80,25 +80,25 @@ sed 's/ --mount"/ --mounts"/' "$FAKE_BIN" > "$TMP_DIR/incomplete"
 chmod 755 "$TMP_DIR/incomplete"
 ALAN_BUNDLE_BIN="$TMP_DIR/incomplete" reject "missing --mount"
 
-echo "2. Resolving the newest beta CLI and its exact sidecar..."
+echo "2. Resolving the newest beta host bundle and its exact sidecar..."
 mkdir "$TMP_DIR/payload"
 cp "$FAKE_BIN" "$TMP_DIR/payload/alan"
 latest=0.1.13-beta.20261215.185
 previous=0.1.13-beta.20261215.184
-archive="alan-$latest-$TARGET.tar.gz"
+archive="alan-host-$latest-$TARGET.tar.gz"
 make_release beta "$latest"
 cat > "$TMP_DIR/beta.json" <<EOF
 {"assets":[
-  {"name":"alan-0.1.13-beta.20261215.182-$TARGET.tar.gz"},
+  {"name":"alan-host-0.1.13-beta.20261215.182-$TARGET.tar.gz"},
   {"name":"$archive"},
   {"name":"$archive.sha256"},
-  {"name":"alan-host-$latest-$TARGET.tar.gz"},
-  {"name":"alan-host-$latest-$TARGET.tar.gz.sha256"},
-  {"name":"alan-0.1.12-beta.20261215.999-$TARGET.tar.gz"},
-  {"name":"alan-0.1.13-beta.20261215.99-$TARGET.tar.gz"},
-  {"name":"alan-9.0.0-x86_64-apple-darwin.tar.gz"},
-  {"name":"alan-$previous-$TARGET.tar.gz"},
-  {"name":"alan-$previous-$TARGET.tar.gz.sha256"}
+  {"name":"alan-$latest-$TARGET.tar.gz"},
+  {"name":"alan-$latest-$TARGET.tar.gz.sha256"},
+  {"name":"alan-host-0.1.12-beta.20261215.999-$TARGET.tar.gz"},
+  {"name":"alan-host-0.1.13-beta.20261215.99-$TARGET.tar.gz"},
+  {"name":"alan-host-9.0.0-x86_64-apple-darwin.tar.gz"},
+  {"name":"alan-host-$previous-$TARGET.tar.gz"},
+  {"name":"alan-host-$previous-$TARGET.tar.gz.sha256"}
 ]}
 EOF
 # Only the expected asset exists on disk. The default and explicit beta must agree.
@@ -119,8 +119,8 @@ cp "$FAKE_BIN" "$TMP_DIR/payload/alan"
 make_release beta "$previous"
 grep -Fv "\"$archive.sha256\"" "$TMP_DIR/beta.json" > "$TMP_DIR/incomplete.json"
 ALAN_BUNDLE_METADATA_URL="file://$TMP_DIR/incomplete.json" reject "missing $archive.sha256"
-printf '{"assets":[{"name":"alan-host-%s-%s.tar.gz"}]}\n' "$latest" "$TARGET" > "$TMP_DIR/beta.json"
-reject "no Alan CLI archive"
+printf '{"assets":[{"name":"alan-%s-%s.tar.gz"}]}\n' "$latest" "$TARGET" > "$TMP_DIR/beta.json"
+reject "no Alan host archive"
 
 echo "4. Checking explicit beta pins, stable versions and independent tag overrides..."
 rm "$TMP_DIR/beta.json"

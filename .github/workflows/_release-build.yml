@@ -40,12 +40,12 @@ on:
         required: false
         default: ""
       alan_bundle_version:
-        description: "Pin an Alan CLI version without leading 'v' (defaults to the newest beta CLI)"
+        description: "Pin an Alan host bundle version without leading 'v' (defaults to the newest beta host bundle)"
         type: string
         required: false
         default: ""
       alan_bundle_sha256:
-        description: "Optional pinned 64-hex SHA-256 of alan-<version>-<target>.tar.gz"
+        description: "Optional pinned 64-hex SHA-256 of alan-host-<version>-<target>.tar.gz"
         type: string
         required: false
         default: ""
