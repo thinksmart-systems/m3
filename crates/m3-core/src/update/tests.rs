@@ -1031,3 +1031,96 @@ fn shell_installed_receipt_preserves_beta_provenance_for_switch_to_older_stable(
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn legacy_updater_receipt_without_commit_matches_running_binary_by_sha256() {
+    use sha2::{Digest, Sha256};
+
+    let dir = make_temp_dir("legacy-receipt-sha");
+    let m3_paths = crate::app_config::M3Paths::from_root(&dir);
+    let updater_dir = m3_paths.updater_dir();
+    fs::create_dir_all(&updater_dir).unwrap();
+
+    let exe_path = dir.join("M3.app/Contents/MacOS/m3-desktop");
+    fs::create_dir_all(exe_path.parent().unwrap()).unwrap();
+    let bin_bytes = b"channel-neutral-m3-desktop-binary-bytes";
+    fs::write(&exe_path, bin_bytes).unwrap();
+    let mut bin_sha = String::new();
+    for b in Sha256::digest(bin_bytes) {
+        use std::fmt::Write as _;
+        let _ = write!(&mut bin_sha, "{b:02x}");
+    }
+
+    // Legacy InstallReceipt format written by pre-existing beta updater (no `commit` field).
+    let legacy_receipt = format!(
+        r#"{{
+  "schema_version": 1,
+  "version": "0.6.2-beta.20261226.42",
+  "channel": "beta",
+  "tag": "beta",
+  "archive_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "binary_sha256": "{bin_sha}",
+  "app_bundle_path": "/Applications/M3.app",
+  "cli_link_path": "/Users/tester/.local/bin/m3",
+  "installed_at_rfc3339": "2026-12-26T11:05:00Z"
+}}"#
+    );
+    fs::write(updater_dir.join("install-receipt.json"), &legacy_receipt).unwrap();
+
+    // Recovers beta provenance via binary_sha256 even though `commit` is absent.
+    let recovered =
+        super::channel::read_matching_receipt_for(&m3_paths, "aaa1111", Some(&exe_path))
+            .expect("legacy receipt without commit should match running binary by binary_sha256");
+    assert_eq!(
+        recovered,
+        ("0.6.2-beta.20261226.42".to_string(), ReleaseChannel::Beta)
+    );
+
+    // Switching to Stable while latest Stable is older (0.6.1) offers channel-switch downgrade.
+    let decision = super::evaluate_update_decision(
+        "0.6.2",
+        "aaa1111",
+        ReleaseChannel::Stable,
+        Some(ReleaseChannel::Stable),
+        Some((recovered.0.as_str(), recovered.1)),
+        "0.6.1",
+        ReleaseChannel::Stable,
+        Some("0000000"),
+        false,
+    )
+    .unwrap();
+    assert!(decision.is_channel_switch);
+    assert!(decision.update_available());
+
+    // A stale legacy receipt for a different binary MUST NOT match.
+    let other_exe = dir.join("other-m3-desktop");
+    fs::write(&other_exe, b"different-binary").unwrap();
+    assert!(
+        super::channel::read_matching_receipt_for(&m3_paths, "aaa1111", Some(&other_exe)).is_none()
+    );
+
+    // A modern receipt with an explicit mismatched `commit` MUST NOT fall back to hash matching.
+    let mismatched_commit_receipt = format!(
+        r#"{{
+  "schema_version": 1,
+  "version": "0.6.2-beta.20261226.42",
+  "channel": "beta",
+  "tag": "beta",
+  "commit": "zzz9999",
+  "archive_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "binary_sha256": "{bin_sha}",
+  "app_bundle_path": "/Applications/M3.app",
+  "installed_at_rfc3339": "2026-12-26T11:05:00Z"
+}}"#
+    );
+    fs::write(
+        updater_dir.join("install-receipt.json"),
+        &mismatched_commit_receipt,
+    )
+    .unwrap();
+    assert!(
+        super::channel::read_matching_receipt_for(&m3_paths, "aaa1111", Some(&exe_path)).is_none()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 const CHANNEL_FILE_NAME: &str = "channel.json";
 const LAST_CHECK_FILE_NAME: &str = "last-check.json";
@@ -87,18 +88,25 @@ struct PersistedReceiptSummary {
     channel: String,
     #[serde(default)]
     commit: Option<String>,
+    #[serde(default)]
+    binary_sha256: Option<String>,
 }
 
-/// Read `(version, channel)` from `updater/install-receipt.json` when it matches the running
-/// binary's non-empty build commit (used to identify channel-neutral bundles installed from beta).
-pub(crate) fn read_matching_receipt_in(
+fn cached_current_exe_sha256() -> Option<String> {
+    static CURRENT_EXE_SHA256: OnceLock<Option<String>> = OnceLock::new();
+    CURRENT_EXE_SHA256
+        .get_or_init(|| {
+            let exe = std::env::current_exe().ok()?;
+            super::sha256_file_lower_hex(&exe)
+        })
+        .clone()
+}
+
+fn read_matching_receipt_with_hash_in(
     paths: &app_config::M3Paths,
     current_commit: &str,
+    resolve_exe_sha256: impl FnOnce() -> Option<String>,
 ) -> Option<(String, ReleaseChannel)> {
-    let norm_commit = current_commit.trim();
-    if norm_commit.is_empty() {
-        return None;
-    }
     let path = paths.updater_dir().join(RECEIPT_FILE_NAME);
     let meta = std::fs::symlink_metadata(&path).ok()?;
     if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_RECEIPT_BYTES {
@@ -106,13 +114,58 @@ pub(crate) fn read_matching_receipt_in(
     }
     let bytes = std::fs::read(&path).ok()?;
     let parsed = serde_json::from_slice::<PersistedReceiptSummary>(&bytes).ok()?;
-    let receipt_commit = parsed.commit.as_deref()?.trim();
-    if receipt_commit.is_empty() || !receipt_commit.eq_ignore_ascii_case(norm_commit) {
-        return None;
-    }
     let channel = ReleaseChannel::parse(&parsed.channel).ok()?;
     let version = super::semver::normalize_version_str(&parsed.version).ok()?;
-    Some((version, channel))
+
+    let norm_commit = current_commit.trim();
+    if let Some(receipt_commit) = parsed
+        .commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !norm_commit.is_empty() && receipt_commit.eq_ignore_ascii_case(norm_commit) {
+            return Some((version, channel));
+        }
+        return None;
+    }
+
+    // Legacy receipts written by pre-existing updaters omit `commit`; recover provenance by
+    // cryptographically verifying the recorded `binary_sha256` against the running executable.
+    let expected_sha = parsed
+        .binary_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))?
+        .to_ascii_lowercase();
+    let actual_sha = resolve_exe_sha256()?;
+    if actual_sha == expected_sha {
+        Some((version, channel))
+    } else {
+        None
+    }
+}
+
+/// Read `(version, channel)` from `updater/install-receipt.json` matching either `current_commit`
+/// (modern receipts) or the SHA-256 of `exe_path` (legacy receipts written without `commit`).
+#[cfg(test)]
+pub(crate) fn read_matching_receipt_for(
+    paths: &app_config::M3Paths,
+    current_commit: &str,
+    exe_path: Option<&std::path::Path>,
+) -> Option<(String, ReleaseChannel)> {
+    read_matching_receipt_with_hash_in(paths, current_commit, || {
+        super::sha256_file_lower_hex(exe_path?)
+    })
+}
+
+/// Read `(version, channel)` from `updater/install-receipt.json` when it matches the running
+/// binary's build commit (or `binary_sha256` for legacy receipts written without `commit`).
+pub(crate) fn read_matching_receipt_in(
+    paths: &app_config::M3Paths,
+    current_commit: &str,
+) -> Option<(String, ReleaseChannel)> {
+    read_matching_receipt_with_hash_in(paths, current_commit, cached_current_exe_sha256)
 }
 
 /// Read `(version, channel)` from the default updater receipt if it matches `current_commit`.

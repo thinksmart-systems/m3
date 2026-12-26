@@ -163,7 +163,7 @@ fn is_updater_or_installer_stage_dir(stage_dir: &Path) -> bool {
     false
 }
 
-fn sha256_file_lower_hex(path: &Path) -> Option<String> {
+pub(crate) fn sha256_file_lower_hex(path: &Path) -> Option<String> {
     let mut file = File::open(path).ok()?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
