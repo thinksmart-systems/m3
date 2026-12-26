@@ -4,223 +4,375 @@ set -euo pipefail
 ROOT="${M3_QUALITY_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 BASELINE="$ROOT/scripts/rust-dependency-baseline.txt"
 BASELINE_REL="scripts/rust-dependency-baseline.txt"
-failed=0
-base_baseline="$(mktemp)"
-trap 'rm -f "$base_baseline"' EXIT
 
 export LC_ALL=C
 
-git_command=(git)
-if [[ -n "${M3_QUALITY_GIT_DIR:-}" ]]; then
-    git_command+=(--git-dir="$M3_QUALITY_GIT_DIR")
-fi
 base_ref="${M3_QUALITY_BASE_REF:-HEAD}"
 if [[ "$base_ref" == "0000000000000000000000000000000000000000" ]]; then
     base_ref="HEAD"
 fi
-
-validate_dependency_baseline() {
-    local baseline="$1"
-    awk -F '|' '
-        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
-        NF != 2 {
-            printf "error: dependency baseline line %d must contain exactly one | separator\n", NR > "/dev/stderr"
-            failed = 1
-            next
-        }
-        $1 !~ /^m3-[a-z0-9-]+$/ {
-            printf "error: dependency baseline line %d has invalid package %s\n", NR, $1 > "/dev/stderr"
-            failed = 1
-        }
-        previous_package != "" && $1 <= previous_package {
-            printf "error: dependency baseline packages must be unique and sorted: %s\n", $1 > "/dev/stderr"
-            failed = 1
-        }
-        {
-            previous_package = $1
-            if ($2 ~ /^ / || $2 ~ / $/ || $2 ~ /  /) {
-                printf "error: dependency baseline for %s has invalid spacing\n", $1 > "/dev/stderr"
-                failed = 1
-            }
-            count = split($2, dependencies, " ")
-            previous_dependency = ""
-            for (i = 1; i <= count; i++) {
-                dependency = dependencies[i]
-                if (dependency == "") {
-                    continue
-                }
-                if (dependency == "m3-nsh") {
-                    printf "error: %s cannot accept the desktop app crate m3-nsh as a dependency\n", $1 > "/dev/stderr"
-                    failed = 1
-                } else if (dependency !~ /^m3-[a-z0-9-]+$/) {
-                    printf "error: dependency baseline for %s has invalid dependency %s\n", $1, dependency > "/dev/stderr"
-                    failed = 1
-                }
-                if (previous_dependency != "" && dependency <= previous_dependency) {
-                    printf "error: dependencies for %s must be unique and sorted: %s\n", $1, dependency > "/dev/stderr"
-                    failed = 1
-                }
-                previous_dependency = dependency
-            }
-        }
-        END { exit failed }
-    ' "$baseline"
-}
-
-direct_m3_dependencies() {
-    cargo tree -p "$1" --locked --depth 1 --edges normal --prefix none \
-        --no-dedupe \
-        --target all \
-        | awk 'NR > 1 && $1 ~ /^m3-/ { print $1 }' \
-        | sort -u \
-        | paste -sd ' ' -
-}
-
-transitive_dependencies() {
-    cargo tree -p "$1" --locked --edges normal --prefix none \
-        | awk 'NR > 1 { print $1 }' \
-        | sort -u
-}
-
-workspace_transitive_dependencies() {
-    cargo tree --workspace --locked --edges normal --prefix none \
-        | awk 'NF { print $1 }' \
-        | sort -u
-}
-
-check_dependencies() {
-    local package="$1"
-    local expected="$2"
-    local actual
-    actual="$(direct_m3_dependencies "$package")"
-    if [[ "$actual" != "$expected" ]]; then
-        printf 'error: %s normal M3 workspace dependencies\n  expected: %s\n  actual:   %s\n' \
-            "$package" "${expected:-<none>}" "${actual:-<none>}" >&2
-        failed=1
-    fi
-}
-
-cd "$ROOT"
 
 if [[ ! -f "$BASELINE" ]]; then
     printf 'error: missing Rust dependency baseline: %s\n' "$BASELINE" >&2
     exit 1
 fi
 
-validate_dependency_baseline "$BASELINE"
+exec python3 - "$ROOT" "$BASELINE" "$BASELINE_REL" "$base_ref" "${M3_QUALITY_GIT_DIR:-}" <<'PY'
+import json
+import os
+import re
+import subprocess
+import sys
 
-if ! "${git_command[@]}" cat-file -e "$base_ref^{commit}" 2>/dev/null; then
-    printf 'error: Rust dependency ratchet base is not a commit: %s\n' "$base_ref" >&2
-    exit 1
-fi
+root, baseline_path, baseline_rel, base_ref, git_dir = sys.argv[1:6]
 
-if "${git_command[@]}" cat-file -e "$base_ref:$BASELINE_REL" 2>/dev/null; then
-    "${git_command[@]}" show "$base_ref:$BASELINE_REL" >"$base_baseline"
-    validate_dependency_baseline "$base_baseline"
-    awk -F '|' '
-        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
-        NR == FNR {
-            count = split($2, dependencies, " ")
-            for (i = 1; i <= count; i++) {
-                if (dependencies[i] != "") {
-                    previous[$1 SUBSEP dependencies[i]] = 1
-                }
-            }
-            next
-        }
+PKG_RE = re.compile(r"^m3-[a-z0-9-]+$")
+UI_CORE_FORBIDDEN_RE = re.compile(
+    r"^(nsh(-.*)?|m3-nsh|m3-cli|gpui|egui|iced|tauri|winit|ratatui)$"
+)
+UI_CLI_FORBIDDEN_RE = re.compile(
+    r"^(nsh(-.*)?|m3-nsh|gpui|egui|iced|tauri|winit|ratatui)$"
+)
+CORE_SRC_FORBIDDEN_RE = re.compile(
+    r"\b(nsh_core|nsh_base|nsh_ui_sdk|nsh_ui_agent|nsh_platform_macos|m3_nsh)\b"
+)
+BROKER_FORBIDDEN_RE = re.compile(
+    r"^(longport(-.*)?|longbridge(-.*)?|apca|alpaca(-.*)?|ibapi|ibkr(-.*)?|"
+    r"interactive[-_]brokers|futu(-.*)?|moomoo(-.*)?|tiger[-_]?open|"
+    r"binance(-.*)?|coinbase(-.*)?|kraken(-.*)?|schwab|tradier|etrade|"
+    r"robinhood|webull)$",
+    re.IGNORECASE,
+)
+
+
+def split_lines_lf(text):
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def validate_dependency_baseline(text):
+    failed = False
+    previous_package = ""
+    expectations = []
+    for lineno, raw in enumerate(split_lines_lf(text), 1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = raw.split("|")
+        if len(parts) != 2:
+            print(
+                f"error: dependency baseline line {lineno} must contain exactly one | separator",
+                file=sys.stderr,
+            )
+            failed = True
+            continue
+        pkg, deps_field = parts
+        if not PKG_RE.match(pkg):
+            print(
+                f"error: dependency baseline line {lineno} has invalid package {pkg}",
+                file=sys.stderr,
+            )
+            failed = True
+        if previous_package != "" and pkg.encode("utf-8") <= previous_package.encode("utf-8"):
+            print(
+                f"error: dependency baseline packages must be unique and sorted: {pkg}",
+                file=sys.stderr,
+            )
+            failed = True
+        previous_package = pkg
+        if deps_field.startswith(" ") or deps_field.endswith(" ") or "  " in deps_field:
+            print(
+                f"error: dependency baseline for {pkg} has invalid spacing",
+                file=sys.stderr,
+            )
+            failed = True
+        previous_dep = ""
+        for dep in deps_field.split(" "):
+            if dep == "":
+                continue
+            if dep == "m3-nsh":
+                print(
+                    f"error: {pkg} cannot accept the desktop app crate m3-nsh as a dependency",
+                    file=sys.stderr,
+                )
+                failed = True
+            elif not PKG_RE.match(dep):
+                print(
+                    f"error: dependency baseline for {pkg} has invalid dependency {dep}",
+                    file=sys.stderr,
+                )
+                failed = True
+            if previous_dep != "" and dep.encode("utf-8") <= previous_dep.encode("utf-8"):
+                print(
+                    f"error: dependencies for {pkg} must be unique and sorted: {dep}",
+                    file=sys.stderr,
+                )
+                failed = True
+            previous_dep = dep
+        expectations.append((pkg, deps_field))
+    return expectations, failed
+
+
+with open(baseline_path, "r", encoding="utf-8", errors="surrogateescape") as fh:
+    baseline_text = fh.read()
+
+expectations, invalid = validate_dependency_baseline(baseline_text)
+if invalid:
+    sys.exit(1)
+
+git_cmd = ["git"]
+if git_dir:
+    git_cmd.append(f"--git-dir={git_dir}")
+
+if (
+    subprocess.run(
+        git_cmd + ["cat-file", "-e", f"{base_ref}^{{commit}}"],
+        cwd=root,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode
+    != 0
+):
+    print(
+        f"error: Rust dependency ratchet base is not a commit: {base_ref}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+if (
+    subprocess.run(
+        git_cmd + ["cat-file", "-e", f"{base_ref}:{baseline_rel}"],
+        cwd=root,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode
+    == 0
+):
+    base_text = subprocess.check_output(
+        git_cmd + ["show", f"{base_ref}:{baseline_rel}"],
+        cwd=root,
+        text=True,
+        errors="surrogateescape",
+    )
+    base_expectations, base_invalid = validate_dependency_baseline(base_text)
+    if base_invalid:
+        sys.exit(1)
+    previous_edges = {
+        (pkg, dep)
+        for pkg, deps_field in base_expectations
+        for dep in deps_field.split(" ")
+        if dep
+    }
+    expanded = False
+    for pkg, deps_field in expectations:
+        for dep in deps_field.split(" "):
+            if dep and (pkg, dep) not in previous_edges:
+                print(
+                    f"error: Rust dependency allowance expanded: {pkg} -> {dep}",
+                    file=sys.stderr,
+                )
+                expanded = True
+    if expanded:
+        sys.exit(1)
+else:
+    print(f"Rust dependency ratchet baseline established relative to {base_ref}.")
+
+# Single `cargo metadata --locked --format-version 1` pass for all graph queries.
+meta_proc = subprocess.run(
+    ["cargo", "metadata", "--locked", "--format-version", "1"],
+    cwd=root,
+    stdout=subprocess.PIPE,
+    text=True,
+)
+if meta_proc.returncode != 0:
+    sys.exit(meta_proc.returncode)
+
+meta = json.loads(meta_proc.stdout)
+pkg_by_id = {pkg["id"]: pkg for pkg in meta["packages"]}
+resolve = meta.get("resolve") or {}
+node_by_id = {node["id"]: node for node in resolve.get("nodes", [])}
+ws_member_ids = list(meta.get("workspace_members", []))
+ws_by_name = {pkg_by_id[pkg_id]["name"]: pkg_id for pkg_id in ws_member_ids}
+
+
+def normal_dep_ids(pkg_id):
+    node = node_by_id.get(pkg_id)
+    if node is None:
+        return []
+    out = []
+    for dep in node.get("deps", []):
+        kinds = dep.get("dep_kinds")
+        if not kinds or any(kind.get("kind") is None for kind in kinds):
+            out.append(dep["pkg"])
+    return out
+
+
+def direct_m3_dependencies(pkg_name):
+    pkg_id = ws_by_name.get(pkg_name)
+    if pkg_id is None:
+        return None
+    deps = sorted(
         {
-            count = split($2, dependencies, " ")
-            for (i = 1; i <= count; i++) {
-                dependency = dependencies[i]
-                if (dependency != "" && !(($1 SUBSEP dependency) in previous)) {
-                    printf "error: Rust dependency allowance expanded: %s -> %s\n", $1, dependency > "/dev/stderr"
-                    failed = 1
-                }
-            }
+            pkg_by_id[dep_id]["name"]
+            for dep_id in normal_dep_ids(pkg_id)
+            if pkg_by_id[dep_id]["name"].startswith("m3-")
         }
-        END { exit failed }
-    ' "$base_baseline" "$BASELINE"
-else
-    printf 'Rust dependency ratchet baseline established relative to %s.\n' "$base_ref"
-fi
+    )
+    return " ".join(deps)
 
-dependency_expectations=()
-while IFS= read -r expectation; do
-    if [[ -z "$expectation" || "$expectation" == \#* ]]; then
+
+def transitive_normal_names(start_ids, include_starts=False):
+    visited = set()
+    stack = []
+    if include_starts:
+        for pkg_id in start_ids:
+            if pkg_id not in visited:
+                visited.add(pkg_id)
+                stack.append(pkg_id)
+    else:
+        for pkg_id in start_ids:
+            for dep_id in normal_dep_ids(pkg_id):
+                if dep_id not in visited:
+                    visited.add(dep_id)
+                    stack.append(dep_id)
+    while stack:
+        cur = stack.pop()
+        for dep_id in normal_dep_ids(cur):
+            if dep_id not in visited:
+                visited.add(dep_id)
+                stack.append(dep_id)
+    return sorted({pkg_by_id[pkg_id]["name"] for pkg_id in visited})
+
+
+failed = False
+
+expected_packages = sorted({pkg for pkg, _ in expectations})
+workspace_packages = sorted(ws_by_name.keys())
+if workspace_packages != expected_packages:
+    print(
+        "error: Rust architecture inventory does not cover the complete workspace",
+        file=sys.stderr,
+    )
+    print("  expected inventory:", file=sys.stderr)
+    for pkg in expected_packages:
+        print(pkg, file=sys.stderr)
+    print("  actual workspace:", file=sys.stderr)
+    for pkg in workspace_packages:
+        print(pkg, file=sys.stderr)
+    failed = True
+
+for pkg, expected in expectations:
+    actual = direct_m3_dependencies(pkg)
+    if actual is None:
+        print(
+            f"error: baseline package {pkg} not found in workspace",
+            file=sys.stderr,
+        )
+        failed = True
         continue
-    fi
-    dependency_expectations+=("$expectation")
-done < "$BASELINE"
-
-expected_packages="$({
-    for expectation in "${dependency_expectations[@]}"; do
-        printf '%s\n' "${expectation%%|*}"
-    done
-} | sort -u)"
-workspace_packages="$(
-    cargo tree --workspace --locked --depth 0 --prefix none \
-        | awk 'NF { print $1 }' \
-        | sort -u
-)"
-if [[ "$workspace_packages" != "$expected_packages" ]]; then
-    printf 'error: Rust architecture inventory does not cover the complete workspace\n' >&2
-    printf '  expected inventory:\n%s\n' "$expected_packages" >&2
-    printf '  actual workspace:\n%s\n' "$workspace_packages" >&2
-    failed=1
-fi
-
-for expectation in "${dependency_expectations[@]}"; do
-    check_dependencies "${expectation%%|*}" "${expectation#*|}"
-done
+    if actual != expected:
+        print(
+            f"error: {pkg} normal M3 workspace dependencies\n"
+            f"  expected: {expected or '<none>'}\n"
+            f"  actual:   {actual or '<none>'}",
+            file=sys.stderr,
+        )
+        failed = True
 
 # 1. Enforce m3-core has zero UI / NSH dependencies (direct or transitive).
-ui_forbidden_regex='^(nsh(-.*)?|m3-nsh|m3-cli|gpui|egui|iced|tauri|winit|ratatui)$'
-core_deps="$(transitive_dependencies m3-core)"
-if printf '%s\n' "$core_deps" | grep -E "$ui_forbidden_regex" >/dev/null 2>&1; then
-    printf 'error: m3-core must have zero UI/nsh dependencies; found:\n' >&2
-    printf '%s\n' "$core_deps" | grep -E "$ui_forbidden_regex" >&2
-    failed=1
-fi
+if "m3-core" in ws_by_name:
+    core_deps = transitive_normal_names([ws_by_name["m3-core"]], include_starts=False)
+    core_forbidden = [d for d in core_deps if UI_CORE_FORBIDDEN_RE.match(d)]
+    if core_forbidden:
+        print(
+            "error: m3-core must have zero UI/nsh dependencies; found:",
+            file=sys.stderr,
+        )
+        for dep in core_forbidden:
+            print(dep, file=sys.stderr)
+        failed = True
+else:
+    print("error: m3-core not found in workspace", file=sys.stderr)
+    failed = True
 
-if [[ -d crates/m3-core/src ]] && grep -rnE '\b(nsh_core|nsh_base|nsh_ui_sdk|nsh_ui_agent|nsh_platform_macos|m3_nsh)\b' crates/m3-core/src >&2; then
-    printf 'error: m3-core source references a forbidden UI/nsh crate\n' >&2
-    failed=1
-fi
+core_src = os.path.join(root, "crates", "m3-core", "src")
+if os.path.isdir(core_src):
+    src_hits = []
+    stack = [(core_src, "crates/m3-core/src")]
+    files = []
+    while stack:
+        cur_abs, cur_rel = stack.pop()
+        with os.scandir(cur_abs) as it:
+            for entry in it:
+                rel = f"{cur_rel}/{entry.name}"
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append((entry.path, rel))
+                elif entry.is_file(follow_symlinks=False):
+                    files.append((rel, entry.path))
+    files.sort(key=lambda item: item[0].encode("utf-8", "surrogateescape"))
+    for rel, abs_path in files:
+        with open(abs_path, "r", encoding="utf-8", errors="replace") as fh:
+            for lineno, line in enumerate(fh, 1):
+                if CORE_SRC_FORBIDDEN_RE.search(line):
+                    src_hits.append(f"{rel}:{lineno}:{line.rstrip(chr(10))}")
+    if src_hits:
+        for hit in src_hits:
+            print(hit, file=sys.stderr)
+        print(
+            "error: m3-core source references a forbidden UI/nsh crate",
+            file=sys.stderr,
+        )
+        failed = True
 
 # 2. Enforce m3-cli depends only on m3-core among workspace crates and has zero UI/NSH deps
 #    except the pure-protocol `nsh-ui-agent` crate (zero UI deps: serde/serde_json/libc only).
 #    `m3-core` stays 100% pure (zero `nsh-*` including `nsh-ui-agent`), and UI crates
 #    (`nsh-core`, `nsh-base`, `nsh-ui-sdk`, `nsh-platform-*`, `m3-nsh`, etc.) remain forbidden.
-cli_m3_deps="$(direct_m3_dependencies m3-cli)"
-if [[ "$cli_m3_deps" != "m3-core" ]]; then
-    printf 'error: m3-cli must depend only on m3-core among workspace crates (found: %s)\n' "${cli_m3_deps:-<none>}" >&2
-    failed=1
-fi
+if "m3-cli" in ws_by_name:
+    cli_m3_deps = direct_m3_dependencies("m3-cli")
+    if cli_m3_deps != "m3-core":
+        print(
+            f"error: m3-cli must depend only on m3-core among workspace crates "
+            f"(found: {cli_m3_deps or '<none>'})",
+            file=sys.stderr,
+        )
+        failed = True
 
-cli_deps="$(transitive_dependencies m3-cli)"
-cli_forbidden_deps="$(
-    printf '%s\n' "$cli_deps" \
-        | grep -v '^nsh-ui-agent$' \
-        | grep -E '^(nsh(-.*)?|m3-nsh|gpui|egui|iced|tauri|winit|ratatui)$' \
-        || true
-)"
-if [[ -n "$cli_forbidden_deps" ]]; then
-    printf 'error: m3-cli must have zero UI/nsh dependencies (only pure-protocol nsh-ui-agent is permitted); found:\n' >&2
-    printf '%s\n' "$cli_forbidden_deps" >&2
-    failed=1
-fi
+    cli_deps = transitive_normal_names([ws_by_name["m3-cli"]], include_starts=False)
+    cli_forbidden = [
+        d
+        for d in cli_deps
+        if d != "nsh-ui-agent" and UI_CLI_FORBIDDEN_RE.match(d)
+    ]
+    if cli_forbidden:
+        print(
+            "error: m3-cli must have zero UI/nsh dependencies "
+            "(only pure-protocol nsh-ui-agent is permitted); found:",
+            file=sys.stderr,
+        )
+        for dep in cli_forbidden:
+            print(dep, file=sys.stderr)
+        failed = True
+else:
+    print("error: m3-cli not found in workspace", file=sys.stderr)
+    failed = True
 
 # 3. Staged Safety Gate: zero brokerage SDK crates across the entire workspace.
-broker_forbidden_regex='^(longport(-.*)?|longbridge(-.*)?|apca|alpaca(-.*)?|ibapi|ibkr(-.*)?|interactive[-_]brokers|futu(-.*)?|moomoo(-.*)?|tiger[-_]?open|binance(-.*)?|coinbase(-.*)?|kraken(-.*)?|schwab|tradier|etrade|robinhood|webull)$'
-all_deps="$(workspace_transitive_dependencies)"
-if printf '%s\n' "$all_deps" | grep -Ei "$broker_forbidden_regex" >/dev/null 2>&1; then
-    printf 'error: Staged Safety Gate violation — forbidden brokerage SDK crate(s) found:\n' >&2
-    printf '%s\n' "$all_deps" | grep -Ei "$broker_forbidden_regex" >&2
-    failed=1
-fi
+all_deps = transitive_normal_names(ws_member_ids, include_starts=True)
+broker_forbidden = [d for d in all_deps if BROKER_FORBIDDEN_RE.match(d)]
+if broker_forbidden:
+    print(
+        "error: Staged Safety Gate violation — forbidden brokerage SDK crate(s) found:",
+        file=sys.stderr,
+    )
+    for dep in broker_forbidden:
+        print(dep, file=sys.stderr)
+    failed = True
 
-if [[ "$failed" -ne 0 ]]; then
-    exit 1
-fi
+if failed:
+    sys.exit(1)
 
-printf 'Rust architecture dependency gate passed.\n'
+print("Rust architecture dependency gate passed.")
+PY
