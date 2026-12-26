@@ -1,0 +1,26 @@
+id: rust-no-unlocked-protected-store-write
+snapshots:
+  "fn bypass_dossier_lock(paths: &WorkspacePaths, dossier: &Dossier) -> Result<()> {\n    store::write_json_atomic(&paths.dossier_path(\"AAPL\"), dossier)\n}\n":
+    labels:
+    - source: store::write_json_atomic(&paths.dossier_path("AAPL"), dossier)
+      style: primary
+      start: 86
+      end: 148
+  "fn bypass_journal_lock(paths: &WorkspacePaths, journal: &DecisionJournal) -> Result<()> {\n    store::write_json_atomic(&paths.journal_path(), journal)\n}\n":
+    labels:
+    - source: store::write_json_atomic(&paths.journal_path(), journal)
+      style: primary
+      start: 94
+      end: 150
+  "fn bypass_raw_bytes(paths: &WorkspacePaths, raw: &[u8]) -> Result<()> {\n    write_atomic(&paths.journal_path(), raw)\n}\n":
+    labels:
+    - source: write_atomic(&paths.journal_path(), raw)
+      style: primary
+      start: 76
+      end: 116
+  "fn bypass_watchlist_lock(paths: &WorkspacePaths, wl: &WatchlistFile) -> Result<()> {\n    write_json_atomic(&paths.watchlist_path(), wl)\n}\n":
+    labels:
+    - source: write_json_atomic(&paths.watchlist_path(), wl)
+      style: primary
+      start: 89
+      end: 135

@@ -96,7 +96,6 @@ impl Embedder {
         Self::local()
     }
 
-    #[allow(dead_code)]
     pub fn with_remote(base_url: String, api_key: String, model: String) -> Result<Self> {
         ensure!(!base_url.trim().is_empty(), "embedding base_url is empty");
         ensure!(!api_key.trim().is_empty(), "embedding api_key is empty");

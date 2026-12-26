@@ -49,5 +49,5 @@ M3 是芒格价值研究工作台。桌面使用 Longbridge NSH `0.10.0` 与 `ns
 
 - **常用门禁**：`just quality`（`fmt-check` + `lint` + `source-size` + `arch` + `governance-test`）、`just check`（含 `scripts/verify-xbrl-decimal.py`）、`just test`、`just deny`、`just unused-deps`、`just formal-check`（`formal/` 下模型的类型检查、固定轨迹和有界模拟）。
 - **源文件体量棘轮**：`scripts/check-rust-source-size.sh` 限制新增 `.rs` ≤ `1,500` 行；`scripts/rust-source-size-baseline.txt` 只允许缩减。
-- **Crate DAG 与安全门控棘轮**：`scripts/check-rust-architecture.sh` + `scripts/rust-dependency-baseline.txt` 强制 `m3-core` 零 UI/`nsh` 依赖、`m3-cli` 仅依赖 `m3-core`，以及全 workspace 零券商 SDK 依赖（Staged Safety Gate）。
+- **Crate DAG 与安全门控棘轮**：`scripts/check-rust-architecture.sh` + `scripts/rust-dependency-baseline.txt` 强制 `m3-core` 零 UI/`nsh` 依赖、`m3-cli` 仅依赖 `m3-core` 与纯 Rust `nsh-ui-agent`（零 UI/`nsh-core` 依赖），以及全 workspace 零券商 SDK 依赖（Staged Safety Gate）。
 - 保持 `CLAUDE.md` 为指向 `AGENTS.md` 的符号链接。

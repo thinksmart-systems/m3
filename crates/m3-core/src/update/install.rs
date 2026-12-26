@@ -408,14 +408,57 @@ fn resolve_bundle_executable(bundle_dir: &Path, candidates: &[&str]) -> Result<P
     );
 }
 
-/// Safely unpack a SHA-256-verified `.tar.gz` into `stage_dir`, verify `manifest.json` +
-/// `binary_sha256`, and smoke-test `M3.app/Contents/MacOS/{m3-nsh|m3-desktop}` (plus `m3` if bundled).
+/// Verify macOS code signature integrity (`codesign --verify --deep --strict`) on a staged
+/// `M3.app` bundle before executing any staged binary or swapping the installed bundle.
+pub(crate) fn verify_staged_bundle_codesign(staged_app: &Path) -> Result<()> {
+    let out = Command::new("codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(staged_app)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| {
+            format!(
+                "invoke `codesign --verify --deep --strict` on `{}`",
+                staged_app.display()
+            )
+        })?;
+    ensure!(
+        out.status.success(),
+        "staged bundle `{}` failed `codesign --verify --deep --strict` ({}): {}",
+        staged_app.display(),
+        out.status,
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(())
+}
+
+/// Safely unpack a SHA-256-verified `.tar.gz` into `stage_dir`, verify `manifest.json`,
+/// `binary_sha256`, and macOS `codesign --verify --deep --strict`, then smoke-test
+/// `M3.app/Contents/MacOS/{m3-nsh|m3-desktop}` (plus `m3` if bundled).
 pub fn extract_and_verify_bundle(
     archive_path: &Path,
     stage_dir: &Path,
     expected_version: &str,
     expected_channel: ReleaseChannel,
     expected_target: &str,
+) -> Result<(PathBuf, ArchiveManifest)> {
+    extract_and_verify_bundle_with_verifier(
+        archive_path,
+        stage_dir,
+        expected_version,
+        expected_channel,
+        expected_target,
+        verify_staged_bundle_codesign,
+    )
+}
+
+pub(crate) fn extract_and_verify_bundle_with_verifier(
+    archive_path: &Path,
+    stage_dir: &Path,
+    expected_version: &str,
+    expected_channel: ReleaseChannel,
+    expected_target: &str,
+    verify_codesign: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<(PathBuf, ArchiveManifest)> {
     let extract_dir = stage_dir.join("extract");
     create_private_dir(&extract_dir)?;
@@ -551,6 +594,8 @@ pub fn extract_and_verify_bundle(
         "staged binary SHA-256 mismatch: expected {}, got {actual_bin_sha}",
         archive_manifest.binary_sha256
     );
+
+    verify_codesign(&staged_app)?;
 
     smoke_test_staged_binary(&staged_bin, expected_version)?;
 

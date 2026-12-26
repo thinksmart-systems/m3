@@ -1,0 +1,54 @@
+id: rust-no-unlocked-protected-store-write
+language: rust
+severity: error
+message: "Do not call `write_json_atomic`/`write_atomic` directly on `watchlist_path()`, `journal_path()`, or `dossier_path(...)`; use the locked store wrappers in `m3_core::store` / `domain_types`."
+note: >-
+  Direct unlocked atomic writes to protected personal stores bypass per-file
+  advisory locking (`with_watchlist_lock`, `with_journal_lock`, `with_dossier_lock`),
+  re-introducing lost journal entries and wiped human_judgment sign-offs under
+  concurrent M3.app / CLI / Alan writes.
+ignores:
+  - "**/crates/m3-core/src/store/mod.rs"
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/*_test.rs"
+  - "**/*_tests.rs"
+rule:
+  all:
+    - any:
+        - pattern: write_json_atomic(&$P.watchlist_path(), $VAL)
+        - pattern: write_json_atomic(&$P.journal_path(), $VAL)
+        - pattern: write_json_atomic(&$P.dossier_path($T), $VAL)
+        - pattern: store::write_json_atomic(&$P.watchlist_path(), $VAL)
+        - pattern: store::write_json_atomic(&$P.journal_path(), $VAL)
+        - pattern: store::write_json_atomic(&$P.dossier_path($T), $VAL)
+        - pattern: write_atomic(&$P.watchlist_path(), $VAL)
+        - pattern: write_atomic(&$P.journal_path(), $VAL)
+        - pattern: write_atomic(&$P.dossier_path($T), $VAL)
+        - pattern: store::write_atomic(&$P.watchlist_path(), $VAL)
+        - pattern: store::write_atomic(&$P.journal_path(), $VAL)
+        - pattern: store::write_atomic(&$P.dossier_path($T), $VAL)
+    - not:
+        inside:
+          stopBy: end
+          any:
+            - kind: mod_item
+              follows:
+                stopBy:
+                  not:
+                    any:
+                      - kind: attribute_item
+                      - kind: line_comment
+                      - kind: block_comment
+                kind: attribute_item
+                regex: '^#\[\s*cfg\s*\(\s*test\s*\)\s*\]$'
+            - kind: function_item
+              follows:
+                stopBy:
+                  not:
+                    any:
+                      - kind: attribute_item
+                      - kind: line_comment
+                      - kind: block_comment
+                kind: attribute_item
+                regex: '^#\[\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*::)*test(?:\s*\([^)]*\))?|cfg\s*\(\s*test\s*\))\s*\]$'

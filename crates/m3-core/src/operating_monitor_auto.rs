@@ -1,6 +1,6 @@
 #![deny(clippy::float_arithmetic)]
 //! Deterministic auto-verification of disclosed financial metrics from verified workspace
-//! [`EvidenceSnapshot`](crate::evidence_snapshot::EvidenceSnapshot) files (`B4`).
+//! [`EvidenceSnapshot`] files (`B4`).
 //!
 //! Guarantees:
 //! - Only cryptographically verified workspace snapshots (`load_verified_snapshot`) are read;

@@ -1449,3 +1449,36 @@ fn mcp_report_projections_and_structured_error_codes_work() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mcp_tool_count_parity_across_catalog_and_docs() {
+    let all = tool_definitions();
+    let ro = read_only_tool_definitions();
+    let action_count = all.len() - ro.len();
+    assert_eq!(all.len(), 50, "expected 50 total MCP tools");
+    assert_eq!(ro.len(), 32, "expected 32 read-only MCP tools");
+    assert_eq!(action_count, 18, "expected 18 action MCP tools");
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    for (rel, needle) in [
+        ("README.md", "50-Tool MCP"),
+        (
+            "docs/mcp-server.md",
+            "**50 tools** (**32 read-only** + **18",
+        ),
+        (
+            "skills/m3/SKILL.md",
+            "Complete MCP Tool Catalog (`50` Tools)",
+        ),
+        ("docs/agent-interface.md", "**50** 个工具（32 个只读 + 18"),
+    ] {
+        let body = fs::read_to_string(repo_root.join(rel)).unwrap();
+        assert!(
+            body.contains(needle),
+            "{rel} drifted from MCP catalog count (missing `{needle}`)"
+        );
+    }
+}

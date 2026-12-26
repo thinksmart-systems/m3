@@ -1,6 +1,7 @@
 use super::super::report_cache::*;
 use super::super::sync::*;
 use super::super::*;
+use crate::domain_types::save_human_judgment;
 
 #[test]
 fn round13_raw_asset_resolution_rejects_broken_pointers_and_cached_quote_checks_symbol() {

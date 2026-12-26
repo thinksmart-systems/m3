@@ -1,0 +1,34 @@
+id: rust-no-unlocked-protected-store-write
+valid:
+  - |
+    fn save_safely(paths: &WorkspacePaths, wl: &WatchlistFile) -> Result<()> {
+        store::save_watchlist(paths, wl)
+    }
+  - |
+    fn save_report(paths: &WorkspacePaths, report: &MungerReport) -> Result<()> {
+        store::write_json_atomic(&paths.computed_report_path("AAPL"), report)
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn seed(paths: &WorkspacePaths, wl: &WatchlistFile) {
+            store::write_json_atomic(&paths.watchlist_path(), wl).unwrap();
+        }
+    }
+invalid:
+  - |
+    fn bypass_watchlist_lock(paths: &WorkspacePaths, wl: &WatchlistFile) -> Result<()> {
+        write_json_atomic(&paths.watchlist_path(), wl)
+    }
+  - |
+    fn bypass_journal_lock(paths: &WorkspacePaths, journal: &DecisionJournal) -> Result<()> {
+        store::write_json_atomic(&paths.journal_path(), journal)
+    }
+  - |
+    fn bypass_dossier_lock(paths: &WorkspacePaths, dossier: &Dossier) -> Result<()> {
+        store::write_json_atomic(&paths.dossier_path("AAPL"), dossier)
+    }
+  - |
+    fn bypass_raw_bytes(paths: &WorkspacePaths, raw: &[u8]) -> Result<()> {
+        write_atomic(&paths.journal_path(), raw)
+    }

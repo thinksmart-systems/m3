@@ -1,7 +1,6 @@
 use super::parse::{is_filing_stale, row_has_share_basis_mismatch};
 use super::*;
 
-#[allow(dead_code)]
 pub fn compute_quality_score(row: &UniverseRow, report: &MungerReport) -> Decimal {
     compute_quality_score_with_warnings(row, report, &report.warnings)
 }

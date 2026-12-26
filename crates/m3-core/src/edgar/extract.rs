@@ -491,12 +491,6 @@ pub(super) fn build_annual_row(
         .and_then(|s| s.parse::<i32>().ok())
         .unwrap_or(0);
 
-    let filed = [&rev.filed, &ocf.filed, &equity.filed]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .max()
-        .cloned();
-
     let provenance = vec![
         prov("revenue", &rev),
         prov("gross_profit", &gross_profit),
@@ -513,6 +507,13 @@ pub(super) fn build_annual_row(
         diluted_prov,
         prov("ending_shares", &ending_shares),
     ];
+
+    let filed = provenance
+        .iter()
+        .filter_map(|p| p.filed.as_deref())
+        .filter(|s| !s.is_empty())
+        .max()
+        .map(str::to_owned);
 
     Ok(Some(AnnualFinancials {
         fiscal_year,

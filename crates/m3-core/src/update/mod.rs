@@ -282,13 +282,42 @@ fn build_clients() -> Result<UpdaterClients> {
     Ok(UpdaterClients { manifest, download })
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn is_loopback_http_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn validate_http_url_with(
+    label: &str,
+    url: &str,
+    allow_loopback_http: bool,
+) -> Result<()> {
+    if url.starts_with("https://") {
+        return Ok(());
+    }
+    if allow_loopback_http && is_loopback_http_url(url) {
+        return Ok(());
+    }
+    bail!("{label} must use an `https://` URL (got `{url}`)");
+}
+
 #[cfg(target_os = "macos")]
 fn validate_http_url(label: &str, url: &str) -> Result<()> {
-    ensure!(
-        url.starts_with("https://") || url.starts_with("http://"),
-        "{label} must use an `http://` or `https://` URL: `{url}`"
-    );
-    Ok(())
+    let allow_loopback = cfg!(test)
+        || std::env::var("M3_UPDATER_ALLOW_LOOPBACK_HTTP")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+    validate_http_url_with(label, url, allow_loopback)
 }
 
 /// Validate parsed `ReleaseManifest` invariants.

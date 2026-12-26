@@ -37,6 +37,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--bin-dir",
     "--manifest-url",
     "--workspace",
+    "--write-policy",
     "--period",
     "--verdict",
     "--scope",
@@ -189,6 +190,7 @@ COMMANDS:
 
   Agent Integration:
     mcp               Run full-capability (or --read-only) JSON-RPC 2.0 MCP server over stdio
+    fileserver        Run framed aP FileServer over stdio exporting /mnt/m3 for standalone Alan
 
   System & Maintenance:
     storage           Inspect and clean local SEC/DuckDB/cache storage footprint
@@ -506,6 +508,30 @@ EXAMPLES:
   m3 falsification MCO remove 0
 "
         }
+        "fileserver" => {
+            "m3 fileserver — Run framed aP FileServer over stdio exporting /mnt/m3 for standalone Alan
+
+USAGE:
+  m3 fileserver [--workspace <PATH>] [--write-policy lake-query-only|drafts-and-lake-query]
+
+OPTIONS:
+  --workspace <PATH>            Override M3 workspace root (fallback order: --workspace ->
+                                ALAN_FILESERVER_DATA_DIR -> M3_APP_SUPPORT_DIR -> OS default)
+  --write-policy <POLICY>       Control write authority on /mnt/m3 (default: lake-query-only):
+                                  lake-query-only       Read-only facts + /mnt/m3/lake/query only
+                                  drafts-and-lake-query Also allows schema-validated dossier drafts
+
+NOTES:
+  - Speaks LF-delimited JSON aP frames on stdin/stdout (`alan_ap::export_file_server`).
+  - Works headlessly whether or not M3.app is running and auto-refreshes on disk changes.
+  - Structurally rejects writes to human_judgment.json, journal.json, computed/*.json,
+    understanding/*, paper_ledger.json, memos/* (`## Human Notes`), and arbitrary SQL.
+
+EXAMPLES:
+  m3 fileserver
+  m3 fileserver --workspace ~/Documents/m3-workbench --write-policy drafts-and-lake-query
+"
+        }
         "mcp" => {
             "m3 mcp — Run full-capability (or --read-only) JSON-RPC 2.0 MCP server over stdio
 
@@ -519,7 +545,7 @@ OPTIONS:
 NOTES:
   - Reads line-delimited JSON-RPC 2.0 requests from stdin and writes responses to stdout.
   - All diagnostics go to stderr only; stdout carries JSON-RPC frames exclusively.
-  - Default mode exposes 40 tools (24 read-only + 16 controlled action/Alan/desktop tools)
+  - Default mode exposes 50 tools (32 read-only + 18 controlled action/Alan/desktop tools)
     with accurate MCP annotations (`readOnlyHint`, `destructiveHint: false`).
   - Never mutates `human_judgment` (except explicit `m3_falsification_update`), never auto-signs
     `feynman_checked_at`, never overwrites `## Human Notes`, and never deletes `personal_workbench`.

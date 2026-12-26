@@ -9,7 +9,7 @@ use crate::theme::*;
 use crate::views::backup_restore_panel;
 use m3_core::app_config;
 use m3_core::i18n::UiLang;
-use m3_core::storage::{self, CleanupPolicy, StorageCategory};
+use m3_core::storage::{self, StorageCategory};
 use nsh_core::prelude::*;
 
 pub(super) fn render_mcp_card(store: AppStore) -> View {
@@ -425,11 +425,12 @@ pub(super) fn render_storage_card(store: AppStore) -> View {
                         view().w(px(48.0))
                     }
                 } else {
-                    let (label, fg) = match cat.policy {
-                        CleanupPolicy::BlockedMixedData => (l.t("暂禁清理", "Disabled"), GOLD_FG),
-                        _ => (l.t("受保护", "Protected"), INK_MUTED),
-                    };
-                    badge_pill(label.to_owned(), fg, SLATE_BG, SLATE_BORDER)
+                    badge_pill(
+                        l.t("受保护", "Protected").to_owned(),
+                        INK_MUTED,
+                        SLATE_BG,
+                        SLATE_BORDER,
+                    )
                 };
 
                 let mut row = view()

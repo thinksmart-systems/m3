@@ -960,6 +960,7 @@ mod unix_peer_cred {
 
     unsafe extern "C" {
         fn geteuid() -> u32;
+        fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
         #[cfg(any(
             target_os = "macos",
             target_os = "ios",
@@ -1040,6 +1041,64 @@ mod unix_peer_cred {
             false
         }
     }
+    struct RegisteredExitFile {
+        path: std::path::PathBuf,
+        dev: u64,
+        ino: u64,
+    }
+
+    static EXIT_FILES: std::sync::OnceLock<std::sync::Mutex<Vec<RegisteredExitFile>>> =
+        std::sync::OnceLock::new();
+    static EXIT_HOOK_INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+    extern "C" fn unlink_registered_files_at_exit() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let Some(lock) = EXIT_FILES.get() else {
+            return;
+        };
+        let Ok(entries) = lock.try_lock() else {
+            return;
+        };
+        for entry in entries.iter() {
+            if let Ok(meta) = std::fs::symlink_metadata(&entry.path)
+                && meta.file_type().is_file()
+                && meta.dev() == entry.dev
+                && meta.ino() == entry.ino
+            {
+                let _ = std::fs::remove_file(&entry.path);
+            }
+        }
+    }
+
+    pub(super) fn register_process_exit_file_cleanup(
+        path: &std::path::Path,
+    ) -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Path is not a regular file: {}", path.display()),
+            ));
+        }
+        let lock = EXIT_FILES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        EXIT_HOOK_INSTALLED.get_or_init(|| {
+            // SAFETY: `unlink_registered_files_at_exit` has `"C"` ABI, takes no args, and
+            // performs only `try_lock` + non-panicking `symlink_metadata`/`remove_file` calls.
+            unsafe {
+                let _ = atexit(unlink_registered_files_at_exit);
+            }
+        });
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(RegisteredExitFile {
+            path: path.to_path_buf(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        });
+        Ok(())
+    }
 }
 
 /// Verifies that the connected Unix domain socket peer runs under the same effective UID
@@ -1047,6 +1106,13 @@ mod unix_peer_cred {
 #[cfg(unix)]
 pub(crate) fn verify_peer_same_uid(stream: &std::os::unix::net::UnixStream) -> bool {
     unix_peer_cred::verify_peer_same_uid(stream)
+}
+
+/// Registers an already-written regular file (such as `app.json`) for `(dev, ino)`-verified
+/// unlink on normal process exit.
+#[cfg(unix)]
+pub(crate) fn register_process_exit_file_cleanup(path: &std::path::Path) -> std::io::Result<()> {
+    unix_peer_cred::register_process_exit_file_cleanup(path)
 }
 
 #[cfg(test)]

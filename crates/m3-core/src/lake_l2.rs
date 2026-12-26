@@ -268,7 +268,6 @@ impl LakeDb {
     }
 
     /// Rebuilds and persists `workbench/themes.json` from the lakehouse while preserving `user_notes`.
-    #[allow(dead_code)]
     pub fn sync_and_load_themes(&self, paths: &WorkspacePaths) -> Result<ThemesFile> {
         budget::sync_themes_from_lake(paths, self)
     }

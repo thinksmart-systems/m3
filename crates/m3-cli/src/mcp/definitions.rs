@@ -73,7 +73,7 @@ pub(super) fn empty_object_schema() -> Value {
     })
 }
 
-/// Return the canonical list of 40 full-capability M3 MCP tool definitions (24 read-only + 16 controlled action/Alan/desktop tools).
+/// Return the canonical list of 50 full-capability M3 MCP tool definitions (32 read-only + 18 controlled action/Alan/desktop tools).
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         tool_def(

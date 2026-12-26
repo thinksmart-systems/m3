@@ -1,6 +1,6 @@
 ---
 name: m3
-description: Connect to Project M3's v0.6.5 local-first Munger value-investing workbench via the full-capability `m3 mcp` server (40 tools, or 24 with `--read-only`), `m3` JSON CLI (`m3 alan`, `m3 app`, `m3 doctor`), or live `M3.app` desktop control IPC. Use when screening US equities in DuckDB/Parquet, inspecting deterministic SEC EDGAR XBRL reports, running scoped Alan interrogations or Socratic Feynman rounds, driving the M3 desktop canvas, or managing watchlist/journal/briefing workflows under Munger and human-sovereignty guardrails.
+description: Connect to Project M3's v0.6.5 local-first Munger value-investing workbench via the full-capability `m3 mcp` server (50 tools, or 32 with `--read-only`), `m3` JSON CLI (`m3 alan`, `m3 app`, `m3 doctor`, `m3 fileserver`), or live `M3.app` desktop control IPC. Use when screening US equities in DuckDB/Parquet, inspecting deterministic SEC EDGAR XBRL reports, running scoped Alan interrogations or Socratic Feynman rounds, driving the M3 desktop canvas, or managing watchlist/journal/briefing workflows under Munger and human-sovereignty guardrails.
 ---
 
 # Project M3 Skill (`v0.6.5`)
@@ -25,11 +25,11 @@ Use this skill when interacting with a local **Project M3** (`m3`) value-investi
 
 ---
 
-## 2. Connecting via `m3 mcp` (40 Tools Default, `--read-only` Optional)
+## 2. Connecting via `m3 mcp` (50 Tools Default, `--read-only` Optional)
 
 `m3 mcp` runs a dependency-free, line-delimited JSON-RPC 2.0 server over `stdio`.
-- **Default mode**: Exposes all **40** tools (**24 read-only** + **16 controlled action, Alan, and desktop-control tools**), every one carrying `destructiveHint: false` and accurate `readOnlyHint`.
-- **`--read-only` mode**: Filters `tools/list` to the **24** `readOnlyHint: true` tools and rejects write/action `tools/call` requests with JSON-RPC `-32602`.
+- **Default mode**: Exposes all **50** tools (**32 read-only** + **18 controlled action, Alan, and desktop-control tools**), every one carrying `destructiveHint: false` and accurate `readOnlyHint`.
+- **`--read-only` mode**: Filters `tools/list` to the **32** `readOnlyHint: true` tools and rejects write/action `tools/call` requests with JSON-RPC `-32602`.
 
 Make sure `m3` is installed (`~/.local/bin/m3` or on `PATH`), or invoke it via `cargo run -q -p m3-cli -- mcp`. Optionally pass `--workspace <PATH>` or set `M3_REPO_ROOT=<PATH>`.
 
@@ -77,9 +77,9 @@ args = ["mcp"]
 
 ---
 
-## 3. Complete MCP Tool Catalog (`40` Tools)
+## 3. Complete MCP Tool Catalog (`50` Tools)
 
-### Read-Only Tools (`24`, `readOnlyHint: true`)
+### Read-Only Tools (`32`, `readOnlyHint: true`)
 
 | Tool | Purpose | Key Arguments |
 | :--- | :--- | :--- |

@@ -168,81 +168,85 @@ pub fn starter_pack_entries() -> Vec<CompanyEntry> {
 /// Existing user entries in `watchlist.json` (matched case-insensitively by ticker)
 /// and existing dossier files are never overwritten.
 pub fn apply_starter_pack(paths: &WorkspacePaths) -> Result<StarterPackReport> {
-    let watchlist_path = paths.watchlist_path();
-    let (mut wl, watchlist_was_missing) = match fs::symlink_metadata(&watchlist_path) {
-        Ok(_) => (store::load_watchlist(paths)?, false),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (
-            WatchlistFile {
-                schema_version: 1,
-                benchmark_symbol: "^GSPC".to_owned(),
-                default_target_return_pct: Decimal::from(10),
-                companies: Vec::new(),
-            },
-            true,
-        ),
-        Err(err) => {
-            return Err(err)
-                .with_context(|| format!("inspect watchlist `{}`", watchlist_path.display()));
-        }
-    };
-
     let entries = starter_pack_entries();
     let total_starters = entries.len();
-    let mut added_tickers = Vec::new();
-    let mut skipped_existing_tickers = Vec::new();
-    let mut added_entries = Vec::new();
+    let (added_tickers, skipped_existing_tickers, added_entries, watchlist_total) =
+        store::with_watchlist_lock(paths, || {
+            let watchlist_path = paths.watchlist_path();
+            let (mut wl, watchlist_was_missing) = match fs::symlink_metadata(&watchlist_path) {
+                Ok(_) => (store::load_watchlist(paths)?, false),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (
+                    WatchlistFile {
+                        schema_version: 1,
+                        benchmark_symbol: "^GSPC".to_owned(),
+                        default_target_return_pct: Decimal::from(10),
+                        companies: Vec::new(),
+                    },
+                    true,
+                ),
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("inspect watchlist `{}`", watchlist_path.display())
+                    });
+                }
+            };
 
-    for entry in entries {
-        let already_exists = wl
-            .companies
-            .iter()
-            .any(|existing| existing.ticker.eq_ignore_ascii_case(&entry.ticker));
-        if already_exists {
-            skipped_existing_tickers.push(entry.ticker);
-        } else {
-            added_tickers.push(entry.ticker.clone());
-            added_entries.push(entry.clone());
-            wl.companies.push(entry);
-        }
-    }
+            let mut added_tickers = Vec::new();
+            let mut skipped_existing_tickers = Vec::new();
+            let mut added_entries = Vec::new();
 
-    if watchlist_was_missing || !added_tickers.is_empty() {
-        store::save_watchlist(paths, &wl)?;
-    }
+            for entry in entries {
+                let already_exists = wl
+                    .companies
+                    .iter()
+                    .any(|existing| existing.ticker.eq_ignore_ascii_case(&entry.ticker));
+                if already_exists {
+                    skipped_existing_tickers.push(entry.ticker);
+                } else {
+                    added_tickers.push(entry.ticker.clone());
+                    added_entries.push(entry.clone());
+                    wl.companies.push(entry);
+                }
+            }
+
+            if watchlist_was_missing || !added_tickers.is_empty() {
+                store::save_watchlist_unlocked(paths, &wl)?;
+            }
+            Ok((
+                added_tickers,
+                skipped_existing_tickers,
+                added_entries,
+                wl.companies.len(),
+            ))
+        })?;
 
     let today = store::civil_today_iso();
     for entry in &added_entries {
-        let dossier_path = paths.dossier_path(&entry.ticker);
-        if matches!(
-            fs::symlink_metadata(&dossier_path),
-            Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
-        ) {
-            let skeleton = Dossier::from_draft_and_preserved_judgment(
-                1,
-                entry.ticker.clone(),
-                entry.name.clone(),
-                today.clone(),
-                "agent_draft".to_owned(),
-                "待运行 Alan 审讯工作流生成三句话商业逻辑。".to_owned(),
-                Latticework {
-                    microeconomics: "待补充".to_owned(),
-                    ecology: "待补充".to_owned(),
-                    psychology_incentives: "待补充".to_owned(),
-                    capital_allocation: "待补充".to_owned(),
-                },
-                Vec::new(),
-                Vec::new(),
-                HumanJudgment::pending(),
-            );
-            store::write_json_atomic(&dossier_path, &skeleton)?;
-        }
+        let skeleton = Dossier::from_draft_and_preserved_judgment(
+            1,
+            entry.ticker.clone(),
+            entry.name.clone(),
+            today.clone(),
+            "agent_draft".to_owned(),
+            "待运行 Alan 审讯工作流生成三句话商业逻辑。".to_owned(),
+            Latticework {
+                microeconomics: "待补充".to_owned(),
+                ecology: "待补充".to_owned(),
+                psychology_incentives: "待补充".to_owned(),
+                capital_allocation: "待补充".to_owned(),
+            },
+            Vec::new(),
+            Vec::new(),
+            HumanJudgment::pending(),
+        );
+        let _ = store::save_dossier_skeleton_if_missing(paths, &skeleton)?;
     }
 
     Ok(StarterPackReport {
         total_starters,
         added_tickers,
         skipped_existing_tickers,
-        watchlist_total: wl.companies.len(),
+        watchlist_total,
     })
 }
 

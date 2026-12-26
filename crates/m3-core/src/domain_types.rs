@@ -746,13 +746,15 @@ fn normalize_metrics(metrics: Vec<String>) -> Vec<String> {
 /// `Dossier.human_judgment` verbatim.
 ///
 /// This is the canonical write boundary for Alan / agent interrogation drafts: even if an existing
-/// dossier already has human-confirmed judgment, calling `save_ai_draft` can never alter or clear
-/// `human_judgment`.
+/// dossier already has human-confirmed judgment, calling `save_ai_draft` acquires the per-dossier
+/// advisory lock across read-merge-write and can never alter or clear `human_judgment`.
 pub fn save_ai_draft(paths: &WorkspacePaths, draft: &DossierDraftUpdate) -> Result<Dossier> {
-    let existing = store::load_dossier(paths, draft.ticker.as_str())?;
-    let merged = draft.apply_to(existing);
-    store::save_dossier(paths, &merged)?;
-    Ok(merged)
+    store::with_dossier_lock(paths, draft.ticker.as_str(), || {
+        let existing = store::load_dossier(paths, draft.ticker.as_str())?;
+        let merged = draft.apply_to(existing);
+        store::save_dossier_unlocked(paths, &merged)?;
+        Ok(merged)
+    })
 }
 
 /// Persists an explicitly confirmed [`HumanJudgmentConfirmation`] for `ticker` atomically without
@@ -763,17 +765,19 @@ pub fn save_human_judgment(
     ticker: &Ticker,
     confirmation: &HumanJudgmentConfirmation,
 ) -> Result<Dossier> {
-    let mut dossier = store::load_or_init_dossier(paths, ticker.as_str())?;
     let snapshot_id = if confirmation.judgment().evidence_snapshot_id.is_none() {
         crate::evidence_snapshot::capture_evidence_snapshot_for_ticker(paths, ticker.as_str())?
             .map(|snap| snap.snapshot_id)
     } else {
         None
     };
-    dossier.apply_confirmed_judgment_with_snapshot(confirmation, snapshot_id);
-    dossier.updated_at = store::civil_today_iso();
-    store::save_dossier(paths, &dossier)?;
-    Ok(dossier)
+    store::with_dossier_lock(paths, ticker.as_str(), || {
+        let mut dossier = store::load_or_init_dossier(paths, ticker.as_str())?;
+        dossier.apply_confirmed_judgment_with_snapshot(confirmation, snapshot_id);
+        dossier.updated_at = store::civil_today_iso();
+        store::save_dossier_unlocked(paths, &dossier)?;
+        Ok(dossier)
+    })
 }
 
 /// Loads an existing dossier for a validated [`Ticker`].

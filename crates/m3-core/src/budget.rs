@@ -17,9 +17,7 @@ use crate::latent::{cosine_similarity, decode_embedding_json, l2_normalize};
 use crate::model::{serde_decimal, serde_decimal_opt};
 use crate::store::{self, WorkspacePaths};
 
-#[allow(dead_code)]
 pub const BUDGET_SCHEMA_VERSION: u32 = 1;
-#[allow(dead_code)]
 pub const THEMES_SCHEMA_VERSION: u32 = 1;
 
 fn default_schema_version() -> u32 {

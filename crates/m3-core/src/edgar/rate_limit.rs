@@ -261,27 +261,34 @@ mod tests {
 
     #[test]
     fn queued_acquire_rechecks_cooldown_recorded_while_sleeping() {
-        use std::sync::Arc;
+        use std::sync::{Arc, Barrier};
 
-        let limiter = Arc::new(SecRateLimiter::new(Duration::from_millis(40)));
-        // Consume the initial immediate slot so the next caller sleeps for 40ms.
+        // Use a wide initial spacing window (250ms) so loaded CI runners never let
+        // the waiter finish its initial sleep before the main thread records the 429 cooldown.
+        let limiter = Arc::new(SecRateLimiter::new(Duration::from_millis(250)));
+        // Consume the initial immediate slot so the next caller sleeps for 250ms.
         limiter.acquire();
 
+        let barrier = Arc::new(Barrier::new(2));
         let limiter_bg = Arc::clone(&limiter);
-        let start = Instant::now();
+        let barrier_bg = Arc::clone(&barrier);
         let waiter = thread::spawn(move || {
+            barrier_bg.wait();
             limiter_bg.acquire();
-            start.elapsed()
+            Instant::now()
         });
 
-        // While the waiter is sleeping for the 40ms spacing slot, record a 120ms 429 cooldown.
-        thread::sleep(Duration::from_millis(15));
-        limiter.defer_at_least(Duration::from_millis(120));
+        barrier.wait();
+        // While the waiter is sleeping for the 250ms spacing slot, record a 500ms 429 cooldown.
+        thread::sleep(Duration::from_millis(20));
+        let cooldown_started = Instant::now();
+        limiter.defer_at_least(Duration::from_millis(500));
 
-        let elapsed = waiter.join().expect("waiter thread must not panic");
+        let completed_at = waiter.join().expect("waiter thread must not panic");
+        let after_cooldown = completed_at.saturating_duration_since(cooldown_started);
         assert!(
-            elapsed >= Duration::from_millis(125),
-            "queued acquire must respect 120ms cooldown added while sleeping, returned after {elapsed:?}"
+            after_cooldown >= Duration::from_millis(450),
+            "queued acquire must respect 500ms cooldown added while sleeping, returned {after_cooldown:?} after cooldown start"
         );
     }
 }

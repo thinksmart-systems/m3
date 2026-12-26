@@ -1,7 +1,8 @@
 #[cfg(target_os = "macos")]
 use super::install::{
     ArchiveManifest, SameFsStagingDir, atomic_swap_app_bundle_with_receipt_dir, encode_lower_hex,
-    extract_and_verify_bundle, preflight_install_targets, resolve_target_app_bundle,
+    extract_and_verify_bundle, extract_and_verify_bundle_with_verifier, preflight_install_targets,
+    resolve_target_app_bundle,
 };
 use super::passive_check::{
     LastCheckCache, PASSIVE_CHECK_TTL_BETA_SECS, PASSIVE_CHECK_TTL_STABLE_SECS,
@@ -299,14 +300,21 @@ fn end_to_end_extract_smoke_test_and_atomic_swap_with_cli_symlink() {
     }
 
     let staging = SameFsStagingDir::create_in(&app_dir).unwrap();
-    let (staged_app, parsed_manifest) = extract_and_verify_bundle(
+    let mut codesign_checked = false;
+    let (staged_app, parsed_manifest) = extract_and_verify_bundle_with_verifier(
         &archive_path,
         staging.path(),
         "9.9.9",
         ReleaseChannel::Beta,
         "aarch64-apple-darwin",
+        |bundle| {
+            assert!(bundle.ends_with("M3.app"));
+            codesign_checked = true;
+            Ok(())
+        },
     )
     .unwrap();
+    assert!(codesign_checked);
     assert_eq!(parsed_manifest.commit, "deadbee");
 
     fs::create_dir_all(&support_dir).unwrap();
@@ -399,12 +407,13 @@ fn extract_and_swap_supports_legacy_m3_desktop_archive_for_rollback() {
     }
 
     let staging = SameFsStagingDir::create_in(&app_dir).unwrap();
-    let (staged_app, _) = extract_and_verify_bundle(
+    let (staged_app, _) = extract_and_verify_bundle_with_verifier(
         &archive_path,
         staging.path(),
         "0.3.0",
         ReleaseChannel::Stable,
         "aarch64-apple-darwin",
+        |_| Ok(()),
     )
     .unwrap();
     let target_app = app_dir.join("M3.app");
@@ -552,4 +561,108 @@ fn default_manifest_url_builds_public_release_endpoints() {
             "https://github.com/thinksmart-systems/m3/releases/download/v0.4.2/latest.json"
         );
     }
+}
+
+#[test]
+fn updater_url_validation_requires_https_in_production_and_restricts_loopback() {
+    assert!(
+        super::validate_http_url_with("manifest", "https://github.com/org/m3/latest.json", false)
+            .is_ok()
+    );
+    assert!(
+        super::validate_http_url_with("manifest", "http://github.com/org/m3/latest.json", false)
+            .is_err()
+    );
+    assert!(
+        super::validate_http_url_with("manifest", "http://github.com/org/m3/latest.json", true)
+            .is_err()
+    );
+    assert!(
+        super::validate_http_url_with("manifest", "http://127.0.0.1:8080/latest.json", false)
+            .is_err()
+    );
+    assert!(
+        super::validate_http_url_with("manifest", "http://127.0.0.1:8080/latest.json", true)
+            .is_ok()
+    );
+    assert!(
+        super::validate_http_url_with("manifest", "http://localhost:8080/latest.json", true)
+            .is_ok()
+    );
+    assert!(
+        super::validate_http_url_with("manifest", "http://[::1]:8080/latest.json", true).is_ok()
+    );
+    assert!(
+        super::validate_http_url_with("manifest", "http://127.0.0.1.evil.com/latest.json", true)
+            .is_err()
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn extract_rejects_unsigned_bundle_before_executing_staged_binary() {
+    let dir = make_temp_dir("unsigned-reject");
+    let marker = dir.join("smoke-ran.marker");
+    let app_script_body = format!(
+        "#!/bin/sh\ntouch '{}'\necho \"m3 9.9.9\"\nexit 0\n",
+        marker.display()
+    )
+    .into_bytes();
+    let bin_sha = encode_lower_hex(&Sha256::digest(&app_script_body));
+    let plist_body = b"<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>m3-nsh</string><key>CFBundleShortVersionString</key><string>9.9.9</string></dict></plist>";
+    let archive_manifest = ArchiveManifest {
+        schema_version: 1,
+        version: "9.9.9".to_string(),
+        channel: "stable".to_string(),
+        target: "aarch64-apple-darwin".to_string(),
+        commit: "deadbee".to_string(),
+        bundle_id: "systems.thinksmart.m3".to_string(),
+        binary_sha256: bin_sha,
+        signed: true,
+        notarized: true,
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&archive_manifest).unwrap();
+
+    let archive_path = dir.join("unsigned-m3.tar.gz");
+    {
+        let file = fs::File::create(&archive_path).unwrap();
+        let enc = GzEncoder::new(file, Compression::default());
+        let mut tar = Builder::new(enc);
+        for (rel, bytes, mode) in [
+            (
+                "M3.app/Contents/MacOS/m3-nsh",
+                app_script_body.as_slice(),
+                0o755,
+            ),
+            ("M3.app/Contents/Info.plist", &plist_body[..], 0o644),
+            ("manifest.json", &manifest_bytes[..], 0o644),
+        ] {
+            let mut header = Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(mode);
+            header.set_cksum();
+            tar.append_data(&mut header, rel, bytes).unwrap();
+        }
+        tar.finish().unwrap();
+    }
+
+    let staging = SameFsStagingDir::create_in(&dir).unwrap();
+    let err = extract_and_verify_bundle(
+        &archive_path,
+        staging.path(),
+        "9.9.9",
+        ReleaseChannel::Stable,
+        "aarch64-apple-darwin",
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("codesign"),
+        "expected codesign rejection, got: {err:#}"
+    );
+    assert!(
+        !marker.exists(),
+        "staged binary must NEVER execute when codesign verification fails"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

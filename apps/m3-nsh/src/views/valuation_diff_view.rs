@@ -1,6 +1,6 @@
 //! P3 Valuation Revision Diff Explanation (`v{prev} -> v{curr}`).
 //!
-//! When a company has at least two saved [`ValuationPlanVersion`]s, renders a side-by-side
+//! When a company has at least two saved [`m3_core::valuation_plan::ValuationPlanVersion`]s, renders a side-by-side
 //! deterministic `Decimal` explanation of:
 //! 1. Prior version's reference price & inputs (e.g. `3 × 15 = 45` + bound snapshot/judgment)
 //! 2. What assumption/fact changed (`3 -> 2` + revision source/reason)

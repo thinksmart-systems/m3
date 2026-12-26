@@ -75,13 +75,20 @@ formal-check:
         quint run --backend=typescript --max-steps=50 --max-samples=500 --invariant=safety_invariant --verbosity=1 "$spec"
     done
 
-# Check Rust AST invariants with ast-grep (falls back to npx @ast-grep/cli)
+# Verify rustdoc builds cleanly with warnings denied
+doc-check:
+    RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+
+# Check Rust AST invariants with ast-grep (falls back to sg or npx @ast-grep/cli)
 ast-check:
     #!/usr/bin/env bash
     set -euo pipefail
     if command -v ast-grep >/dev/null 2>&1; then
         ast-grep test -c ast-grep/sgconfig.yml
         ast-grep scan -c ast-grep/sgconfig.yml crates apps
+    elif command -v sg >/dev/null 2>&1 && sg --version 2>/dev/null | grep -qi "ast-grep"; then
+        sg test -c ast-grep/sgconfig.yml
+        sg scan -c ast-grep/sgconfig.yml crates apps
     elif command -v npx >/dev/null 2>&1; then
         npx -y --package @ast-grep/cli ast-grep test -c ast-grep/sgconfig.yml
         npx -y --package @ast-grep/cli ast-grep scan -c ast-grep/sgconfig.yml crates apps
@@ -91,7 +98,7 @@ ast-check:
     fi
 
 # Canonical non-mutating quality gate
-quality: fmt-check lint source-size arch governance-test
+quality: fmt-check lint source-size arch governance-test doc-check ast-check
 
 # Install repository-managed git hooks
 hooks-install:
