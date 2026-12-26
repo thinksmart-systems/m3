@@ -67,10 +67,7 @@ impl LakeDb {
                 return Ok(true);
             }
         }
-        if !crate::proactive::has_proactive_tables(&self.conn)? {
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(!crate::proactive::has_proactive_tables(&self.conn)?)
     }
 
     pub fn ensure_schema(&self, paths: &WorkspacePaths) -> Result<()> {

@@ -59,7 +59,7 @@ curl -fsSL https://m3.thinksmart.systems/install.sh | bash -s -- --channel beta
   - **L0 全美股湖仓**：批量解析 SEC EDGAR `submissions.zip` 与 `companyfacts.zip`，生成不可变 ZSTD Parquet 代际目录与嵌入式 `m3.duckdb`，支持亚秒级筛选与同 SIC 行业分位对照。
   - **L1 事件收件箱与混合检索**：零 Token 监控 `8-K`、`10-K`、`10-Q` 与新闻 RSS，内置本地 256 维余弦 + BM25 混合检索（`search_similar`）与逐字原文证据卡片。
   - **L1.5 & L2 统一 Alan 工作区**：仅针对 `WATCH + IN` 公司的财报哨兵、平静的日报/周报、四视角对抗深研、三轮苏格拉底费曼教练，以及带上下文锁定与内联确定性证据卡的双画布工作区（`Closed | Split | Immersive`）。
-- **macOS 原生桌面工作台（`apps/m3-nsh`）**：基于 Rust 与 Longbridge NSH `0.9.0`，烟熏黑玻璃外观、中英双语即时切换、`WATCH → IN → OUT → TOO HARD` 能力圈、行业研究工作台、Canvas K 线与 ROIC 散点图、`⌘K` 命令面板、菜单栏常驻、存储管理器与本地 `control.sock` IPC。
+- **macOS 原生桌面工作台（`apps/m3-nsh`）**：基于 Rust 与 Longbridge NSH `0.11.0`（`nsh-ui-sdk v0.19.0`），烟熏黑玻璃外观、中英双语即时切换、`WATCH → IN → OUT → TOO HARD` 能力圈、行业研究工作台、Canvas K 线与 ROIC 散点图、`⌘K` 命令面板、菜单栏常驻、存储管理器与本地 `control.sock` IPC。
 - **Agent 原生 CLI（`m3`）与 40 工具 MCP 服务（`m3 mcp`）**：全流程 schema-v1 结构化 JSON（终端自动缩进，管道单行输出），内置零额外依赖的 stdio MCP 服务（默认开放全部 `40` 个工具，`--read-only` 严格收敛至 `24` 个只读工具）。
 
 ---
@@ -108,7 +108,7 @@ Codex（`~/.codex/config.toml`）、Cursor 与 Antigravity 的配置方式详见
 | :--- | :--- |
 | [`crates/m3-core`](./crates/m3-core) | 零 UI 确定性核心：SEC EDGAR 同步、`rust_decimal` 会计核算、`L0`/`L1`/`L1.5`/`L2` 湖仓、财报哨兵、费曼教练、行业工作台、存储管理、i18n 与自更新引擎 |
 | [`crates/m3-cli`](./crates/m3-cli) | 结构化 schema-v1 JSON CLI（`m3`）与 40 工具 stdio MCP 服务（`m3 mcp`） |
-| [`apps/m3-nsh`](./apps/m3-nsh) | 基于 Longbridge NSH `0.9.0` 的原生 macOS 桌面应用（`M3.app`），含 `control.sock` IPC |
+| [`apps/m3-nsh`](./apps/m3-nsh) | 基于 Longbridge NSH `0.11.0`（`nsh-ui-sdk v0.19.0`）的原生 macOS 桌面应用（`M3.app`），含 `control.sock` IPC |
 | [`website`](./website) | 双语金融报纸风格官网与交互式界面预览（`m3.thinksmart.systems`，Solid 2 + Vite 8 + Cloudflare Workers） |
 | [`skills`](./skills) | 官方 Agent Skills（`m3`、`m3-qa`） |
 | [`docs`](./docs) | 架构说明、MCP/CLI 契约、芒格人机工作流及预登记量化实验复盘 |
@@ -124,7 +124,7 @@ Codex（`~/.codex/config.toml`）、Cursor 与 Antigravity 的配置方式详见
 
 ## 本地开发
 
-需要 macOS Apple Silicon（`aarch64-apple-darwin`）、Rust `1.99.1`（含 `rustfmt`、`clippy`）以及 `Node.js` + `pnpm`（仅 `website/` 需要）：
+需要 macOS Apple Silicon（`aarch64-apple-darwin`）、Rust `1.101.0`（含 `rustfmt`、`clippy`）以及 `Node.js` + `pnpm`（仅 `website/` 需要）：
 
 ```bash
 # 格式与零警告静态检查（CI 强制要求生产代码零 .unwrap()/.expect()）

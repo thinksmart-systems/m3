@@ -63,10 +63,7 @@ pub(crate) fn is_issuer_coverage_regression(
     {
         return true;
     }
-    if prev_has_ttm && !new_has_ttm && new_latest_filing_end.is_none() {
-        return true;
-    }
-    false
+    prev_has_ttm && !new_has_ttm && new_latest_filing_end.is_none()
 }
 
 pub(super) fn strike_freshness_bounds(as_of_ms: u64) -> (String, u64, u64) {

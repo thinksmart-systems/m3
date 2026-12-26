@@ -1,6 +1,6 @@
 # Agent 接口：Munger Workbench 数据与 CLI 契约
 
-人类使用 Longbridge NSH `0.10.0`（`nsh-ui-sdk v0.17.0`）原生桌面窗口（`m3 start [--background]`、`open apps/m3-nsh/artifacts/M3.app` 或 `/Applications/M3.app`）浏览、调参和记录判断；Alan / 外部 Agent 可通过 `m3` CLI（`~/.local/bin/m3`、`apps/m3-nsh/m3` 或 `cargo run -p m3-cli --`）、全能力或只读 MCP 服务器（`m3 mcp`，见 [docs/mcp-server.md](mcp-server.md) 与第一方 Agent Skill [skills/m3/SKILL.md](../skills/m3/SKILL.md)），以及可选的桌面控制 IPC（`m3 app snapshot|query|act` / `control.sock`，覆盖全部 24 个 `nsh-agent/0.3` 语义控件）与本地工作台协作，**日常研究不依赖屏幕截图或脆弱的坐标点击**（`m3 app screenshot` 仅在需要视觉核查 UI 时使用）。
+人类使用 Longbridge NSH `0.11.0`（`nsh-ui-sdk v0.19.0`）原生桌面窗口（`m3 start [--background]`、`open apps/m3-nsh/artifacts/M3.app` 或 `/Applications/M3.app`）浏览、调参和记录判断；Alan / 外部 Agent 可通过 `m3` CLI（`~/.local/bin/m3`、`apps/m3-nsh/m3` 或 `cargo run -p m3-cli --`）、全能力或只读 MCP 服务器（`m3 mcp`，见 [docs/mcp-server.md](mcp-server.md) 与第一方 Agent Skill [skills/m3/SKILL.md](../skills/m3/SKILL.md)），以及可选的桌面控制 IPC（`m3 app snapshot|query|act` / `control.sock`，覆盖全部 24 个 `nsh-agent/0.3` 语义控件）与本地工作台协作，**日常研究不依赖屏幕截图或脆弱的坐标点击**（`m3 app screenshot` 仅在需要视觉核查 UI 时使用）。
 
 ## 1. CLI 命令一览
 
