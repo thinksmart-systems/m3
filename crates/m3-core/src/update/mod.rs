@@ -65,7 +65,7 @@ use anyhow::Context as _;
 use anyhow::{Result, bail, ensure};
 #[cfg(target_os = "macos")]
 use install::{
-    InstallLock, SameFsStagingDir, atomic_swap_app_bundle, encode_lower_hex,
+    InstallLock, SameFsStagingDir, atomic_swap_app_bundle_with_commit, encode_lower_hex,
     extract_and_verify_bundle, is_valid_sha256_hex, preflight_install_targets,
     resolve_cli_link_path, resolve_target_app_bundle,
 };
@@ -87,11 +87,11 @@ use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+use semver::current_target_triple;
 #[cfg(any(target_os = "macos", test))]
 use semver::display_tag;
-#[cfg(target_os = "macos")]
-use semver::{current_target_triple, is_newer_version};
-use semver::{normalize_version_str, parse_semver};
+use semver::{is_newer_version, normalize_version_str, parse_semver};
 
 /// Default GitHub owner/repo hosting public M3 releases.
 pub const DEFAULT_GITHUB_REPO: &str = "thinksmart-systems/m3";
@@ -148,6 +148,10 @@ pub struct ReleaseManifest {
     pub tag: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted_from: Option<String>,
     #[serde(default)]
     pub published_at: Option<String>,
     #[serde(default)]
@@ -155,6 +159,108 @@ pub struct ReleaseManifest {
     #[serde(default)]
     pub notes_url: Option<String>,
     pub targets: BTreeMap<String, TargetArtifact>,
+}
+
+/// Pure comparison outcome between the running build and a candidate release manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UpdateDecision {
+    pub effective_current_version: String,
+    pub effective_current_channel: ReleaseChannel,
+    pub is_newer: bool,
+    pub is_channel_switch: bool,
+}
+
+impl UpdateDecision {
+    pub(crate) fn update_available(&self) -> bool {
+        self.is_newer || self.is_channel_switch
+    }
+}
+
+/// Evaluate whether a candidate release represents an upgrade, channel switch, or identical build.
+///
+/// Supports both legacy channel-tagged builds and channel-neutral `M3.app` builds promoted
+/// byte-for-byte from `beta` to `stable`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure decision helper accepts explicit build and manifest provenance for unit testing"
+)]
+pub(crate) fn evaluate_update_decision(
+    current_version: &str,
+    current_commit: &str,
+    binary_channel: ReleaseChannel,
+    configured_channel: Option<ReleaseChannel>,
+    matching_receipt: Option<(&str, ReleaseChannel)>,
+    candidate_version: &str,
+    candidate_channel: ReleaseChannel,
+    candidate_commit: Option<&str>,
+    explicit_version: bool,
+) -> Result<UpdateDecision> {
+    let current_bin_sv = parse_semver(current_version)?;
+    let candidate_sv = parse_semver(candidate_version)?;
+
+    let (effective_version, effective_channel) = match matching_receipt {
+        Some((receipt_ver, receipt_ch)) if parse_semver(receipt_ver).is_ok() => {
+            (receipt_ver, receipt_ch)
+        }
+        _ => (current_version, binary_channel),
+    };
+
+    let norm_current_commit = current_commit.trim();
+    let norm_candidate_commit = candidate_commit.map(str::trim).filter(|s| !s.is_empty());
+    let same_commit = !norm_current_commit.is_empty()
+        && norm_candidate_commit.is_some_and(|cand| cand.eq_ignore_ascii_case(norm_current_commit));
+    let same_base_semver = (
+        current_bin_sv.major,
+        current_bin_sv.minor,
+        current_bin_sv.patch,
+    ) == (candidate_sv.major, candidate_sv.minor, candidate_sv.patch);
+
+    // A channel-neutral bundle (`pre.is_empty()`) at the exact same Git commit and base SemVer
+    // is byte-for-byte identical across `beta` and promoted `stable`, so no download is required.
+    if !explicit_version && same_commit && same_base_semver && current_bin_sv.pre.is_empty() {
+        return Ok(UpdateDecision {
+            effective_current_version: effective_version.to_string(),
+            effective_current_channel: candidate_channel,
+            is_newer: false,
+            is_channel_switch: false,
+        });
+    }
+
+    // Channel-neutral bundle running on `beta` without an install receipt (e.g. installed via
+    // `install.sh --channel beta`): a newer `beta` release on the same base SemVer has a different
+    // commit, even though `X.Y.Z > X.Y.Z-beta...` under SemVer precedence.
+    if !explicit_version
+        && matching_receipt.is_none()
+        && current_bin_sv.pre.is_empty()
+        && configured_channel == Some(ReleaseChannel::Beta)
+        && candidate_channel == ReleaseChannel::Beta
+        && !candidate_sv.pre.is_empty()
+        && !norm_current_commit.is_empty()
+        && norm_candidate_commit.is_some()
+        && !same_commit
+        && (candidate_sv.major, candidate_sv.minor, candidate_sv.patch)
+            >= (
+                current_bin_sv.major,
+                current_bin_sv.minor,
+                current_bin_sv.patch,
+            )
+    {
+        return Ok(UpdateDecision {
+            effective_current_version: effective_version.to_string(),
+            effective_current_channel: ReleaseChannel::Beta,
+            is_newer: true,
+            is_channel_switch: false,
+        });
+    }
+
+    let is_newer = is_newer_version(effective_version, candidate_version)?;
+    let is_channel_switch = !explicit_version && candidate_channel != effective_channel;
+    Ok(UpdateDecision {
+        effective_current_version: effective_version.to_string(),
+        effective_current_channel: effective_channel,
+        is_newer,
+        is_channel_switch,
+    })
 }
 
 /// Per-target archive entry inside `latest.json`.
@@ -572,6 +678,7 @@ fn write_last_check_cache_best_effort(manifest: &ReleaseManifest, channel: Relea
             channel: channel.as_str().to_string(),
             latest_version: manifest.version.clone(),
             tag: manifest.tag.clone(),
+            commit: manifest.commit.clone(),
             release_url: manifest.release_url.clone(),
         };
         let _ = write_cache_atomic(&path, &cache);
@@ -592,7 +699,10 @@ pub fn run_update_with_progress(
 ) -> Result<UpdateReport> {
     let target_triple = current_target_triple()?;
     let current_version = current_binary_version();
+    let current_commit = current_build_commit();
     let binary_channel = current_binary_channel();
+    let configured_channel = channel::read_configured_channel();
+    let matching_receipt = channel::read_matching_receipt(current_commit);
     let target_channel = determine_effective_target_channel(opts);
 
     let current_exe = std::env::current_exe().ok();
@@ -613,9 +723,21 @@ pub fn run_update_with_progress(
     let resolved = resolve_release(&clients.manifest, opts, target_channel, target_triple)?;
     let manifest_channel = ReleaseChannel::parse(&resolved.manifest.channel)?;
 
-    let is_channel_switch = manifest_channel != binary_channel && opts.version.is_none();
-    let is_newer = is_newer_version(current_version, &resolved.manifest.version)?;
-    let update_available = is_newer || is_channel_switch;
+    let decision = evaluate_update_decision(
+        current_version,
+        current_commit,
+        binary_channel,
+        configured_channel,
+        matching_receipt
+            .as_ref()
+            .map(|(ver, ch)| (ver.as_str(), *ch)),
+        &resolved.manifest.version,
+        manifest_channel,
+        resolved.manifest.commit.as_deref(),
+        opts.version.is_some(),
+    )?;
+    let is_channel_switch = decision.is_channel_switch;
+    let update_available = decision.update_available();
 
     if opts.version.is_none() {
         write_last_check_cache_best_effort(&resolved.manifest, manifest_channel);
@@ -634,7 +756,11 @@ pub fn run_update_with_progress(
             } else {
                 "update_available"
             }
-        } else if is_newer_version(&resolved.manifest.version, current_version).unwrap_or(false)
+        } else if is_newer_version(
+            &resolved.manifest.version,
+            &decision.effective_current_version,
+        )
+        .unwrap_or(false)
             && opts.version.is_some()
         {
             "downgrade_selected"
@@ -644,9 +770,9 @@ pub fn run_update_with_progress(
         return Ok(UpdateReport {
             status: status.to_string(),
             channel: manifest_channel.as_str().to_string(),
-            previous_channel: (manifest_channel != binary_channel)
-                .then(|| binary_channel.as_str().to_string()),
-            current_version: current_version.to_string(),
+            previous_channel: (manifest_channel != decision.effective_current_channel)
+                .then(|| decision.effective_current_channel.as_str().to_string()),
+            current_version: decision.effective_current_version,
             target_version: resolved.manifest.version,
             tag: resolved.manifest.tag,
             target: target_triple.to_string(),
@@ -665,14 +791,17 @@ pub fn run_update_with_progress(
         });
     }
 
-    if is_newer_version(&resolved.manifest.version, current_version)?
-        && opts.version.is_some()
+    if is_newer_version(
+        &resolved.manifest.version,
+        &decision.effective_current_version,
+    )? && opts.version.is_some()
         && !opts.force
         && !is_channel_switch
     {
         bail!(
-            "目标版本 `{}` 低于当前版本 `{current_version}`；如需降级请添加 `--force`。",
-            resolved.manifest.version
+            "目标版本 `{}` 低于当前版本 `{}`；如需降级请添加 `--force`。",
+            resolved.manifest.version,
+            decision.effective_current_version
         );
     }
 
@@ -711,7 +840,12 @@ pub fn run_update_with_progress(
         resolved.artifact.size,
         archive_total,
     ));
-    let receipt = atomic_swap_app_bundle(
+    let installed_commit = if !archive_manifest.commit.trim().is_empty() {
+        Some(archive_manifest.commit.as_str())
+    } else {
+        resolved.manifest.commit.as_deref()
+    };
+    let receipt = atomic_swap_app_bundle_with_commit(
         &staged_app,
         &target_app,
         cli_link.as_deref(),
@@ -719,6 +853,7 @@ pub fn run_update_with_progress(
         &resolved.manifest.version,
         manifest_channel,
         &resolved.manifest.tag,
+        installed_commit,
         &resolved.artifact.sha256.to_ascii_lowercase(),
         &archive_manifest.binary_sha256.to_ascii_lowercase(),
     )?;
@@ -736,9 +871,9 @@ pub fn run_update_with_progress(
     Ok(UpdateReport {
         status: "updated".to_string(),
         channel: manifest_channel.as_str().to_string(),
-        previous_channel: (manifest_channel != binary_channel)
-            .then(|| binary_channel.as_str().to_string()),
-        current_version: current_version.to_string(),
+        previous_channel: (manifest_channel != decision.effective_current_channel)
+            .then(|| decision.effective_current_channel.as_str().to_string()),
+        current_version: decision.effective_current_version,
         target_version: resolved.manifest.version,
         tag: resolved.manifest.tag,
         target: target_triple.to_string(),
@@ -789,15 +924,29 @@ pub fn refresh_passive_cache_once(
     write_last_check_cache_best_effort(&resolved.manifest, manifest_channel);
 
     let current_ver = current_binary_version();
+    let current_commit = current_build_commit();
     let binary_channel = current_binary_channel();
-    let is_channel_switch = manifest_channel != binary_channel;
-    let is_newer = is_newer_version(current_ver, &resolved.manifest.version)?;
-    if is_channel_switch || is_newer {
+    let configured_channel = channel::read_configured_channel();
+    let matching_receipt = channel::read_matching_receipt(current_commit);
+    let decision = evaluate_update_decision(
+        current_ver,
+        current_commit,
+        binary_channel,
+        configured_channel,
+        matching_receipt
+            .as_ref()
+            .map(|(ver, ch)| (ver.as_str(), *ch)),
+        &resolved.manifest.version,
+        manifest_channel,
+        resolved.manifest.commit.as_deref(),
+        false,
+    )?;
+    if decision.update_available() {
         Ok(Some(PassiveUpdateNotice {
             latest_version: resolved.manifest.version,
             channel: manifest_channel,
             tag: resolved.manifest.tag,
-            is_channel_switch,
+            is_channel_switch: decision.is_channel_switch,
             release_url: resolved.manifest.release_url,
         }))
     } else {

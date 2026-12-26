@@ -36,6 +36,13 @@ cat > manifest <<MANIFEST
 "$target":{"asset":"$name","size":$(stat -f %z payload),"url":"$base/v1.2.3/$name","signed":true,"notarized":true,
 "sha256":"$(shasum -a 256 payload | awk '{print $1}')"}}}
 MANIFEST
+beta_ver="1.2.3-beta.20261226.42"
+beta_name="m3-$beta_ver-$target.tar.gz"
+cat > beta_manifest <<MANIFEST
+{"schema_version":1,"product":"m3","version":"$beta_ver","channel":"beta","tag":"beta","targets":{
+"$target":{"asset":"$beta_name","size":$(stat -f %z payload),"url":"$base/beta/$beta_name","signed":true,"notarized":true,
+"sha256":"$(shasum -a 256 payload | awk '{print $1}')"}}}
+MANIFEST
 cat > release <<RELEASE
 {"name":null,"assets":[{"id":7,"name":"latest.json"},{"id":8,"name":"$name"}]}
 RELEASE
@@ -57,7 +64,8 @@ case "$1" in
   https://api.github.com/*/assets/7) [[ $auth == yes ]]; cp manifest "$out"; printf '200 ' ;;
   https://api.github.com/*/assets/8) [[ $auth == yes ]]; printf '302 https://example.invalid/object' ;;
   https://github.com/*/latest/download/latest.json) [[ $auth == no ]]; cp manifest "$out" ;;
-  https://example.invalid/object|https://github.com/*/download/v1.2.3/*.tar.gz) [[ $auth == no ]]; cp payload "$out" ;;
+  https://github.com/*/download/beta/latest.json) [[ $auth == no ]]; cp beta_manifest "$out" ;;
+  https://example.invalid/object|https://github.com/*/download/v1.2.3/*.tar.gz|https://github.com/*/download/beta/*.tar.gz) [[ $auth == no ]]; cp payload "$out" ;;
   *) exit 2 ;;
 esac
 CURL
@@ -70,7 +78,28 @@ test ! -e bin/m3
 install_fixture
 test "$(bin/m3 -V)" = "m3 1.2.3"
 test "$(cat channel)" = stable
+# Channel-neutral M3.app (`m3 1.2.3`) installs cleanly on rolling beta (`1.2.3-beta.20261226.42`).
+install_fixture --channel beta
+test "$(bin/m3 -V)" = "m3 1.2.3"
+test "$(cat channel)" = beta
 M3_GITHUB_TOKEN=fake_token install_fixture --version v1.2.3
+# Stable release must still reject a binary reporting a different base/prerelease version.
+cat > M3.app/Contents/MacOS/m3-nsh <<'STUB'
+#!/bin/sh
+case "$1" in
+  -V) echo "m3 1.2.3-beta.20261226.42" ;;
+  update) echo "$3" > "$HOME/channel" ;;
+esac
+STUB
+chmod +x M3.app/Contents/MacOS/m3-nsh
+COPYFILE_DISABLE=1 tar -czf payload M3.app
+cat > manifest <<MANIFEST
+{"schema_version":1,"product":"m3","version":"1.2.3","channel":"stable","tag":"v1.2.3","targets":{
+"$target":{"asset":"$name","size":$(stat -f %z payload),"url":"$base/v1.2.3/$name","signed":true,"notarized":true,
+"sha256":"$(shasum -a 256 payload | awk '{print $1}')"}}}
+MANIFEST
+if install_fixture >log 2>&1; then exit 1; fi
+grep -F 'extracted binary verification failed' log
 printf 'X' | dd of=payload bs=1 count=1 conv=notrunc 2>/dev/null
 if install_fixture >log 2>&1; then exit 1; fi
 grep -F 'SHA-256 mismatch' log

@@ -1,0 +1,252 @@
+name: Promote Beta to Stable
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Target Stable SemVer X.Y.Z without 'v' (defaults to apps/m3-nsh/Cargo.toml on promoted commit)"
+        type: string
+        required: false
+        default: ""
+      source_beta_version:
+        description: "Source beta version from beta/latest.json (defaults to current beta latest.json version)"
+        type: string
+        required: false
+        default: ""
+      dry_run:
+        description: "Verify and repack Stable bundle without creating tag or publishing GitHub Release"
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: promote-stable
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    name: Promote Beta to Stable (ubuntu-latest, zero rebuild)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Refresh main branch and tags
+        run: git fetch --tags --force origin main
+
+      - name: Download verified beta release artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_SOURCE_BETA_VERSION: ${{ inputs.source_beta_version }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/m3-promote"
+          beta_dir="$work/beta-assets"
+          mkdir -p "$beta_dir"
+
+          gh release view beta --json tagName,targetCommitish,assets > "$work/beta-release.json"
+          gh release download beta --dir "$beta_dir" \
+            --pattern latest.json \
+            --pattern checksums.txt \
+            --pattern 'signing-proof-aarch64-apple-darwin.txt' \
+            --pattern 'notary-aarch64-apple-darwin.json'
+
+          beta_ver="$(jq -er '.version' "$beta_dir/latest.json")"
+          if [[ ! "$beta_ver" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-[0-9A-Za-z.-]+$ ]]; then
+            echo "error: invalid prerelease version in beta latest.json: '$beta_ver'" >&2
+            exit 1
+          fi
+          if [ -n "${INPUT_SOURCE_BETA_VERSION:-}" ] && [ "$INPUT_SOURCE_BETA_VERSION" != "$beta_ver" ]; then
+            echo "error: source_beta_version '$INPUT_SOURCE_BETA_VERSION' != current beta latest.json '$beta_ver'" >&2
+            exit 1
+          fi
+          archive="m3-${beta_ver}-aarch64-apple-darwin.tar.gz"
+          gh release download beta --dir "$beta_dir" \
+            --pattern "$archive" \
+            --pattern "${archive}.sha256"
+
+      - name: Verify provenance and repack Stable bundle
+        id: promote
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_SOURCE_BETA_VERSION: ${{ inputs.source_beta_version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/m3-promote"
+          extra_args=()
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            extra_args+=(--version "$INPUT_VERSION")
+          fi
+          if [ -n "${INPUT_SOURCE_BETA_VERSION:-}" ]; then
+            extra_args+=(--source-beta-version "$INPUT_SOURCE_BETA_VERSION")
+          fi
+
+          python3 scripts/promote-release.py \
+            --beta-dir "$work/beta-assets" \
+            --beta-release-json "$work/beta-release.json" \
+            --require-release-digest \
+            --output-dir release-assets \
+            --repo-root . \
+            --main-ref origin/main \
+            --check-remote-tags \
+            --repo "$REPO" \
+            --targets aarch64-apple-darwin \
+            --summary-out "$work/promotion-summary.json" \
+            "${extra_args[@]}"
+
+          version="$(jq -er '.version' "$work/promotion-summary.json")"
+          tag="$(jq -er '.tag' "$work/promotion-summary.json")"
+          target_sha="$(jq -er '.target_sha' "$work/promotion-summary.json")"
+          commit="$(jq -er '.commit' "$work/promotion-summary.json")"
+          promoted_from="$(jq -er '.promoted_from' "$work/promotion-summary.json")"
+          archive="$(jq -er '.targets["aarch64-apple-darwin"].archive' "$work/promotion-summary.json")"
+          archive_sha256="$(jq -er '.targets["aarch64-apple-darwin"].archive_sha256' "$work/promotion-summary.json")"
+          binary_sha256="$(jq -er '.targets["aarch64-apple-darwin"].binary_sha256' "$work/promotion-summary.json")"
+
+          (cd release-assets && sha256sum -c checksums.txt && sha256sum -c "${archive}.sha256")
+          cat release-assets/latest.json
+          cat release-assets/checksums.txt
+          cat release-assets/signing-proof-aarch64-apple-darwin.txt
+
+          {
+            printf 'version=%s\n' "$version"
+            printf 'tag=%s\n' "$tag"
+            printf 'target_sha=%s\n' "$target_sha"
+            printf 'commit=%s\n' "$commit"
+            printf 'promoted_from=%s\n' "$promoted_from"
+            printf 'archive=%s\n' "$archive"
+            printf 'archive_sha256=%s\n' "$archive_sha256"
+            printf 'binary_sha256=%s\n' "$binary_sha256"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload promoted Stable bundle artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: m3-stable-${{ steps.promote.outputs.version }}-promoted-bundle
+          path: release-assets/
+          if-no-files-found: error
+
+      - name: Publish Stable tag and GitHub Release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.promote.outputs.tag }}
+          VERSION: ${{ steps.promote.outputs.version }}
+          TARGET_SHA: ${{ steps.promote.outputs.target_sha }}
+          COMMIT: ${{ steps.promote.outputs.commit }}
+          PROMOTED_FROM: ${{ steps.promote.outputs.promoted_from }}
+          ARCHIVE: ${{ steps.promote.outputs.archive }}
+          ARCHIVE_SHA256: ${{ steps.promote.outputs.archive_sha256 }}
+        run: |
+          set -euo pipefail
+          target="aarch64-apple-darwin"
+          payload_assets=(
+            "release-assets/$ARCHIVE"
+            "release-assets/${ARCHIVE}.sha256"
+            "release-assets/signing-proof-${target}.txt"
+            "release-assets/notary-${target}.json"
+          )
+          manifest_assets=(
+            release-assets/checksums.txt
+            release-assets/latest.json
+          )
+          for asset in "${payload_assets[@]}" "${manifest_assets[@]}"; do
+            if [ ! -f "$asset" ] || [ -L "$asset" ] || [ ! -s "$asset" ]; then
+              echo "error: missing or invalid release asset: $asset" >&2
+              exit 1
+            fi
+          done
+
+          jq -e --arg version "$VERSION" --arg tag "$TAG" --arg commit "$COMMIT" \
+            --arg target_sha "$TARGET_SHA" --arg promoted_from "$PROMOTED_FROM" \
+            --arg target "$target" --arg archive "$ARCHIVE" --arg sha "$ARCHIVE_SHA256" \
+            '.product == "m3" and .channel == "stable" and .version == $version and .tag == $tag
+              and .commit == $commit and .target_sha == $target_sha and .promoted_from == $promoted_from
+              and .targets[$target].asset == $archive and .targets[$target].sha256 == $sha
+              and .targets[$target].signed == true and .targets[$target].notarized == true' \
+            release-assets/latest.json >/dev/null
+
+          # Fail closed if tag already exists on origin (never force-move a Stable tag).
+          if [ -n "$(git ls-remote --tags origin "refs/tags/$TAG")" ]; then
+            echo "error: tag '$TAG' already exists on origin; refusing to overwrite" >&2
+            exit 1
+          fi
+
+          existing_draft="false"
+          if release_probe="$(gh release view "$TAG" --json databaseId,isDraft 2>&1)"; then
+            is_draft="$(jq -er '.isDraft' <<< "$release_probe")"
+            if [ "$is_draft" != "true" ]; then
+              echo "error: published GitHub Release '$TAG' already exists; refusing to overwrite" >&2
+              exit 1
+            fi
+            existing_draft="true"
+          elif [ "$release_probe" != "release not found" ]; then
+            echo "error: failed to inspect release '$TAG': $release_probe" >&2
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" "$TARGET_SHA" -m "M3 $TAG (promoted from $PROMOTED_FROM)"
+          git push origin "refs/tags/$TAG"
+
+          if [ "$existing_draft" = "true" ]; then
+            gh release upload "$TAG" "${payload_assets[@]}" --clobber
+          else
+            gh release create "$TAG" "${payload_assets[@]}" \
+              --draft \
+              --title "$TAG" \
+              --generate-notes \
+              --verify-tag
+          fi
+
+          release_id="$(gh release view "$TAG" --json databaseId --jq .databaseId)"
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" | jq -e \
+            --arg archive "$ARCHIVE" --arg digest "sha256:$ARCHIVE_SHA256" \
+            'any(.assets[]; .name == $archive and .state == "uploaded" and .digest == $digest)' >/dev/null
+
+          gh release upload "$TAG" release-assets/checksums.txt --clobber
+          gh release upload "$TAG" release-assets/latest.json --clobber
+          gh release edit "$TAG" --draft=false --prerelease=false --latest --target "$TARGET_SHA"
+
+          # Read-back verification of published release state, archive digest, and manifests.
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" | jq -e \
+            --arg tag "$TAG" --arg archive "$ARCHIVE" --arg digest "sha256:$ARCHIVE_SHA256" \
+            '.draft == false and .prerelease == false and .tag_name == $tag
+              and any(.assets[]; .name == $archive and .state == "uploaded" and .digest == $digest)' >/dev/null
+
+          readback="$(mktemp -d)"
+          trap 'rm -rf "$readback"' EXIT
+          gh release download "$TAG" --dir "$readback" \
+            --pattern latest.json --pattern checksums.txt
+          cmp release-assets/latest.json "$readback/latest.json"
+          cmp release-assets/checksums.txt "$readback/checksums.txt"
+
+      - name: Write job summary
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          VERSION: ${{ steps.promote.outputs.version }}
+          TAG: ${{ steps.promote.outputs.tag }}
+          PROMOTED_FROM: ${{ steps.promote.outputs.promoted_from }}
+          TARGET_SHA: ${{ steps.promote.outputs.target_sha }}
+          ARCHIVE: ${{ steps.promote.outputs.archive }}
+          ARCHIVE_SHA256: ${{ steps.promote.outputs.archive_sha256 }}
+          BINARY_SHA256: ${{ steps.promote.outputs.binary_sha256 }}
+        run: |
+          {
+            echo "### M3 Zero-Rebuild Stable Promotion"
+            echo ""
+            echo "- **Mode**: \`$([ "$DRY_RUN" = "true" ] && echo "dry-run (not published)" || echo "published")\`"
+            echo "- **Stable Release**: \`$TAG\` (\`$VERSION\`)"
+            echo "- **Promoted From Beta**: \`$PROMOTED_FROM\`"
+            echo "- **Commit**: \`$TARGET_SHA\`"
+            echo "- **Archive**: \`$ARCHIVE\`"
+            echo "- **Archive SHA-256**: \`$ARCHIVE_SHA256\`"
+            echo "- **Unmodified \`M3.app\` Binary SHA-256**: \`$BINARY_SHA256\`"
+          } >> "$GITHUB_STEP_SUMMARY"

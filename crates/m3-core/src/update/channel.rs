@@ -10,7 +10,9 @@ use std::path::PathBuf;
 
 const CHANNEL_FILE_NAME: &str = "channel.json";
 const LAST_CHECK_FILE_NAME: &str = "last-check.json";
+const RECEIPT_FILE_NAME: &str = "install-receipt.json";
 const MAX_CHANNEL_BYTES: u64 = 4096;
+const MAX_RECEIPT_BYTES: u64 = 64 * 1024;
 
 /// Supported release distribution channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +79,47 @@ impl ChannelSource {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct PersistedChannel {
     channel: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PersistedReceiptSummary {
+    version: String,
+    channel: String,
+    #[serde(default)]
+    commit: Option<String>,
+}
+
+/// Read `(version, channel)` from `updater/install-receipt.json` when it matches the running
+/// binary's non-empty build commit (used to identify channel-neutral bundles installed from beta).
+pub(crate) fn read_matching_receipt_in(
+    paths: &app_config::M3Paths,
+    current_commit: &str,
+) -> Option<(String, ReleaseChannel)> {
+    let norm_commit = current_commit.trim();
+    if norm_commit.is_empty() {
+        return None;
+    }
+    let path = paths.updater_dir().join(RECEIPT_FILE_NAME);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_RECEIPT_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let parsed = serde_json::from_slice::<PersistedReceiptSummary>(&bytes).ok()?;
+    let receipt_commit = parsed.commit.as_deref()?.trim();
+    if receipt_commit.is_empty() || !receipt_commit.eq_ignore_ascii_case(norm_commit) {
+        return None;
+    }
+    let channel = ReleaseChannel::parse(&parsed.channel).ok()?;
+    let version = super::semver::normalize_version_str(&parsed.version).ok()?;
+    Some((version, channel))
+}
+
+/// Read `(version, channel)` from the default updater receipt if it matches `current_commit`.
+#[cfg(target_os = "macos")]
+pub(crate) fn read_matching_receipt(current_commit: &str) -> Option<(String, ReleaseChannel)> {
+    let paths = app_config::M3Paths::resolve().ok()?;
+    read_matching_receipt_in(&paths, current_commit)
 }
 
 /// Structured status output emitted for `m3 update channel`.
@@ -183,8 +226,14 @@ pub fn effective_channel() -> (ReleaseChannel, ChannelSource) {
 
 /// Build the structured status report under explicit `paths`.
 pub fn channel_status_report_in(paths: &app_config::M3Paths) -> ChannelStatusReport {
-    let binary_channel = current_binary_channel();
-    let binary_version = current_binary_version().to_string();
+    let matching_receipt = read_matching_receipt_in(paths, super::current_build_commit());
+    let (binary_version, binary_channel) = match matching_receipt {
+        Some((ver, ch)) => (ver, ch),
+        None => (
+            current_binary_version().to_string(),
+            current_binary_channel(),
+        ),
+    };
     let (channel, source) = effective_channel_in(paths);
     ChannelStatusReport {
         channel: channel.as_str().to_string(),
@@ -197,14 +246,19 @@ pub fn channel_status_report_in(paths: &app_config::M3Paths) -> ChannelStatusRep
 
 /// Build the structured status report for `m3 update channel`.
 pub fn channel_status_report() -> ChannelStatusReport {
-    let binary_channel = current_binary_channel();
-    let binary_version = current_binary_version().to_string();
-    let (channel, source) = effective_channel();
-    ChannelStatusReport {
-        channel: channel.as_str().to_string(),
-        source: source.as_str().to_string(),
-        binary_channel: binary_channel.as_str().to_string(),
-        binary_version,
-        switch_pending: channel != binary_channel,
+    match app_config::M3Paths::resolve() {
+        Ok(paths) => channel_status_report_in(&paths),
+        Err(_) => {
+            let binary_channel = current_binary_channel();
+            let binary_version = current_binary_version().to_string();
+            let (channel, source) = effective_channel();
+            ChannelStatusReport {
+                channel: channel.as_str().to_string(),
+                source: source.as_str().to_string(),
+                binary_channel: binary_channel.as_str().to_string(),
+                binary_version,
+                switch_pending: channel != binary_channel,
+            }
+        }
     }
 }

@@ -76,6 +76,8 @@ fn validate_manifest_checks_channel_and_product() {
         version: "0.2.1-beta.20261124.1".to_string(),
         tag: "beta".to_string(),
         commit: Some("abcdef1".to_string()),
+        target_sha: None,
+        promoted_from: None,
         published_at: None,
         release_url: None,
         notes_url: None,
@@ -110,6 +112,7 @@ fn passive_check_cache_handles_fresh_stale_and_channel_switch() {
         channel: "beta".to_string(),
         latest_version: "0.2.1-beta.20261124.5".to_string(),
         tag: "beta".to_string(),
+        commit: None,
         release_url: Some("https://github.com/thinksmart-systems/m3/releases/tag/beta".to_string()),
     };
     write_cache_atomic(&cache_path, &cache).unwrap();
@@ -133,6 +136,7 @@ fn passive_check_cache_handles_fresh_stale_and_channel_switch() {
         channel: "stable".to_string(),
         latest_version: "0.2.0".to_string(),
         tag: "v0.2.0".to_string(),
+        commit: None,
         release_url: None,
     };
     write_cache_atomic(&cache_path, &stale_cache).unwrap();
@@ -331,12 +335,14 @@ fn end_to_end_extract_smoke_test_and_atomic_swap_with_cli_symlink() {
         "9.9.9",
         ReleaseChannel::Beta,
         "beta",
+        Some("deadbee"),
         &archive_sha,
         &bin_sha,
         &support_dir,
     )
     .unwrap();
     assert_eq!(receipt.version, "9.9.9");
+    assert_eq!(receipt.commit.as_deref(), Some("deadbee"));
     assert!(support_dir.join("install-receipt.json").exists());
     assert!(!target_app.join("Contents/MacOS/m3-desktop").exists());
     assert!(target_app.join("Contents/MacOS/m3-nsh").is_file());
@@ -428,6 +434,7 @@ fn extract_and_swap_supports_legacy_m3_desktop_archive_for_rollback() {
         "0.3.0",
         ReleaseChannel::Stable,
         "v0.3.0",
+        Some("0000001"),
         &archive_sha,
         &bin_sha,
         &support_dir,
@@ -663,6 +670,192 @@ fn extract_rejects_unsigned_bundle_before_executing_staged_binary() {
         !marker.exists(),
         "staged binary must NEVER execute when codesign verification fails"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn channel_neutral_update_decision_handles_beta_promotion_and_rolling_updates() {
+    // 1. Neutral beta install at commit aaa1111 checking same beta release -> up_to_date.
+    let same_beta = super::evaluate_update_decision(
+        "0.6.2",
+        "aaa1111",
+        ReleaseChannel::Stable,
+        Some(ReleaseChannel::Beta),
+        Some(("0.6.2-beta.20261226.42", ReleaseChannel::Beta)),
+        "0.6.2-beta.20261226.42",
+        ReleaseChannel::Beta,
+        Some("aaa1111"),
+        false,
+    )
+    .unwrap();
+    assert!(!same_beta.update_available());
+
+    // 2. Neutral beta install at commit aaa1111 (without receipt, e.g. install.sh) checking same beta -> up_to_date.
+    let same_beta_no_receipt = super::evaluate_update_decision(
+        "0.6.2",
+        "aaa1111",
+        ReleaseChannel::Stable,
+        Some(ReleaseChannel::Beta),
+        None,
+        "0.6.2-beta.20261226.42",
+        ReleaseChannel::Beta,
+        Some("aaa1111"),
+        false,
+    )
+    .unwrap();
+    assert!(!same_beta_no_receipt.update_available());
+
+    // 3. Neutral beta install at commit aaa1111 (without receipt) checking newer beta commit bbb2222 -> update_available.
+    let newer_beta_no_receipt = super::evaluate_update_decision(
+        "0.6.2",
+        "aaa1111",
+        ReleaseChannel::Stable,
+        Some(ReleaseChannel::Beta),
+        None,
+        "0.6.2-beta.20261227.43",
+        ReleaseChannel::Beta,
+        Some("bbb2222"),
+        false,
+    )
+    .unwrap();
+    assert!(newer_beta_no_receipt.is_newer);
+    assert!(!newer_beta_no_receipt.is_channel_switch);
+
+    // 4. Neutral beta install at commit aaa1111 (with receipt) checking newer beta commit bbb2222 -> update_available.
+    let newer_beta_receipt = super::evaluate_update_decision(
+        "0.6.2",
+        "aaa1111",
+        ReleaseChannel::Stable,
+        Some(ReleaseChannel::Beta),
+        Some(("0.6.2-beta.20261226.42", ReleaseChannel::Beta)),
+        "0.6.2-beta.20261227.43",
+        ReleaseChannel::Beta,
+        Some("bbb2222"),
+        false,
+    )
+    .unwrap();
+    assert!(newer_beta_receipt.is_newer);
+    assert!(!newer_beta_receipt.is_channel_switch);
+
+    // 5. Neutral beta promoted byte-for-byte to stable on exact same commit aaa1111 -> up_to_date.
+    let promoted_same = super::evaluate_update_decision(
+        "0.6.2",
+        "aaa1111",
+        ReleaseChannel::Stable,
+        Some(ReleaseChannel::Stable),
+        Some(("0.6.2-beta.20261226.42", ReleaseChannel::Beta)),
+        "0.6.2",
+        ReleaseChannel::Stable,
+        Some("aaa1111"),
+        false,
+    )
+    .unwrap();
+    assert!(!promoted_same.update_available());
+
+    // 6. Neutral stable v0.6.2 upgrading to promoted v0.6.3 -> update_available.
+    let stable_upgrade = super::evaluate_update_decision(
+        "0.6.2",
+        "aaa1111",
+        ReleaseChannel::Stable,
+        Some(ReleaseChannel::Stable),
+        Some(("0.6.2", ReleaseChannel::Stable)),
+        "0.6.3",
+        ReleaseChannel::Stable,
+        Some("ccc3333"),
+        false,
+    )
+    .unwrap();
+    assert!(stable_upgrade.is_newer);
+    assert!(!stable_upgrade.is_channel_switch);
+
+    // 7. Neutral beta switching back to older stable v0.6.1 -> channel_switch.
+    let beta_to_older_stable = super::evaluate_update_decision(
+        "0.6.2",
+        "aaa1111",
+        ReleaseChannel::Stable,
+        Some(ReleaseChannel::Stable),
+        Some(("0.6.2-beta.20261226.42", ReleaseChannel::Beta)),
+        "0.6.1",
+        ReleaseChannel::Stable,
+        Some("0000000"),
+        false,
+    )
+    .unwrap();
+    assert!(!beta_to_older_stable.is_newer);
+    assert!(beta_to_older_stable.is_channel_switch);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn extract_accepts_channel_neutral_beta_bundle_and_rejects_mismatched_stable() {
+    let dir = make_temp_dir("neutral-smoke");
+    let neutral_bin =
+        b"#!/bin/sh\nif [ \"$1\" = \"-V\" ]; then echo \"m3 0.6.2\"; exit 0; fi\nexit 0\n";
+    let beta_bin = b"#!/bin/sh\nif [ \"$1\" = \"-V\" ]; then echo \"m3 0.6.2-beta.20261226.42\"; exit 0; fi\nexit 0\n";
+    let plist_body = b"<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>m3-desktop</string><key>CFBundleShortVersionString</key><string>0.6.2</string></dict></plist>";
+
+    let build_archive = |name: &str, bin: &[u8], version: &str, channel: &str| -> PathBuf {
+        let bin_sha = encode_lower_hex(&Sha256::digest(bin));
+        let manifest = ArchiveManifest {
+            schema_version: 1,
+            version: version.to_string(),
+            channel: channel.to_string(),
+            target: "aarch64-apple-darwin".to_string(),
+            commit: "aaa1111".to_string(),
+            bundle_id: "systems.thinksmart.m3".to_string(),
+            binary_sha256: bin_sha,
+            signed: true,
+            notarized: true,
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+        let path = dir.join(name);
+        let file = fs::File::create(&path).unwrap();
+        let enc = GzEncoder::new(file, Compression::default());
+        let mut tar = Builder::new(enc);
+        for (rel, bytes, mode) in [
+            ("M3.app/Contents/MacOS/m3-desktop", bin, 0o755),
+            ("M3.app/Contents/Info.plist", &plist_body[..], 0o644),
+            ("manifest.json", &manifest_bytes[..], 0o644),
+        ] {
+            let mut header = Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(mode);
+            header.set_cksum();
+            tar.append_data(&mut header, rel, bytes).unwrap();
+        }
+        tar.finish().unwrap();
+        path
+    };
+
+    // Channel-neutral `m3 0.6.2` passes beta smoke test for `0.6.2-beta.20261226.42`.
+    let beta_archive = build_archive("beta.tar.gz", neutral_bin, "0.6.2-beta.20261226.42", "beta");
+    let staging1 = SameFsStagingDir::create_in(&dir).unwrap();
+    assert!(
+        extract_and_verify_bundle_with_verifier(
+            &beta_archive,
+            staging1.path(),
+            "0.6.2-beta.20261226.42",
+            ReleaseChannel::Beta,
+            "aarch64-apple-darwin",
+            |_| Ok(()),
+        )
+        .is_ok()
+    );
+
+    // Stable `0.6.2` MUST reject a binary reporting a `-beta` version.
+    let bad_stable = build_archive("bad-stable.tar.gz", beta_bin, "0.6.2", "stable");
+    let staging2 = SameFsStagingDir::create_in(&dir).unwrap();
+    let err = extract_and_verify_bundle_with_verifier(
+        &bad_stable,
+        staging2.path(),
+        "0.6.2",
+        ReleaseChannel::Stable,
+        "aarch64-apple-darwin",
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("output mismatch"));
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -337,14 +337,26 @@ else
   fi
   codesign --verify --deep --strict "$STAGED_APP"
   spctl --assess --type execute "$STAGED_APP"
+  smoke_matches_version() {
+    local actual="$1"
+    local expected_base="${INSTALLED_VERSION%%+*}"
+    expected_base="${expected_base%%-*}"
+    if [ "$actual" = "m3 $INSTALLED_VERSION" ]; then
+      return 0
+    fi
+    if [ "$expected_base" != "$INSTALLED_VERSION" ] && [ "$actual" = "m3 $expected_base" ]; then
+      return 0
+    fi
+    return 1
+  }
   smoke_out="$("$STAGED_BIN" -V)"
-  if [ "$smoke_out" != "m3 $INSTALLED_VERSION" ]; then
+  if ! smoke_matches_version "$smoke_out"; then
     echo "error: extracted binary verification failed: got '$smoke_out', expected 'm3 $INSTALLED_VERSION'" >&2
     exit 1
   fi
   if [ -x "$STAGED_APP/Contents/MacOS/m3" ]; then
     cli_smoke_out="$("$STAGED_APP/Contents/MacOS/m3" -V)"
-    if [ "$cli_smoke_out" != "m3 $INSTALLED_VERSION" ]; then
+    if ! smoke_matches_version "$cli_smoke_out"; then
       echo "error: extracted CLI binary verification failed: got '$cli_smoke_out', expected 'm3 $INSTALLED_VERSION'" >&2
       exit 1
     fi

@@ -45,3 +45,15 @@ prereleases may carry a separate prerelease channel.
 - Validate that public links resolve to the intended release after promotion.
   Track legacy packages separately. A new website cannot replace an updater
   embedded in an already downloaded application.
+
+## M3 Zero-Rebuild Stable Promotion
+
+- Every merge to `main` builds, Developer-ID signs, notarizes, staples, and publishes a
+  channel-neutral `M3.app` (`CFBundleShortVersionString = X.Y.Z`, monotonic `CFBundleVersion`,
+  embedded Git commit) via `.github/workflows/release-beta.yml`.
+- Publishing Stable `vX.Y.Z` uses `.github/workflows/promote-stable.yml` (`scripts/promote-release.py`)
+  on `ubuntu-latest` (zero macOS runners, zero rebuild, zero re-signing/re-notarization): it verifies
+  `beta` digests, `signing-proof`, Apple notarization (`Accepted`), `origin/main` ancestry, and
+  `Cargo.toml` parity, repacks `M3.app/` byte-for-byte with updated outer `manifest.json`, `latest.json`,
+  and `checksums.txt`, creates tag `vX.Y.Z` without force-pushing, and read-back verifies the release.
+- `.github/workflows/release.yml` remains available as the full-rebuild emergency fallback.

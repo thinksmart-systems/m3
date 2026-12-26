@@ -148,7 +148,7 @@ jobs:
           ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
           M3_TARGET: ${{ matrix.target }}
           M3_RELEASE_VERSION: ${{ inputs.version }}
-          M3_BUILD_VERSION: ${{ inputs.version }}
+          M3_BUILD_NUMBER: ${{ github.run_number }}
           M3_BUILD_CHANNEL: ${{ inputs.channel }}
           M3_BUILD_COMMIT: ${{ inputs.commit_sha }}
           M3_RELEASE_OUT_DIR: ${{ github.workspace }}/dist
@@ -230,7 +230,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           M3_TARGET: ${{ matrix.target }}
           M3_RELEASE_VERSION: ${{ inputs.version }}
-          M3_BUILD_VERSION: ${{ inputs.version }}
+          M3_BUILD_NUMBER: ${{ github.run_number }}
           M3_BUILD_CHANNEL: ${{ inputs.channel }}
           M3_BUILD_COMMIT: ${{ inputs.commit_sha }}
           M3_RELEASE_OUT_DIR: ${{ github.workspace }}/dist
@@ -282,6 +282,7 @@ jobs:
           TAG: ${{ inputs.tag }}
           CHANNEL: ${{ inputs.channel }}
           COMMIT_SHA: ${{ inputs.commit_sha }}
+          TARGET_SHA: ${{ inputs.target_sha || github.sha }}
           REPO: ${{ github.repository }}
           REQUIRE_SIGN_MACOS: ${{ inputs.should_publish || inputs.require_sign_macos }}
         run: |
@@ -292,6 +293,9 @@ jobs:
           fi
           if [ -n "${COMMIT_SHA:-}" ]; then
             extra_flags+=(--commit "$COMMIT_SHA")
+          fi
+          if [ -n "${TARGET_SHA:-}" ]; then
+            extra_flags+=(--target-sha "$TARGET_SHA")
           fi
           python3 scripts/generate-release-manifest.py \
             --assets-dir release-assets \

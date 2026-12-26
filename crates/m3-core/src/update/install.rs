@@ -43,6 +43,8 @@ pub struct InstallReceipt {
     pub version: String,
     pub channel: String,
     pub tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
     pub archive_sha256: String,
     pub binary_sha256: String,
     pub app_bundle_path: String,
@@ -634,8 +636,17 @@ fn smoke_test_staged_binary(staged_bin: &Path, expected_version: &str) -> Result
     );
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let expected = format!("m3 {expected_version}");
+    let expected_base = expected_version
+        .split('+')
+        .next()
+        .unwrap_or(expected_version)
+        .split('-')
+        .next()
+        .unwrap_or(expected_version);
+    let matches_neutral_prerelease =
+        expected_base != expected_version && stdout == format!("m3 {expected_base}");
     ensure!(
-        stdout == expected,
+        stdout == expected || matches_neutral_prerelease,
         "staged binary `-V` output mismatch: expected `{expected}`, got `{stdout}`"
     );
     Ok(())
@@ -658,6 +669,36 @@ pub fn atomic_swap_app_bundle(
     archive_sha256: &str,
     binary_sha256: &str,
 ) -> Result<InstallReceipt> {
+    atomic_swap_app_bundle_with_commit(
+        staged_app,
+        target_app,
+        cli_link,
+        force,
+        version,
+        channel,
+        tag,
+        None,
+        archive_sha256,
+        binary_sha256,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "install transaction records complete provenance including commit into install-receipt.json"
+)]
+pub(crate) fn atomic_swap_app_bundle_with_commit(
+    staged_app: &Path,
+    target_app: &Path,
+    cli_link: Option<&Path>,
+    force: bool,
+    version: &str,
+    channel: ReleaseChannel,
+    tag: &str,
+    commit: Option<&str>,
+    archive_sha256: &str,
+    binary_sha256: &str,
+) -> Result<InstallReceipt> {
     let updater_dir = app_config::updater_dir()?;
     atomic_swap_app_bundle_with_receipt_dir(
         staged_app,
@@ -667,6 +708,7 @@ pub fn atomic_swap_app_bundle(
         version,
         channel,
         tag,
+        commit,
         archive_sha256,
         binary_sha256,
         &updater_dir,
@@ -685,6 +727,7 @@ pub(crate) fn atomic_swap_app_bundle_with_receipt_dir(
     version: &str,
     channel: ReleaseChannel,
     tag: &str,
+    commit: Option<&str>,
     archive_sha256: &str,
     binary_sha256: &str,
     receipt_dir: &Path,
@@ -767,6 +810,10 @@ pub(crate) fn atomic_swap_app_bundle_with_receipt_dir(
         version: version.to_string(),
         channel: channel.as_str().to_string(),
         tag: tag.to_string(),
+        commit: commit
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         archive_sha256: archive_sha256.to_string(),
         binary_sha256: binary_sha256.to_string(),
         app_bundle_path: target_app.display().to_string(),
