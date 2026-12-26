@@ -82,7 +82,7 @@ jobs:
           fetch-depth: 0
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d7828c2ed39c218db364800868e9ed9d0a58324c # 1.99.1
+        uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
           components: clippy, rustfmt
 
@@ -132,7 +132,7 @@ jobs:
         if: needs.changes.outputs.nsh == 'true'
         uses: native-shell/setup-nsh@1c198b17b9d7af36855917cf8c1934652c70e54c
         with:
-          version: "0.10.0"
+          version: "0.11.0"
           cache: "true"
 
       - name: Verify nsh CLI and run headless UI tree test (app.test.tsx)
@@ -172,7 +172,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.101.0"
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2

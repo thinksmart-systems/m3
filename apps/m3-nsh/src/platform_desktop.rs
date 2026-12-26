@@ -16,7 +16,6 @@ use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{
     MenuItem, popup_menu_at, quit, restart, set_application_menu, set_tray, title_bar, tray,
 };
-use nsh_core::file_dialog::OpenDialog;
 use nsh_core::platform::Os;
 use nsh_core::prelude::*;
 use std::collections::HashSet;
@@ -711,9 +710,11 @@ pub fn prompt_choose_workspace(store: AppStore) {
         .to_owned();
     let button = l.t("选择工作区", "Select Workspace").to_owned();
     crate::stores::async_bridge::spawn_detached(async move {
-        if let Ok(Some(paths)) =
-            pick_paths(OpenDialog::folders().title(title).button_label(button)).await
-            && let Some(dir) = paths.into_iter().next()
+        if let Ok(Some(dir)) = file_dialog()
+            .title(title)
+            .button_label(button)
+            .open_folder()
+            .await
         {
             store.switch_workspace_to(&dir);
         }
@@ -733,9 +734,11 @@ pub fn prompt_pick_folder(
     let title = title.into();
     let button = button.into();
     crate::stores::async_bridge::spawn_detached(async move {
-        if let Ok(Some(paths)) =
-            pick_paths(OpenDialog::folders().title(title).button_label(button)).await
-            && let Some(dir) = paths.into_iter().next()
+        if let Ok(Some(dir)) = file_dialog()
+            .title(title)
+            .button_label(button)
+            .open_folder()
+            .await
         {
             on_picked(dir);
         }

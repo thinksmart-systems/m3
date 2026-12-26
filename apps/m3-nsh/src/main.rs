@@ -1,7 +1,7 @@
 #![deny(unsafe_code)]
 
 //! Dual-mode entrypoint for `m3-nsh`: CLI subcommands run synchronously via `m3-cli`,
-//! otherwise launches the NSH 0.10.0 Obsidian workbench.
+//! otherwise launches the NSH 0.11.0 Obsidian workbench.
 
 use anyhow::Result;
 use tracing_subscriber::EnvFilter;
