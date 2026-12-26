@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Both release channels bundle the Alan CLI in M3.app/Contents/Resources/bin/alan.
+# Both release channels bundle the trimmed Alan host binary in M3.app/Contents/Resources/bin/alan.
 DEFAULT_BASE_URL="https://github.com/thinksmart-systems/alan/releases/download"
 RELEASE_API="https://api.github.com/repos/thinksmart-systems/alan/releases/tags"
 
@@ -11,7 +11,7 @@ Usage: fetch-alan-bundle.sh --dest <path>
 
 Environment variables:
   ALAN_BUNDLE_BIN       Optional path to a prebuilt executable alan binary (skips download).
-  ALAN_BUNDLE_VERSION   Pin an asset version without leading 'v' (default: newest beta CLI).
+  ALAN_BUNDLE_VERSION   Pin an asset version without leading 'v' (default: newest beta host bundle).
   ALAN_BUNDLE_TAG       Release tag (default: beta, or v<version> for non-beta pins).
   ALAN_BUNDLE_TARGET    Target triple (default: aarch64-apple-darwin).
   ALAN_BUNDLE_SHA256    Optional pinned 64-hex SHA-256 digest of the tar.gz archive.
@@ -148,11 +148,11 @@ try:
 except (KeyError, TypeError, ValueError) as exc:
     raise SystemExit(f"error: invalid Alan beta release metadata: {exc}")
 
-# Match only the CLI, never alan-host or a different target. Ignore metadata URLs.
-pattern = re.compile(r"alan-([0-9][a-zA-Z0-9._+-]*)-" + re.escape(target) + r"\.tar\.gz")
+# Match only the trimmed alan-host bundle, never the full CLI or a different target. Ignore metadata URLs.
+pattern = re.compile(r"alan-host-([0-9][a-zA-Z0-9._+-]*)-" + re.escape(target) + r"\.tar\.gz")
 versions = [match[1] for name in names if (match := pattern.fullmatch(name))]
 if not versions:
-    raise SystemExit(f"error: no Alan CLI archive for {target} in beta release")
+    raise SystemExit(f"error: no Alan host archive for {target} in beta release")
 
 def version_key(version):
     parts = re.split(r"([0-9]+)", version)
@@ -160,7 +160,7 @@ def version_key(version):
 
 # Check the newest archive first so an incomplete upload never causes a downgrade.
 version = max(versions, key=version_key)
-sidecar = f"alan-{version}-{target}.tar.gz.sha256"
+sidecar = f"alan-host-{version}-{target}.tar.gz.sha256"
 if sidecar not in names:
     raise SystemExit(f"error: missing {sidecar} in beta release")
 print(version)
@@ -172,7 +172,7 @@ if [[ ! "$ALAN_BUNDLE_VERSION" =~ ^[0-9][a-zA-Z0-9._+-]*$ ]]; then
   exit 1
 fi
 
-ASSET_NAME="alan-${ALAN_BUNDLE_VERSION}-${ALAN_BUNDLE_TARGET}.tar.gz"
+ASSET_NAME="alan-host-${ALAN_BUNDLE_VERSION}-${ALAN_BUNDLE_TARGET}.tar.gz"
 BASE_TRIMMED="${ALAN_BUNDLE_BASE_URL%/}"
 ARCHIVE_URL="${BASE_TRIMMED}/${ALAN_BUNDLE_TAG}/${ASSET_NAME}"
 SIDECAR_URL="${ARCHIVE_URL}.sha256"
@@ -221,14 +221,6 @@ PY
   fi
 fi
 
-# Preserve the repository checksum if the previously pinned archive is requested again.
-if [[ "$BASE_TRIMMED" == "$DEFAULT_BASE_URL" &&
-      "$ASSET_NAME" == alan-0.1.12-beta.20261215.180-aarch64-apple-darwin.tar.gz &&
-      "$ACTUAL_SHA" != 8b0854f510a2c83babe1578129e371cbc484bd02ca17ddcf91f848324d5d71ef ]]; then
-  echo "error: SHA-256 mismatch for $ASSET_NAME against the repository pin" >&2
-  exit 1
-fi
-
 EXTRACT_DIR="$WORK_DIR/extract"
 mkdir -p "$EXTRACT_DIR"
 
@@ -275,4 +267,4 @@ if [ ! -f "$EXTRACTED_BIN" ] || [ -L "$EXTRACTED_BIN" ] || [ ! -s "$EXTRACTED_BI
 fi
 
 install_atomic "$EXTRACTED_BIN" "$DEST_PATH"
-echo "Staged checksum-verified alan $ALAN_BUNDLE_VERSION ($ALAN_BUNDLE_TARGET, sha256=$ACTUAL_SHA) -> $DEST_PATH"
+echo "Staged checksum-verified alan-host $ALAN_BUNDLE_VERSION ($ALAN_BUNDLE_TARGET, sha256=$ACTUAL_SHA) -> $DEST_PATH"
