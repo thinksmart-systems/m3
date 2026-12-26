@@ -122,7 +122,7 @@ fn maybe_handle_help(args: &[String], format: OutputFormat) -> Option<i32> {
 pub fn run_cli_args(args: &[String]) -> Result<i32> {
     let (format, forwarded) = extract_global_format(args);
     if forwarded == ["-V"] {
-        println!("m3 {}", update::current_binary_version());
+        println!("m3 {}", update::cli_short_version());
         return Ok(0);
     }
     if forwarded == ["--version"] {

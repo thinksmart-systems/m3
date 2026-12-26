@@ -74,16 +74,13 @@ use passive_check::{LastCheckCache, passive_check_cache_path, write_cache_atomic
 #[cfg(target_os = "macos")]
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
-#[cfg(target_os = "macos")]
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-#[cfg(target_os = "macos")]
 use std::fs::File;
+use std::io::Read as _;
 #[cfg(target_os = "macos")]
-use std::io::{BufWriter, Read as _, Write as _};
-#[cfg(target_os = "macos")]
-use std::path::Path;
-use std::path::PathBuf;
+use std::io::{BufWriter, Write as _};
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
@@ -112,6 +109,165 @@ const MAX_GITHUB_JSON_BYTES: usize = 2 * 1024 * 1024;
 /// Return the semantic version compiled into this binary.
 pub fn current_binary_version() -> &'static str {
     env!("M3_VERSION")
+}
+
+/// Return the short version string printed by `m3 -V`.
+///
+/// Returns [`current_binary_version`] in all normal invocations. When invoked inside an
+/// updater or installer staging directory whose sibling `manifest.json` cryptographically binds
+/// this exact binary (`binary_sha256`, `commit`, `bundle_id`, matching base SemVer) to a `beta`
+/// prerelease archive, returns that archive's prerelease version so pre-existing beta updaters
+/// and older `install.sh` copies pass their exact `-V` verification during upgrade to a
+/// channel-neutral `M3.app` bundle.
+pub fn cli_short_version() -> String {
+    match std::env::current_exe() {
+        Ok(exe) => {
+            resolve_staged_cli_version_for(&exe, current_binary_version(), current_build_commit())
+        }
+        Err(_) => current_binary_version().to_string(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct StagedManifestHint {
+    schema_version: u64,
+    version: String,
+    channel: String,
+    #[serde(default)]
+    commit: String,
+    #[serde(default)]
+    bundle_id: String,
+    #[serde(default)]
+    binary_sha256: String,
+}
+
+const MAX_STAGED_MANIFEST_BYTES: u64 = 64 * 1024;
+const EXPECTED_BUNDLE_ID: &str = "systems.thinksmart.m3";
+
+fn is_updater_or_installer_stage_dir(stage_dir: &Path) -> bool {
+    let Some(stage_name) = stage_dir.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if stage_name.starts_with(".m3-install-stage.") {
+        return true;
+    }
+    if stage_name == "extract"
+        && stage_dir
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.starts_with(".m3-update-stage-"))
+    {
+        return true;
+    }
+    false
+}
+
+fn sha256_file_lower_hex(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buf).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(hex)
+}
+
+pub(crate) fn resolve_staged_cli_version_for(
+    exe_path: &Path,
+    binary_version: &str,
+    binary_commit: &str,
+) -> String {
+    let fallback = || binary_version.to_string();
+    let Ok(bin_sv) = parse_semver(binary_version) else {
+        return fallback();
+    };
+    if !bin_sv.pre.is_empty() {
+        return fallback();
+    }
+    let norm_commit = binary_commit.trim();
+    if norm_commit.is_empty() {
+        return fallback();
+    }
+
+    let Some(macos_dir) = exe_path.parent() else {
+        return fallback();
+    };
+    if macos_dir.file_name().and_then(|s| s.to_str()) != Some("MacOS") {
+        return fallback();
+    }
+    let Some(contents_dir) = macos_dir.parent() else {
+        return fallback();
+    };
+    if contents_dir.file_name().and_then(|s| s.to_str()) != Some("Contents") {
+        return fallback();
+    }
+    let Some(bundle_dir) = contents_dir.parent() else {
+        return fallback();
+    };
+    if bundle_dir.file_name().and_then(|s| s.to_str()) != Some("M3.app") {
+        return fallback();
+    }
+    let Some(stage_dir) = bundle_dir.parent() else {
+        return fallback();
+    };
+    if !is_updater_or_installer_stage_dir(stage_dir) {
+        return fallback();
+    }
+
+    let manifest_path = stage_dir.join("manifest.json");
+    let Ok(meta) = std::fs::symlink_metadata(&manifest_path) else {
+        return fallback();
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_STAGED_MANIFEST_BYTES {
+        return fallback();
+    }
+    let Ok(bytes) = std::fs::read(&manifest_path) else {
+        return fallback();
+    };
+    let Ok(hint) = serde_json::from_slice::<StagedManifestHint>(&bytes) else {
+        return fallback();
+    };
+    if hint.schema_version != 1
+        || hint.bundle_id != EXPECTED_BUNDLE_ID
+        || hint.channel != ReleaseChannel::Beta.as_str()
+        || !hint.commit.trim().eq_ignore_ascii_case(norm_commit)
+    {
+        return fallback();
+    }
+    let Ok(manifest_ver) = normalize_version_str(&hint.version) else {
+        return fallback();
+    };
+    let Ok(manifest_sv) = parse_semver(&manifest_ver) else {
+        return fallback();
+    };
+    if manifest_sv.pre.is_empty()
+        || (manifest_sv.major, manifest_sv.minor, manifest_sv.patch)
+            != (bin_sv.major, bin_sv.minor, bin_sv.patch)
+    {
+        return fallback();
+    }
+    let expected_sha = hint.binary_sha256.trim().to_ascii_lowercase();
+    if expected_sha.len() != 64 || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return fallback();
+    }
+    let Some(actual_sha) = sha256_file_lower_hex(exe_path) else {
+        return fallback();
+    };
+    if actual_sha != expected_sha {
+        return fallback();
+    }
+    manifest_ver
 }
 
 /// Return the long display version compiled into this binary (`0.2.0-beta... (beta, sha)`).
