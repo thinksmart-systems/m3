@@ -106,13 +106,10 @@ jobs:
           M3_QUALITY_BASE_REF="${{ github.event.pull_request.base.sha || github.event.before }}" ./scripts/check-rust-architecture.sh
           ./scripts/test-governance-scripts.sh
 
-      - name: Install cargo-deny and cargo-machete
+      - name: Install cargo-deny, cargo-machete, and cargo-nextest
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-deny,cargo-machete
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
+          tool: cargo-deny,cargo-machete,cargo-nextest
 
       - name: Check dependency advisories, licenses, bans, sources, and unused dependencies
         run: |
@@ -165,6 +162,10 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v7
 
@@ -180,29 +181,27 @@ jobs:
           workspaces: "."
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
-
-      - name: Check m3-core and m3-cli without macOS/UI dependencies
-        run: cargo check -p m3-core -p m3-cli --locked
+      - name: Install cargo-nextest and ast-grep
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,ast-grep
 
       - name: Run ast-grep Rust AST checks
         run: |
-          npx -y --package @ast-grep/cli ast-grep test -c ast-grep/sgconfig.yml
-          npx -y --package @ast-grep/cli ast-grep scan -c ast-grep/sgconfig.yml crates apps
+          ast-grep test -c ast-grep/sgconfig.yml
+          ast-grep scan -c ast-grep/sgconfig.yml crates apps
+
+      - name: Test m3-core and m3-cli on Linux without macOS/UI dependencies (cargo-nextest)
+        run: cargo nextest run -p m3-core -p m3-cli --locked --test-threads 4
 
       - name: Check standalone fuzz targets compile
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
-          CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
           # Start from the exact workspace versions so the standalone fuzz build
           # can reuse the bundled DuckDB C++ library and Alan dependencies.
           if [[ ! -e fuzz/Cargo.lock ]]; then cp Cargo.lock fuzz/Cargo.lock; fi
           cargo check --manifest-path fuzz/Cargo.toml
-
-      - name: Test m3-core and m3-cli on Linux (cargo-nextest)
-        run: cargo nextest run -p m3-core -p m3-cli --locked --test-threads 4
 
   formal-verification:
     name: Quint Formal Verification (ubuntu-latest)
@@ -222,7 +221,7 @@ jobs:
         uses: taiki-e/install-action@just
 
       - name: Install Quint CLI
-        run: npm install -g @informalsystems/quint@0.35.0
+        run: npm install -g --no-audit --no-fund @informalsystems/quint@0.35.0
 
       - name: Check Quint formal specifications
         run: just formal-check

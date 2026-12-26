@@ -153,6 +153,9 @@ m3-core|
 m3-nsh|m3-cli m3-core
 EOF
 
+if [[ -f "$ROOT/rust-toolchain.toml" ]]; then
+    cp "$ROOT/rust-toolchain.toml" "$ARCH_REPO/rust-toolchain.toml"
+fi
 (cd "$ARCH_REPO" && cargo generate-lockfile --offline >/dev/null 2>&1)
 init_git_repo "$ARCH_REPO"
 
