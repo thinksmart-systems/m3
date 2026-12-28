@@ -19,7 +19,7 @@ export const RESEARCH_URL = `${REPO_URL}/tree/main/docs/research`
 export const ALAN_URL = 'https://alanworks.app'
 export const SLOWPAGE_URL = 'https://slowpage.app'
 export const AUTHOR_URL = 'https://realmorrisliu.com'
-export const FALLBACK_VERSION = 'v0.6.0'
+export const FALLBACK_VERSION = 'v0.6.2'
 
 export const INSTALL_COMMANDS = {
   stable: 'curl -fsSL https://m3.thinksmart.systems/install.sh | bash',
