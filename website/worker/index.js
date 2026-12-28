@@ -11,6 +11,8 @@ const REPO_URL = 'https://github.com/thinksmart-systems/m3';
 const LATEST_MANIFEST_UPSTREAM = `${REPO_URL}/releases/latest/download/latest.json`;
 const BETA_MANIFEST_UPSTREAM = `${REPO_URL}/releases/download/beta/latest.json`;
 const RELEASES_URL = `${REPO_URL}/releases`;
+const MANIFEST_STALE_MAX_AGE = 86400;
+const MANIFEST_CACHED_AT_HEADER = 'x-m3-cached-at';
 
 const ANSI_BANNER = `
   ${W}██    ██  █████ ${X}   ${B}${W}M3${X} ${M}·${X} ${E}the research instrument for patient investors${X}
@@ -42,16 +44,18 @@ function withSecurityHeaders(headers, isRoot) {
   return headers;
 }
 
-function jsonResponse(payload, status = 200, cacheControl = 'no-store') {
+function jsonResponse(payload, status = 200, cacheControl = 'no-store', options = {}) {
+  const { headOnly = false, extraHeaders = {} } = options;
   const headers = withSecurityHeaders(
     new Headers({
       'content-type': 'application/json; charset=utf-8',
       'cache-control': cacheControl,
       'access-control-allow-origin': '*',
+      ...extraHeaders,
     }),
     false,
   );
-  return new Response(JSON.stringify(payload, null, 2), { status, headers });
+  return new Response(headOnly ? null : JSON.stringify(payload, null, 2), { status, headers });
 }
 
 async function serveInstaller(request, env, url) {
@@ -82,19 +86,108 @@ async function serveInstaller(request, env, url) {
   });
 }
 
-async function serveManifest(request, upstreamUrl, cacheMaxAge) {
-  if (request.method !== 'GET' && request.method !== 'HEAD') {
-    return jsonResponse({ error: 'method_not_allowed', message: 'Use GET or HEAD.' }, 405);
+function getEdgeCache() {
+  return typeof caches !== 'undefined' && caches?.default ? caches.default : null;
+}
+
+function manifestHeaders(cacheControl, cacheStatus, extraHeaders = {}) {
+  return withSecurityHeaders(
+    new Headers({
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': cacheControl,
+      'access-control-allow-origin': '*',
+      'x-m3-cache': cacheStatus,
+      ...extraHeaders,
+    }),
+    false,
+  );
+}
+
+function getCachedAgeMs(response, now) {
+  const cachedAtRaw = response.headers.get(MANIFEST_CACHED_AT_HEADER);
+  if (cachedAtRaw !== null) {
+    const cachedAt = Number(cachedAtRaw);
+    if (Number.isFinite(cachedAt)) return now - cachedAt;
   }
+  const dateHeader = response.headers.get('date');
+  if (dateHeader) {
+    const parsed = Date.parse(dateHeader);
+    if (Number.isFinite(parsed)) return now - parsed;
+  }
+  return 0;
+}
+
+function serveCachedManifest(cachedResponse, isHead, cacheControl, cacheStatus, extraHeaders = {}) {
+  const headers = manifestHeaders(cacheControl, cacheStatus, extraHeaders);
+  if (isHead) {
+    cachedResponse.body?.cancel?.().catch(() => {});
+    return new Response(null, { status: 200, headers });
+  }
+  return new Response(cachedResponse.body, { status: 200, headers });
+}
+
+function scheduleCachePut(cache, cacheKey, response, ctx) {
+  if (!cache) return Promise.resolve();
+  const putPromise = Promise.resolve()
+    .then(() => cache.put(cacheKey, response))
+    .catch(() => {});
+  if (ctx && typeof ctx.waitUntil === 'function') {
+    ctx.waitUntil(putPromise);
+    return Promise.resolve();
+  }
+  return putPromise;
+}
+
+async function serveManifest(request, url, upstreamUrl, cacheMaxAge, ctx) {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return jsonResponse(
+      { error: 'method_not_allowed', message: 'Use GET or HEAD.' },
+      405,
+      'no-store',
+      { extraHeaders: { allow: 'GET, HEAD' } },
+    );
+  }
+
+  const isHead = request.method === 'HEAD';
+  const cache = getEdgeCache();
+  const cacheKey = new Request(new URL(url.pathname, url.origin).toString(), { method: 'GET' });
+  const now = Date.now();
+
+  let staleResponse = null;
+  if (cache) {
+    try {
+      const cached = await cache.match(cacheKey);
+      if (cached && cached.ok) {
+        const ageMs = getCachedAgeMs(cached, now);
+        if (ageMs < cacheMaxAge * 1000) {
+          const remaining = Math.max(
+            1,
+            Math.min(cacheMaxAge, Math.ceil((cacheMaxAge * 1000 - Math.max(0, ageMs)) / 1000)),
+          );
+          return serveCachedManifest(cached, isHead, `public, max-age=${remaining}`, 'HIT');
+        }
+        staleResponse = cached;
+      }
+    } catch {
+      // Edge cache unavailable; fall through to upstream fetch.
+    }
+  }
+
+  const staleCacheControl = `public, max-age=${Math.min(cacheMaxAge, 60)}`;
+  const serveStale = () =>
+    serveCachedManifest(staleResponse, isHead, staleCacheControl, 'STALE', {
+      warning: '110 - "Response is Stale"',
+    });
 
   let upstream;
   try {
     upstream = await fetch(upstreamUrl, {
-      method: request.method,
+      method: 'GET',
       headers: { 'user-agent': 'm3-website-worker', accept: 'application/json' },
       redirect: 'follow',
     });
   } catch {
+    if (staleResponse) return serveStale();
     return jsonResponse(
       {
         error: 'upstream_unavailable',
@@ -102,10 +195,14 @@ async function serveManifest(request, upstreamUrl, cacheMaxAge) {
         releases_url: RELEASES_URL,
       },
       502,
+      'no-store',
+      { headOnly: isHead },
     );
   }
 
   if (upstream.status === 404) {
+    upstream.body?.cancel?.().catch(() => {});
+    staleResponse?.body?.cancel?.().catch(() => {});
     return jsonResponse(
       {
         error: 'release_not_found',
@@ -114,10 +211,16 @@ async function serveManifest(request, upstreamUrl, cacheMaxAge) {
       },
       404,
       'public, max-age=60',
+      { headOnly: isHead },
     );
   }
 
   if (!upstream.ok) {
+    upstream.body?.cancel?.().catch(() => {});
+    if (staleResponse && (upstream.status === 429 || upstream.status >= 500)) {
+      return serveStale();
+    }
+    staleResponse?.body?.cancel?.().catch(() => {});
     return jsonResponse(
       {
         error: 'upstream_error',
@@ -126,27 +229,20 @@ async function serveManifest(request, upstreamUrl, cacheMaxAge) {
         releases_url: RELEASES_URL,
       },
       502,
+      'no-store',
+      { headOnly: isHead },
     );
-  }
-
-  const cacheControl = `public, max-age=${cacheMaxAge}`;
-  if (request.method === 'HEAD') {
-    const headers = withSecurityHeaders(
-      new Headers({
-        'content-type': 'application/json; charset=utf-8',
-        'cache-control': cacheControl,
-        'access-control-allow-origin': '*',
-      }),
-      false,
-    );
-    return new Response(null, { status: 200, headers });
   }
 
   let bodyText;
   try {
     bodyText = await upstream.text();
-    JSON.parse(bodyText);
+    const parsed = JSON.parse(bodyText);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Manifest must be a JSON object');
+    }
   } catch {
+    if (staleResponse) return serveStale();
     return jsonResponse(
       {
         error: 'invalid_manifest',
@@ -154,18 +250,26 @@ async function serveManifest(request, upstreamUrl, cacheMaxAge) {
         releases_url: RELEASES_URL,
       },
       502,
+      'no-store',
+      { headOnly: isHead },
     );
   }
 
-  const headers = withSecurityHeaders(
+  staleResponse?.body?.cancel?.().catch(() => {});
+
+  const cacheableHeaders = withSecurityHeaders(
     new Headers({
       'content-type': 'application/json; charset=utf-8',
-      'cache-control': cacheControl,
+      'cache-control': `public, max-age=${MANIFEST_STALE_MAX_AGE}`,
       'access-control-allow-origin': '*',
+      [MANIFEST_CACHED_AT_HEADER]: String(Date.now()),
     }),
     false,
   );
-  return new Response(bodyText, { status: 200, headers });
+  await scheduleCachePut(cache, cacheKey, new Response(bodyText, { status: 200, headers: cacheableHeaders }), ctx);
+
+  const headers = manifestHeaders(`public, max-age=${cacheMaxAge}`, 'MISS');
+  return new Response(isHead ? null : bodyText, { status: 200, headers });
 }
 
 const LANG_COOKIE = 'm3_lang';
@@ -241,7 +345,7 @@ function notFound() {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const ua = (request.headers.get('user-agent') || '').toLowerCase();
     const isRoot = url.pathname === '/' || url.pathname === '' || url.pathname === '/index.html';
@@ -254,10 +358,10 @@ export default {
       return serveInstaller(request, env, url);
     }
     if (url.pathname === '/latest.json') {
-      return serveManifest(request, LATEST_MANIFEST_UPSTREAM, 300);
+      return serveManifest(request, url, LATEST_MANIFEST_UPSTREAM, 300, ctx);
     }
     if (url.pathname === '/beta.json') {
-      return serveManifest(request, BETA_MANIFEST_UPSTREAM, 60);
+      return serveManifest(request, url, BETA_MANIFEST_UPSTREAM, 60, ctx);
     }
 
     if (isRoot && (ua.includes('curl') || ua.includes('wget') || ua.includes('httpie'))) {

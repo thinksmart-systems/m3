@@ -1,3 +1,4 @@
+import { FALLBACK_VERSION } from '../i18n';
 import {
   COMPANIES,
   INBOX_EVENTS,
@@ -524,7 +525,7 @@ export function mountWorkbench(container: HTMLElement, options: MountOptions = {
             <span class="mono" style="color: var(--emerald)">\$0.42 / \$10.00</span>
           </div>
           <div class="m3-dock-tray-row" style="color: var(--ink-muted)">
-            <span class="mono">v0.6.0</span>
+            <span class="mono">${escapeHtml(FALLBACK_VERSION)}</span>
             <span class="mono">${escapeHtml(state.settingsChannel)}</span>
           </div>
         </div>
@@ -1457,7 +1458,7 @@ export function mountWorkbench(container: HTMLElement, options: MountOptions = {
           <div class="m3-settings-head">
             <div style="display: inline-flex; align-items: center; gap: 0.55rem;">
               <strong style="color: var(--ink-hero); font-size: 0.92rem;">${zh ? '偏好设置' : 'Settings'}</strong>
-              <span class="pill pill-slate">v0.6.0</span>
+              <span class="pill pill-slate">${escapeHtml(FALLBACK_VERSION)}</span>
             </div>
             <div style="display: inline-flex; align-items: center; gap: 0.6rem;">
               <div class="seg-group">
