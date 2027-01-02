@@ -2,17 +2,11 @@ name: Release Beta
 
 on:
   push:
+    # Trigger immediately on pushes to `main` while `concurrency` batches bursts
+    # and `scripts/check-beta-debounce.py` skips non-shippable/same-SHA pushes
+    # on Ubuntu with zero macOS runner or Apple notarization spend.
     branches:
       - main
-    paths-ignore:
-      - "docs/**"
-      - "**.md"
-      - ".scratch/**"
-      - "workbench/**"
-      - "website/**"
-      - ".github/release-drafter.yml"
-      - ".github/workflows/release-drafter.yml"
-      - ".github/workflows/website.yml"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -29,33 +23,94 @@ on:
 permissions:
   contents: write
 
+# Never cancel an in-flight Release Beta build or Apple notarization run.
+# Serialize beta runs under one non-cancelling workflow group so the active run
+# finishes uninterrupted, intermediate `main` pushes queued behind it are
+# coalesced into GitHub Actions' single pending slot, and the pending run
+# re-evaluates `scripts/check-beta-debounce.py` against the freshly published
+# `beta/latest.json` once the active run completes; final publication also
+# serializes via `release-publish` (`cancel-in-progress: false`, `queue: max`)
+# with `promote-stable.yml`.
 concurrency:
-  group: release-beta-main
-  cancel-in-progress: true
+  group: release-beta
+  cancel-in-progress: false
 
 jobs:
   prepare:
     name: Compute Beta Version
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
+      should_build: ${{ steps.debounce.outputs.should_build }}
+      skip_reason: ${{ steps.debounce.outputs.reason }}
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       commit_sha: ${{ steps.meta.outputs.commit_sha }}
       target_sha: ${{ steps.meta.outputs.target_sha }}
-      should_publish: ${{ steps.meta.outputs.should_publish }}
-      require_sign_macos: ${{ steps.meta.outputs.require_sign_macos }}
+      should_publish: ${{ steps.debounce.outputs.should_build == 'true' && steps.meta.outputs.should_publish || 'false' }}
+      require_sign_macos: ${{ steps.debounce.outputs.should_build == 'true' && steps.meta.outputs.require_sign_macos || 'false' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Refresh git tags
         run: git fetch --tags --force
 
+      - name: Check whether beta build has eligible commits
+        id: debounce
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          beta_latest="$RUNNER_TEMP/beta-latest.json"
+          rm -f "$beta_latest"
+          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+            if probe="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/beta" 2>&1)"; then
+              if jq -e 'any(.assets[]; .name == "latest.json" and .state == "uploaded")' <<< "$probe" >/dev/null; then
+                gh release download beta --dir "$RUNNER_TEMP" --pattern latest.json --clobber
+                mv "$RUNNER_TEMP/latest.json" "$beta_latest"
+              fi
+            elif ! grep -Fq '(HTTP 404)' <<< "$probe"; then
+              echo "error: failed to inspect existing beta release: $probe" >&2
+              exit 1
+            fi
+          fi
+          extra_args=()
+          if [ -s "$beta_latest" ]; then
+            extra_args+=(--beta-latest "$beta_latest")
+          fi
+          python3 scripts/check-beta-debounce.py \
+            --repo . \
+            --event "$EVENT_NAME" \
+            --head-ref "$GITHUB_SHA" \
+            --github-output "$GITHUB_OUTPUT" \
+            "${extra_args[@]}"
+
+      - name: Record debounced no-op summary
+        if: ${{ steps.debounce.outputs.should_build != 'true' }}
+        env:
+          REASON: ${{ steps.debounce.outputs.reason }}
+          HEAD_SHA: ${{ steps.debounce.outputs.head_sha }}
+          PREV_SHA: ${{ steps.debounce.outputs.previous_beta_sha }}
+        run: |
+          {
+            echo "### Release Beta — Debounced No-Op"
+            echo ""
+            echo "- **Reason**: \`${REASON}\`"
+            echo "- **HEAD SHA**: \`${HEAD_SHA}\`"
+            echo "- **Current Beta SHA**: \`${PREV_SHA}\`"
+            echo "- **Action**: Skipped \`release\` job (zero macOS/notarization quota used)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Resolve beta version and build metadata
         id: meta
+        if: ${{ steps.debounce.outputs.should_build == 'true' }}
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
           GITHUB_SHA: ${{ github.sha }}
           RUN_NUMBER: ${{ github.run_number }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
@@ -71,12 +126,23 @@ jobs:
               raise SystemExit(f"Invalid Cargo.toml package.version for beta calculation: {pkg_version!r}")
           major, minor, patch = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
 
-          tag_probe = subprocess.run(
-              ["git", "rev-parse", "-q", "--verify", f"refs/tags/v{pkg_version}"],
-              capture_output=True,
-              text=True,
-          )
-          base = f"{major}.{minor}.{patch + 1}" if tag_probe.returncode == 0 else f"{major}.{minor}.{patch}"
+          # Advance patch contiguously past all existing stable vX.Y.Z tags so consecutive
+          # promoted Stable releases never collide with an already-published tag.
+          next_patch = patch
+          while True:
+              candidate_tag = f"refs/tags/v{major}.{minor}.{next_patch}"
+              tag_probe = subprocess.run(
+                  ["git", "rev-parse", "-q", "--verify", candidate_tag],
+                  capture_output=True,
+                  text=True,
+              )
+              if tag_probe.returncode == 0:
+                  next_patch += 1
+              elif tag_probe.returncode == 1:
+                  break
+              else:
+                  raise SystemExit(f"Failed to inspect tag {candidate_tag}: {tag_probe.stderr.strip()}")
+          base = f"{major}.{minor}.{next_patch}"
 
           yyyymmdd = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
           run_number = os.environ["RUN_NUMBER"].strip()
@@ -89,12 +155,15 @@ jobs:
           commit_sha = target_sha[:7]
 
           event_name = os.environ["EVENT_NAME"]
+          ref = os.environ["REF"]
           if event_name == "push":
               should_publish = True
           elif event_name == "workflow_dispatch":
               should_publish = os.environ.get("INPUT_DRY_RUN", "true").lower() != "true"
           else:
               raise SystemExit(f"Unsupported trigger: {event_name}")
+          if should_publish and ref != "refs/heads/main":
+              raise SystemExit(f"Publish the rolling beta from main (got {ref!r}).")
           req_sign = os.environ.get("INPUT_REQUIRE_SIGN_MACOS", "false").lower() == "true"
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
@@ -108,7 +177,8 @@ jobs:
           PY
 
   release:
-    needs: prepare
+    needs: [prepare]
+    if: ${{ needs.prepare.outputs.should_build == 'true' }}
     uses: ./.github/workflows/_release-build.yml
     secrets: inherit
     with:

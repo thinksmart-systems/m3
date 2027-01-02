@@ -129,6 +129,28 @@ codesign_with_retry() {
   done
 }
 
+stapler_with_retry() {
+  local target="$1"
+  local attempt=1
+  local max_attempts=5
+  while true; do
+    local status=0
+    if xcrun stapler staple "$target"; then
+      return 0
+    else
+      status=$?
+    fi
+    if [ "$attempt" -ge "$max_attempts" ]; then
+      echo "error: xcrun stapler staple failed after ${max_attempts} attempts (last exit ${status}) for $target" >&2
+      return "$status"
+    fi
+    local delay=$((attempt * 5))
+    echo "xcrun stapler staple failed (exit ${status}) for $target; retrying in ${delay}s (attempt $((attempt + 1))/${max_attempts})..." >&2
+    sleep "$delay"
+    attempt=$((attempt + 1))
+  done
+}
+
 if [ -n "${M3_SIGN_IDENTITY:-}" ]; then
   echo "Signing M3.app inside-out with Developer ID identity: $M3_SIGN_IDENTITY"
   sign_args=(--force --options runtime --timestamp --sign "$M3_SIGN_IDENTITY")
@@ -162,7 +184,7 @@ print(data.get("status", "Unknown"))
       echo "error: Apple notarization returned status=$NOTARY_STATUS" >&2
       exit 1
     fi
-    xcrun stapler staple "$BUNDLE_DIR"
+    stapler_with_retry "$BUNDLE_DIR"
     xcrun stapler validate "$BUNDLE_DIR"
     spctl --assess --type execute --verbose=4 "$BUNDLE_DIR"
     NOTARIZED="true"
