@@ -134,10 +134,12 @@ stapler_with_retry() {
   local attempt=1
   local max_attempts=5
   while true; do
+    local status=0
     if xcrun stapler staple "$target"; then
       return 0
+    else
+      status=$?
     fi
-    local status=$?
     if [ "$attempt" -ge "$max_attempts" ]; then
       echo "error: xcrun stapler staple failed after ${max_attempts} attempts (last exit ${status}) for $target" >&2
       return "$status"
