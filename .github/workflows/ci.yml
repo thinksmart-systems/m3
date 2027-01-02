@@ -22,14 +22,16 @@ jobs:
   changes:
     name: Detect Changed Paths
     runs-on: ubuntu-slim
+    timeout-minutes: 10
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       formal: ${{ steps.filter.outputs.formal }}
       nsh: ${{ steps.filter.outputs.nsh }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Classify changed paths
         id: filter
@@ -38,16 +40,41 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            range="$BASE_SHA...$HEAD_SHA"
-          elif [[ -n "$BASE_SHA" ]] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
-            range="$BASE_SHA..$HEAD_SHA"
-          else
-            # Initial push or an unavailable previous tip. Validate everything.
+          fail_closed_all() {
             printf 'rust=true\nformal=true\nnsh=true\n' >> "$GITHUB_OUTPUT"
             exit 0
+          }
+          is_valid_commit() {
+            local sha="${1:-}"
+            [[ -n "$sha" ]] && [[ ! "$sha" =~ ^0+$ ]] && git cat-file -e "${sha}^{commit}" 2>/dev/null
+          }
+          base_sha="${BASE_SHA:-}"
+          head_sha="${HEAD_SHA:-}"
+          event_name="${GITHUB_EVENT_NAME:-}"
+          if ! is_valid_commit "$base_sha" || ! is_valid_commit "$head_sha"; then
+            # Initial push, zeroed before SHA, or an unavailable base/head tip. Validate everything.
+            fail_closed_all
+          fi
+          if [[ "$event_name" == pull_request ]]; then
+            if ! git merge-base "$base_sha" "$head_sha" >/dev/null 2>&1; then
+              fail_closed_all
+            fi
+            range="$base_sha...$head_sha"
+          elif [[ "$event_name" == push ]]; then
+            # Linear fast-forward pushes always have base_sha as a strict ancestor of head_sha.
+            # Fail closed on equal or non-linear tips.
+            if [[ "$base_sha" == "$head_sha" ]] || ! git merge-base --is-ancestor "$base_sha" "$head_sha" 2>/dev/null; then
+              fail_closed_all
+            fi
+            range="$base_sha..$head_sha"
+          else
+            fail_closed_all
           fi
           changed="$(git diff --name-only --no-renames -z "$range" | tr '\0' '\n')"
+          if [[ "$event_name" == push ]] && [[ -z "$changed" ]]; then
+            # Empty push diff (e.g. --allow-empty commit): fail closed rather than skipping checks.
+            fail_closed_all
+          fi
           match() {
             if grep -Eq "$1" <<< "$changed"; then
               echo "true"
@@ -77,14 +104,12 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
-          components: clippy, rustfmt
+          components: clippy
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -95,31 +120,18 @@ jobs:
           workspaces: "."
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Check formatting and Clippy (AST-enforced zero production unwrap/expect/panic)
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --workspace --locked --all-targets -- -D warnings
+      - name: Check macOS Clippy (m3-nsh and macOS targets)
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
 
-      - name: Run governance ratchets and self-tests
-        run: |
-          M3_QUALITY_BASE_REF="${{ github.event.pull_request.base.sha || github.event.before }}" ./scripts/check-rust-source-size.sh
-          M3_QUALITY_BASE_REF="${{ github.event.pull_request.base.sha || github.event.before }}" ./scripts/check-rust-architecture.sh
-          ./scripts/test-governance-scripts.sh
-
-      - name: Install cargo-deny, cargo-machete, and cargo-nextest
-        uses: taiki-e/install-action@v2
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
         with:
-          tool: cargo-deny,cargo-machete,cargo-nextest
+          tool: cargo-nextest
 
-      - name: Check dependency advisories, licenses, bans, sources, and unused dependencies
-        run: |
-          cargo deny check
-          cargo machete
-
-      - name: Run unit tests (cargo-nextest)
+      - name: Run macOS workspace tests (cargo-nextest)
         run: cargo nextest run --workspace --locked --test-threads 4
 
-      - name: Check release scripts and Python manifest generator
+      - name: Check macOS release scripts and Info.plist
         run: |
           bash -n scripts/assemble-macos-release.sh scripts/fetch-alan-bundle.sh scripts/test-alan-bundle.sh scripts/install.sh scripts/release.sh scripts/check-rust-source-size.sh scripts/check-rust-architecture.sh scripts/test-governance-scripts.sh apps/m3-nsh/build.sh apps/m3-nsh/m3
           bash scripts/test-installer.sh
@@ -127,11 +139,11 @@ jobs:
           /usr/bin/plutil -lint apps/m3-nsh/Info.plist
           python3 scripts/generate-release-manifest.py --help >/dev/null
           python3 scripts/promote-release.py --help >/dev/null
-          python3 scripts/verify-xbrl-decimal.py
+          python3 scripts/check-beta-debounce.py --help >/dev/null
 
       - name: Setup Native Shell (nsh)
         if: needs.changes.outputs.nsh == 'true'
-        uses: native-shell/setup-nsh@1c198b17b9d7af36855917cf8c1934652c70e54c
+        uses: native-shell/setup-nsh@1c198b17b9d7af36855917cf8c1934652c70e54c # v1.0.0
         with:
           version: "0.11.0"
           cache: "true"
@@ -158,7 +170,7 @@ jobs:
           M3_APP_SUPPORT_DIR="$support_dir" M3_NO_UPDATE_CHECK=1 nsh test app.test.tsx
 
   core-cli-linux:
-    name: Core & CLI Portability (ubuntu-latest)
+    name: Core, CLI & Static Quality (ubuntu-latest)
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -168,35 +180,58 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
-          toolchain: "1.101.0"
+          components: clippy, rustfmt
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
           workspaces: "."
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Install cargo-nextest and ast-grep
-        uses: taiki-e/install-action@v2
+      - name: Install cargo-deny, cargo-machete, cargo-nextest, and ast-grep
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
         with:
-          tool: cargo-nextest,ast-grep
+          tool: cargo-deny,cargo-machete,cargo-nextest,ast-grep
+
+      - name: Check formatting and Linux Clippy (m3-core, m3-cli)
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy -p m3-core -p m3-cli --locked --all-targets -- -D warnings
 
       - name: Run ast-grep Rust AST checks
         run: |
           ast-grep test -c ast-grep/sgconfig.yml
           ast-grep scan -c ast-grep/sgconfig.yml crates apps
 
+      - name: Run governance ratchets and self-tests
+        env:
+          M3_QUALITY_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          ./scripts/check-rust-source-size.sh
+          ./scripts/check-rust-architecture.sh
+          ./scripts/test-governance-scripts.sh
+
+      - name: Check dependency advisories, licenses, bans, sources, and unused dependencies
+        run: |
+          cargo deny check
+          cargo machete
+
       - name: Test m3-core and m3-cli on Linux without macOS/UI dependencies (cargo-nextest)
         run: cargo nextest run -p m3-core -p m3-cli --locked --test-threads 4
 
-      - name: Test Zero-Rebuild Stable Promoter on Linux (ubuntu-latest)
-        run: python3 scripts/test-promote-release.py
+      - name: Verify XBRL Decimal arithmetic and release/debounce scripts on Linux
+        run: |
+          python3 scripts/verify-xbrl-decimal.py
+          python3 scripts/test-promote-release.py
+          python3 scripts/test-check-beta-debounce.py
 
       - name: Check standalone fuzz targets compile
         env:
@@ -214,15 +249,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
+          package-manager-cache: false
 
       - name: Install just
-        uses: taiki-e/install-action@just
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
+        with:
+          tool: just
 
       - name: Install Quint CLI
         run: npm install -g --no-audit --no-fund @informalsystems/quint@0.35.0
@@ -236,6 +274,7 @@ jobs:
     if: always()
     needs: [changes, macos, core-cli-linux, formal-verification]
     runs-on: ubuntu-slim
+    timeout-minutes: 5
     steps:
       - name: Require each applicable check
         env:

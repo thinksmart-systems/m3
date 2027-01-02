@@ -61,9 +61,16 @@ jobs:
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    environment: release
     permissions:
       contents: read
     timeout-minutes: 90
+    # Serialize release builds per channel and target without cancelling an
+    # already-running build or Apple notarization pass; publication serializes
+    # separately via `release-publish` with `cancel-in-progress: false` and `queue: max`.
+    concurrency:
+      group: release-build-${{ inputs.channel }}-${{ matrix.target }}
+      cancel-in-progress: false
     env:
       ALAN_BUNDLE_TAG: ${{ inputs.alan_bundle_tag }}
       ALAN_BUNDLE_VERSION: ${{ inputs.alan_bundle_version }}
@@ -75,7 +82,7 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.target_sha || github.sha }}
 
@@ -124,17 +131,31 @@ jobs:
           fi
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
-          toolchain: "1.101.0"
           targets: ${{ matrix.target }}
 
+      - name: Configure beta fast release Cargo profile
+        if: inputs.channel == 'beta'
+        run: |
+          # Beta builds use -O2, LTO off, 64 CGUs, and no debuginfo for faster
+          # workspace codegen; emergency Stable (`release.yml`) leaves release
+          # defaults untouched. Must run before `Swatinem/rust-cache` so its
+          # default `CARGO` env prefix hashes the active profile into the key.
+          {
+            echo "CARGO_PROFILE_RELEASE_OPT_LEVEL=2"
+            echo "CARGO_PROFILE_RELEASE_LTO=off"
+            echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=64"
+            echo "CARGO_PROFILE_RELEASE_DEBUG=0"
+          } >> "$GITHUB_ENV"
+
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ inputs.channel }}-${{ matrix.target }}
           cache-bin: false
           workspaces: "."
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build, Developer-ID sign, notarize, and package (macOS)
         if: steps.apple_sign.outputs.enabled == 'true'
@@ -173,7 +194,7 @@ jobs:
             exit 1
           fi
 
-          if printf '%s' "$ASC_API_KEY_P8" | grep -q "BEGIN "; then
+          if grep -q "BEGIN " <<< "$ASC_API_KEY_P8"; then
             printf '%s\n' "$ASC_API_KEY_P8" > "$p8"
           else
             printf '%s' "$ASC_API_KEY_P8" | tr -d '[:space:]' | base64 --decode > "$p8"
@@ -209,7 +230,7 @@ jobs:
           security list-keychains -d user -s "$keychain" "${existing_keychains[@]}"
 
           identity="$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application:.*\)"/\1/p' | head -n 1)"
-          if [ -z "$identity" ] || ! printf '%s' "$identity" | grep -q "($APPLE_TEAM_ID)"; then
+          if [ -z "$identity" ] || ! grep -q "($APPLE_TEAM_ID)" <<< "$identity"; then
             echo "Developer ID Application identity missing or mismatched with APPLE_TEAM_ID" >&2
             exit 1
           fi
@@ -254,7 +275,7 @@ jobs:
           spctl --assess --type execute --verbose=4 "$unpacked/M3.app"
 
       - name: Upload target release artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.target }}
           path: dist/
@@ -264,13 +285,22 @@ jobs:
     name: Manifest & Publish Release
     needs: [build]
     runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 15
+    # Serialize release asset publication with promote-stable.yml so a rolling
+    # beta --clobber upload cannot race with a stable promotion's digest snapshot,
+    # and keep `queue: max` so pending stable releases or promotions are never dropped.
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+      queue: max
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.target_sha || github.sha }}
 
       - name: Download built target artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: dist-*
           path: release-assets
@@ -311,16 +341,32 @@ jobs:
           cat release-assets/checksums.txt
 
       - name: Upload combined release bundle
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: m3-${{ inputs.channel }}-${{ inputs.version }}-release-bundle
           path: release-assets/
           if-no-files-found: error
 
+      - name: Mint GitHub App release publish token
+        id: release_app_token
+        if: inputs.should_publish && inputs.channel == 'beta' && vars.MERGE_QUEUE_APP_ID != ''
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.MERGE_QUEUE_APP_ID }}
+          private-key: ${{ secrets.MERGE_QUEUE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-workflows: write
+
       - name: Publish GitHub Release
         if: inputs.should_publish
         env:
+          # Keep default `github.token` for release API calls. Advancing
+          # `refs/tags/beta` across commits that modified `.github/workflows/*`
+          # requires `workflows: write`, so `update_beta_tag` falls back to the
+          # minted GitHub App token (`MERGE_QUEUE_APP_ID`) or optional
+          # `RELEASE_PUBLISH_TOKEN` only on a `workflows` permission error.
           GH_TOKEN: ${{ github.token }}
+          RELEASE_PUBLISH_TOKEN: ${{ steps.release_app_token.outputs.token || secrets.RELEASE_PUBLISH_TOKEN }}
           TAG: ${{ inputs.tag }}
           VERSION: ${{ inputs.version }}
           CHANNEL: ${{ inputs.channel }}
@@ -383,17 +429,71 @@ jobs:
             cmp release-assets/checksums.txt "$readback/checksums.txt"
           }
 
+          update_beta_tag() {
+            local ref_probe ref_err current_type current_sha api_err err_file
+            err_file="$(mktemp)"
+            if ref_probe="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/beta" 2>"$err_file")"; then
+              rm -f "$err_file"
+              current_type="$(jq -r '.object.type // ""' <<< "$ref_probe")"
+              current_sha="$(jq -r '.object.sha // ""' <<< "$ref_probe")"
+              if [ "$current_type" = "commit" ] && [ "$current_sha" = "$TARGET_SHA" ]; then
+                echo "Rolling beta tag already points to $TARGET_SHA"
+                return 0
+              fi
+              if api_err="$(gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/beta" -f sha="$TARGET_SHA" -F force=true 2>&1)"; then
+                return 0
+              fi
+              if grep -Eiq 'workflows? permission|create or update workflow' <<< "$api_err"; then
+                if [ -n "${RELEASE_PUBLISH_TOKEN:-}" ]; then
+                  if api_err="$(GH_TOKEN="$RELEASE_PUBLISH_TOKEN" gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/beta" -f sha="$TARGET_SHA" -F force=true 2>&1)"; then
+                    return 0
+                  fi
+                  if grep -Eiq 'workflows? permission|create or update workflow' <<< "$api_err"; then
+                    echo "error: GitHub rejected advancing tag 'beta' to $TARGET_SHA because RELEASE_PUBLISH_TOKEN lacks 'Workflows: Read and write' (and 'Contents: Read and write') permission on $GITHUB_REPOSITORY." >&2
+                  fi
+                  printf 'Failed to update refs/tags/beta to %s using RELEASE_PUBLISH_TOKEN:\n%s\n' "$TARGET_SHA" "$api_err" >&2
+                  return 1
+                fi
+                echo "error: GitHub rejected advancing tag 'beta' to $TARGET_SHA across commits touching .github/workflows/* using default GITHUB_TOKEN (which cannot hold 'workflows: write'). Configure MERGE_QUEUE_APP_ID + MERGE_QUEUE_APP_PRIVATE_KEY (or RELEASE_PUBLISH_TOKEN) and re-run Release Beta." >&2
+              fi
+              printf 'Failed to update refs/tags/beta to %s:\n%s\n' "$TARGET_SHA" "$api_err" >&2
+              return 1
+            fi
+            ref_err="$(cat "$err_file")"
+            rm -f "$err_file"
+            if ! grep -Fq '(HTTP 404)' <<< "${ref_err}${ref_probe}"; then
+              printf 'Failed to inspect refs/tags/beta:\n%s\n%s\n' "$ref_err" "$ref_probe" >&2
+              return 1
+            fi
+            if api_err="$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/beta" -f sha="$TARGET_SHA" 2>&1)"; then
+              return 0
+            fi
+            if grep -Eiq 'workflows? permission|create or update workflow' <<< "$api_err"; then
+              if [ -n "${RELEASE_PUBLISH_TOKEN:-}" ]; then
+                if api_err="$(GH_TOKEN="$RELEASE_PUBLISH_TOKEN" gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/beta" -f sha="$TARGET_SHA" 2>&1)"; then
+                  return 0
+                fi
+                if grep -Eiq 'workflows? permission|create or update workflow' <<< "$api_err"; then
+                  echo "error: GitHub rejected creating tag 'beta' at $TARGET_SHA because RELEASE_PUBLISH_TOKEN lacks 'Workflows: Read and write' (and 'Contents: Read and write') permission on $GITHUB_REPOSITORY." >&2
+                fi
+                printf 'Failed to create refs/tags/beta at %s using RELEASE_PUBLISH_TOKEN:\n%s\n' "$TARGET_SHA" "$api_err" >&2
+                return 1
+              fi
+              echo "error: GitHub rejected creating tag 'beta' at $TARGET_SHA across commits touching .github/workflows/* using default GITHUB_TOKEN (which cannot hold 'workflows: write'). Configure MERGE_QUEUE_APP_ID + MERGE_QUEUE_APP_PRIVATE_KEY (or RELEASE_PUBLISH_TOKEN) and re-run Release Beta." >&2
+            fi
+            printf 'Failed to create refs/tags/beta at %s:\n%s\n' "$TARGET_SHA" "$api_err" >&2
+            return 1
+          }
+
           if [ "$CHANNEL" = "beta" ]; then
             if release_probe="$(gh release view beta --json tagName 2>&1)"; then
               gh release upload beta "${payload_assets[@]}" --clobber
               verify_remote_archive
-              git tag -f beta "$TARGET_SHA"
-              git push origin refs/tags/beta --force
+              update_beta_tag
               publish_release_metadata
               gh release edit beta --draft=false --prerelease=true --target "$TARGET_SHA" --title "M3 Beta"
             elif [ "$release_probe" = "release not found" ]; then
-              git tag -f beta "$TARGET_SHA"
-              git push origin refs/tags/beta --force
+              update_beta_tag
               gh release create beta "${payload_assets[@]}" \
                 --title "M3 Beta" \
                 --notes "Rolling beta pre-release builds from \`main\`." \

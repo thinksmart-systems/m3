@@ -22,17 +22,22 @@ on:
 permissions:
   contents: write
 
+# Serialize promotion with _release-build.yml's publication job so rolling beta
+# --clobber uploads cannot race with this workflow's digest snapshot/download,
+# and retain `queue: max` so pending promotions are never discarded.
 concurrency:
-  group: promote-stable
+  group: release-publish
   cancel-in-progress: false
+  queue: max
 
 jobs:
   promote:
     name: Promote Beta to Stable (ubuntu-latest, zero rebuild)
     runs-on: ubuntu-latest
+    environment: release
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -126,16 +131,33 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Upload promoted Stable bundle artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: m3-stable-${{ steps.promote.outputs.version }}-promoted-bundle
           path: release-assets/
           if-no-files-found: error
 
+      - name: Mint GitHub App release publish token
+        id: release_app_token
+        if: ${{ !inputs.dry_run && vars.MERGE_QUEUE_APP_ID != '' }}
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.MERGE_QUEUE_APP_ID }}
+          private-key: ${{ secrets.MERGE_QUEUE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-workflows: write
+
       - name: Publish Stable tag and GitHub Release
         if: ${{ !inputs.dry_run }}
         env:
+          # Creating tags on commits that modified `.github/workflows/*` may require
+          # `workflows: write`, which GitHub forbids on default `GITHUB_TOKEN`.
+          # Try default `github.token` first so routine promotions do not trigger
+          # downstream `push: tags: [v*]` workflows; fall back to the minted GitHub
+          # App token (`MERGE_QUEUE_APP_ID`) or optional `RELEASE_PUBLISH_TOKEN`
+          # only on a `workflows` permission error (and `release.yml` skips promoted tags).
           GH_TOKEN: ${{ github.token }}
+          RELEASE_PUBLISH_TOKEN: ${{ steps.release_app_token.outputs.token || secrets.RELEASE_PUBLISH_TOKEN }}
           TAG: ${{ steps.promote.outputs.tag }}
           VERSION: ${{ steps.promote.outputs.version }}
           TARGET_SHA: ${{ steps.promote.outputs.target_sha }}
@@ -191,19 +213,16 @@ jobs:
             exit 1
           fi
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$TAG" "$TARGET_SHA" -m "M3 $TAG (promoted from $PROMOTED_FROM)"
-          git push origin "refs/tags/$TAG"
-
+          # Stage all payload assets into a draft release BEFORE creating the git
+          # tag so any transient upload failure leaves zero dangling remote tags.
           if [ "$existing_draft" = "true" ]; then
             gh release upload "$TAG" "${payload_assets[@]}" --clobber
           else
             gh release create "$TAG" "${payload_assets[@]}" \
               --draft \
               --title "$TAG" \
-              --generate-notes \
-              --verify-tag
+              --target "$TARGET_SHA" \
+              --generate-notes
           fi
 
           release_id="$(gh release view "$TAG" --json databaseId --jq .databaseId)"
@@ -213,6 +232,63 @@ jobs:
 
           gh release upload "$TAG" release-assets/checksums.txt --clobber
           gh release upload "$TAG" release-assets/latest.json --clobber
+
+          if [ -n "$(git ls-remote --tags origin "refs/tags/$TAG")" ]; then
+            echo "error: remote tag '$TAG' appeared before publish; refusing to overwrite" >&2
+            exit 1
+          fi
+
+          create_stable_tag() {
+            local tag_date tag_obj_resp tag_obj_err tag_obj_sha ref_err err_file
+            tag_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            err_file="$(mktemp)"
+            if ! tag_obj_resp="$(
+              jq -n \
+                --arg tag "$TAG" \
+                --arg msg "M3 ${TAG} (promoted from ${PROMOTED_FROM})" \
+                --arg obj "$TARGET_SHA" \
+                --arg date "$tag_date" \
+                '{
+                  tag: $tag,
+                  message: $msg,
+                  object: $obj,
+                  type: "commit",
+                  tagger: {
+                    name: "github-actions[bot]",
+                    email: "41898282+github-actions[bot]@users.noreply.github.com",
+                    date: $date
+                  }
+                }' | gh api --method POST "repos/$GITHUB_REPOSITORY/git/tags" --input - 2>"$err_file"
+            )"; then
+              tag_obj_err="$(cat "$err_file")"
+              rm -f "$err_file"
+              printf 'Failed to create annotated tag object for %s:\n%s\n%s\n' "$TAG" "$tag_obj_err" "$tag_obj_resp" >&2
+              return 1
+            fi
+            rm -f "$err_file"
+            tag_obj_sha="$(jq -er '.sha' <<< "$tag_obj_resp")"
+            if ref_err="$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/${TAG}" -f sha="$tag_obj_sha" 2>&1)"; then
+              return 0
+            fi
+            if grep -Eiq 'workflows? permission|create or update workflow' <<< "$ref_err"; then
+              if [ -n "${RELEASE_PUBLISH_TOKEN:-}" ]; then
+                if ref_err="$(GH_TOKEN="$RELEASE_PUBLISH_TOKEN" gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/${TAG}" -f sha="$tag_obj_sha" 2>&1)"; then
+                  return 0
+                fi
+                if grep -Eiq 'workflows? permission|create or update workflow' <<< "$ref_err"; then
+                  echo "error: GitHub rejected creating tag '${TAG}' at $TARGET_SHA because RELEASE_PUBLISH_TOKEN lacks 'Workflows: Read and write' (and 'Contents: Read and write') permission on $GITHUB_REPOSITORY." >&2
+                fi
+                printf 'Failed to create refs/tags/%s using RELEASE_PUBLISH_TOKEN:\n%s\n' "$TAG" "$ref_err" >&2
+                return 1
+              fi
+              echo "error: GitHub rejected creating tag '${TAG}' at $TARGET_SHA across commits touching .github/workflows/* using default GITHUB_TOKEN (which cannot hold 'workflows: write'). Configure MERGE_QUEUE_APP_ID + MERGE_QUEUE_APP_PRIVATE_KEY (or RELEASE_PUBLISH_TOKEN) and re-run Promote Beta to Stable." >&2
+            fi
+            printf 'Failed to create refs/tags/%s:\n%s\n' "$TAG" "$ref_err" >&2
+            return 1
+          }
+
+          create_stable_tag
+
           gh release edit "$TAG" --draft=false --prerelease=false --latest --target "$TARGET_SHA"
 
           # Read-back verification of published release state, archive digest, and manifests.

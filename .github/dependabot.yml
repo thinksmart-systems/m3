@@ -4,7 +4,9 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-      weekday: "monday"
+      day: "monday"
+      time: "11:00"
+      timezone: "UTC"
     open-pull-requests-limit: 5
     labels:
       - "dependencies"
@@ -17,7 +19,9 @@ updates:
     directory: "/website"
     schedule:
       interval: "weekly"
-      weekday: "monday"
+      day: "monday"
+      time: "11:30"
+      timezone: "UTC"
     open-pull-requests-limit: 5
     labels:
       - "dependencies"
@@ -31,7 +35,9 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-      weekday: "monday"
+      day: "monday"
+      time: "12:00"
+      timezone: "UTC"
     open-pull-requests-limit: 3
     labels:
       - "dependencies"
